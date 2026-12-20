@@ -373,11 +373,11 @@ private struct TouchBarPixelPet: View {
             }
         }
 
-        /// Exact native logical size matching @3x (66×78 / 72×78 px) and @2x (44×52 / 48×52 px) assets for 1:1 pixel sharpness.
+        /// Exact native logical size matching @3x (57×69 / 63×69 px, exact 2×2 OLED px per art pixel) for crisp chunky retro pixels.
         var nativeSize: CGSize {
             switch self {
-            case .creamBritishShorthair: return CGSize(width: 22, height: 26)
-            case .borderCollie: return CGSize(width: 24, height: 26)
+            case .creamBritishShorthair: return CGSize(width: 19, height: 23)
+            case .borderCollie: return CGSize(width: 21, height: 23)
             }
         }
 
