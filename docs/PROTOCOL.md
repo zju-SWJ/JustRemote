@@ -1,7 +1,6 @@
-# JustRemote (轻远控) Wire Protocol Specification (`v1.5` — Pure Native Swift + E2EE + HEVC + Audio + Privacy + Apple Magic)
+# JustRemote (轻远控) Wire Protocol (`v1.5`)
 
-> Shared contract between `macos/Sources/JustRemoteCore` (`@macos-core`) and `ios/JustRemoteiOS/Core` (`@ios-core`).
-> Both sides MUST implement this specification verbatim. `v1.5` adds Face ID Direct Password Typing (`typePassword`), Bidirectional Encrypted Image Clipboard (`frameType = 6` + `clipboardImageSet`), AirDrop-Style File Drop (`fileDropStart`/`fileDropChunk`/`fileDropFinish`/`fileDropResult`), Zero-Config WoL & Auto-Sync Tailscale IP (`macAddress`/`tailscaleIP`), Picture-in-Picture cadence hint (`setPiPMode`), and Live Privacy Override Push (`privacyState`), while staying 100% backward-compatible with `v1.3`/`v1.4`.
+> The macOS host (`macos/Sources/JustRemoteCore`) and mobile client (`ios/JustRemoteiOS/Core`) exchange the messages below. Check `hello.capabilities.features` for optional features. In particular, `fileDrop` and `fileFetch` are independent capabilities. Both use the existing control channel and leave `hello.protocolVersion` unchanged.
 
 ---
 
@@ -154,7 +153,7 @@ Every video/image frame sent from Server to Client is a single **WebSocket Binar
 | :--- | :--- | :--- | :--- | :--- |
 | `0..1` | 2 B | `[u8; 2]` | `magic` | ASCII `"JR"` (`0x4A, 0x52`) |
 | `2` | 1 B | `u8` | `version` | Protocol version = `1` |
-| `3` | 1 B | `u8` | `frameType` | `2` = Viewport Crisp Tile (Retina PNG / high-Q JPEG), `3` = Hardware Video Access Unit (`VideoToolbox` H.264 / HEVC → `AVSampleBufferDisplayLayer`), `4` = Micro-Dirty Lossless Patch (`0.33ms` Retina PNG), `5` = System Audio Frame (`AAC-LC` ADTS), `6` = Clipboard Image Push (`image/png`, `<= 6 MB`) *(wire ID `1` is reserved/retired)* |
+| `3` | 1 B | `u8` | `frameType` | `2` = Viewport Crisp Tile (Retina PNG / high-Q JPEG), `3` = Hardware Video Access Unit (`VideoToolbox` H.264 / HEVC → `AVSampleBufferDisplayLayer`), `4` = Micro-Dirty Lossless Patch (`0.33ms` Retina PNG), `5` = System Audio Frame (`AAC-LC` ADTS), `6` = Clipboard Image Push (`image/png`, `<= 6 MiB`) *(wire ID `1` is reserved/retired)* |
 | `4` | 1 B | `u8` | `encoding` | `1` = `image/jpeg`, `2` = `image/png`, `3` = `image/webp`, `4` = `video/h264` (Annex-B), `5` = `video/hevc` (Annex-B H.265), `6` = `audio/aac` (AAC-LC with 7-byte ADTS header) |
 | `5` | 1 B | `u8` | `flags` | For `frameType 2/4`: `0x01` = Retina native crop, `0x02` = Forced crisp. For `frameType 3` (H.264 / HEVC): `0x01` = `isKeyframe` (IDR + inline parameter sets), `0x02` = `isHardwareEncoded`. For `frameType 5` (Audio) & `frameType 6` (Clipboard Image): `0x00` (reserved) |
 | `6..7` | 2 B | `u16` | `reserved` | `0x0000` (maintains natural 4-byte & 8-byte alignment) |
@@ -205,7 +204,7 @@ Every video/image frame sent from Server to Client is a single **WebSocket Binar
   - Client decodes into `AVAudioEngine` + `AVAudioPlayerNode` with a tight low-latency jitter cap (`<= 120 ms`, dropping oldest queued buffers if congested) so audio stays lip-synced and never stalls video.
 - **Clipboard Image Push (`frameType = 6`, `encoding = 2` PNG, `v1.5`)**:
   - Reuses the exact 32-byte Big-Endian `JR` header (`displayW` = image pixel width, `displayH` = image pixel height, `tileX/Y/W/H = 0`, `timestampMs`), automatically encrypted inside the v1.3 `AES-256-GCM` tunnel.
-  - Emitted by macOS host when a new PNG/TIFF bitmap appears on `NSPasteboard.general` (e.g., `⌘⌃⇧4` Mac screenshot), filtered for concealed/transient pasteboard types, SHA-256 deduplicated, and encoded as PNG capped at **`6 MB`** (`6_291_456` bytes) on reliable frame priority.
+  - Emitted by macOS host when a new PNG/TIFF bitmap appears on `NSPasteboard.general` (e.g., `⌘⌃⇧4` Mac screenshot), filtered for concealed/transient pasteboard types, SHA-256 deduplicated, and encoded as PNG capped at **`6 MiB`** (`6_291_456` bytes) on reliable frame priority.
   - **Anti-Echo Guard**: Host records `NSPasteboard.general.changeCount` whenever applying a client `clipboardImageSet`, guaranteeing an image pasted from iPhone is never echoed back as `frameType = 6`.
 
 ### 3.3 Parsing Reference (Swift)
@@ -311,7 +310,7 @@ All coordinates `x, y` are normalized floats in `[0.0, 1.0]` relative to the **a
 - `scroll`: `dx`, `dy` are signed pixel/point deltas (`CGScrollEventUnit.pixel`). Positive `dy` scrolls content downward (wheel up); negative `dy` scrolls content upward (wheel down / reading further down a page).
   - Optional Apple-exclusive `phase`: `"none"` | `"mayBegin"` | `"began"` | `"changed"` | `"ended"` | `"cancelled"` → mapped directly to `CGEventField.scrollWheelEventScrollPhase` (`CGScrollPhase`: `0, 128, 1, 2, 4, 8`).
   - Optional Apple-exclusive `momentumPhase`: `"none"` | `"begin"` | `"continue"` | `"end"` → mapped directly to `CGEventField.scrollWheelEventMomentumPhase` (`CGMomentumScrollPhase`: `0, 1, 2, 3`).
-  - Setting both fields unlocks authentic macOS rubber-band overscroll and native inertial deceleration in Safari, Finder, Xcode, and Codex.
+  - Setting both fields unlocks authentic macOS rubber-band overscroll and native inertial deceleration in Safari, Finder and Xcode.
 
 #### 5. Keyboard Events
 ```json
@@ -396,11 +395,11 @@ Canonical form (symmetric with `hello.activeTarget`):
 ```json
 { "type": "clipboardPull" }
 { "type": "clipboardPush", "text": "https://example.com/logs/123" }
-{ "type": "clipboardImageSet", "dataBase64": "<PNG Base64, <= 6 MB>", "paste": true }
+{ "type": "clipboardImageSet", "dataBase64": "<PNG Base64, <= 6 MiB>", "paste": true }
 ```
 - `clipboardPull`: Reads current UTF-8 text from `NSPasteboard.general` (capped safely at `256 KB`) and replies with `clipboardSync`.
 - `clipboardPush`: Writes `text` directly to `NSPasteboard.general` (without pasting) and replies with `clipboardAck`.
-- `clipboardImageSet` (`v1.5`): Decodes PNG bytes (strictly capped at **`6 MB`**), writes to `NSPasteboard.general` while recording `changeCount` (preventing `frameType = 6` echo), optionally synthesizes `⌘V` when `paste === true`, and replies with `clipboardAck`.
+- `clipboardImageSet` (`v1.5`): Decodes PNG bytes (strictly capped at **`6 MiB`**), writes to `NSPasteboard.general` while recording `changeCount` (preventing `frameType = 6` echo), optionally synthesizes `⌘V` when `paste === true`, and replies with `clipboardAck`.
 
 #### 10b. `typePassword` — Face ID Direct Password Typing (`v1.5`)
 ```json
@@ -414,16 +413,31 @@ Canonical form (symmetric with `hello.activeTarget`):
 - Server types each character directly via `CGEvent` keystrokes (`keyboardSetUnicodeString` / US ANSI virtual keycodes) with short inter-key pacing, optionally followed by `Return` when `submit === true`.
 - **Security Guarantee**: **NEVER** writes the password to `NSPasteboard`, **NEVER** persists it on Mac, and **NEVER** logs password text or length to console/diagnostics.
 
-#### 10c. AirDrop-Style Remote File Drop (`fileDropStart` / `fileDropChunk` / `fileDropFinish`, `v1.5`)
-```json
-{ "type": "fileDropStart",  "id": "8a4f2c10-...", "fileName": "report.pdf", "totalBytes": 1245600 }
-{ "type": "fileDropChunk",  "id": "8a4f2c10-...", "index": 0, "dataBase64": "<chunk Base64>" }
-{ "type": "fileDropFinish", "id": "8a4f2c10-...", "revealInFinder": true }
+#### 10c. Send a file to the Mac (`fileDrop`)
+
+Each line below is a separate JSON control message. This example uploads the 11 bytes of `Hello World` without a newline.
+
+```jsonl
+{"type":"fileDropStart","id":"drop-1","fileName":"hello.txt","totalBytes":11}
+{"type":"fileDropChunk","id":"drop-1","index":0,"dataBase64":"SGVsbG8gV29ybGQ="}
+{"type":"fileDropFinish","id":"drop-1","revealInFinder":false,"sha256":"a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e"}
 ```
-- **Safety Limits**:
-  - `totalBytes` MUST be `> 0` and `<= 52_428_800` (**50 MB** hard cap); exceeding this returns `fileDropResult` with `ok: false`.
-  - `fileName` is strictly sanitized against path traversal (`lastPathComponent`, stripping `..`, path separators, leading dots, and control characters; fallback `"SharedFile"`).
-- Server buffers chunks per transfer `id`, writes atomically into the user's `~/Downloads` folder with automatic collision suffixing (`report (1).pdf`), optionally highlights the saved file in Finder when `revealInFinder === true`, cleans up temporary files automatically on disconnect/`stop()`, and replies with `fileDropResult`.
+
+- The client chooses a nonempty `id` of at most 128 characters. The host tracks uploads by session and ID. Use the same ID throughout a transfer.
+- The mobile sender accepts one nonempty file up to 50 MiB (52,428,800 bytes). `totalBytes` counts raw bytes. The host also accepts `0` as an unspecified length for compatibility. The size limit still applies.
+- `index` starts at zero and increases by one. The mobile client encodes each chunk of up to 512 KiB separately as Base64.
+- `fileDropFinish` ends the upload. `revealInFinder` defaults to `false`. The optional `sha256` is the 64-character hexadecimal SHA-256 digest of the raw file in chunk order. Older senders may omit it.
+- The host checks the declared length when positive and verifies the digest when supplied. It sanitizes the filename, saves the file in `~/Downloads` and chooses a unique name on collision. Wait for `fileDropResult` (section 4.2, 7b) before reporting success. If no result arrives within 20 seconds of sending `fileDropFinish`, the mobile app asks the user to check Downloads. The file may already have been saved.
+
+#### 10d. Request a file copied on the Mac (`fileFetch`)
+
+After the user chooses **Get**, echo the ID from `clipboardFileOffer` (section 4.2, 7e).
+
+```json
+{"type":"fileFetchRequest","id":"offer-42"}
+```
+
+The request carries only the offer ID. The Mac resolves it locally and sends chunks and a result to the requesting session. A new request on that session supersedes the previous one. If an offer has expired, copy the file again to obtain a new ID.
 
 #### 11. `action` — Extensible Safe Host Actions Channel
 ```json
@@ -484,6 +498,7 @@ Sent immediately upon WebSocket connection:
       "clipboardImage",
       "typePassword",
       "fileDrop",
+      "fileFetch",
       "wolMacAddress",
       "promptInject",
       "hostActions",
@@ -523,9 +538,9 @@ Sent immediately upon WebSocket connection:
   "windows": [
     {
       "id": 1024,
-      "title": "Codex — JustRemote",
-      "appName": "Codex",
-      "bundleId": "com.openai.codex",
+      "title": "JustRemote — README.md",
+      "appName": "Xcode",
+      "bundleId": "com.apple.dt.Xcode",
       "displayId": 1,
       "width": 1280,
       "height": 860
@@ -649,16 +664,13 @@ Pushed only when cursor shape, visibility, or Mac-side position changes (for cli
 ```
 *(Optional `audioEnabled` and `privacyModeEnabled` booleans sync live state cleanly on `hello` and `actionResult`.)*
 
-#### 7b. `fileDropResult` — Remote File Drop Completion (`v1.5`)
+#### 7b. `fileDropResult` — Mac upload result
+
 ```json
-{
-  "type": "fileDropResult",
-  "id": "8a4f2c10-...",
-  "ok": true,
-  "savedName": "report.pdf",
-  "message": "已保存到下载文件夹"
-}
+{"type":"fileDropResult","id":"drop-1","ok":true,"savedName":"hello.txt","message":""}
 ```
+
+`savedName` is the final filename on the Mac and may differ from the original. The host can return `ok: false` at any stage, with a diagnostic in `message` and no `savedName`. Stop sending chunks for that ID on failure.
 
 #### 7c. `privacyState` — Live Privacy Curtain Override Push (`v1.5`)
 ```json
@@ -678,6 +690,32 @@ Pushed only when cursor shape, visibility, or Mac-side position changes (for cli
 }
 ```
 - Broadcast immediately upon `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` distributed notifications so iOS/iPadOS can present the lock-screen prompt and safely trigger biometric auto-unlock (`typePassword` with `submit: true` strictly while `locked == true`).
+
+#### 7e. Mac clipboard offers and downloads (`fileFetch`)
+
+**Offer.** When the user copies a single readable, nonempty regular file of at most 50 MiB in Finder, the host broadcasts metadata to connected clients. File contents are sent only on request.
+
+```json
+{"type":"clipboardFileOffer","id":"offer-42","fileName":"hello.txt","totalBytes":11,"ts":1700000000000}
+```
+
+The host assigns an opaque ID, retains the four most recent offers and clears them when clipboard monitoring stops. `ts` is the offer time in Unix milliseconds. Clients can decode offers without it. Dismissing the banner does not invalidate the ID on the Mac.
+
+**Download.** On `fileFetchRequest` (section 4.1, 10d), the host rechecks the file and its size before reading. Each line below represents a separate response message.
+
+```jsonl
+{"type":"fileFetchChunk","id":"offer-42","index":0,"totalChunks":1,"dataBase64":"SGVsbG8gV29ybGQ="}
+{"type":"fileFetchResult","id":"offer-42","ok":true,"message":"","sha256":"a591a6d40bf420404a011733cfb7b190d62c65bf0bcda32b57b277d9ad9f146e"}
+```
+
+- Match messages by ID. Chunk indices start at zero. `totalChunks` stays constant for the transfer. The host reads up to 512 KiB per chunk before Base64 encoding.
+- Completion requires `ok: true`, all chunks in order and exactly the offered `totalBytes`. Check `sha256` when present, using the same raw-byte digest as `fileDropFinish`. A missing digest from an older peer does not waive length or ordering checks.
+- The host pauses if its outgoing queue is full and reports failure after 15 seconds of continuous congestion. The client starts its own idle timer on request and resets it on each accepted chunk. Its default timeout is 15 seconds.
+- A failed transfer can end before the first chunk. Discard partial data on failure. The mobile client presents a completed file in the system share sheet and removes the temporary copy when sharing ends.
+
+```json
+{"type":"fileFetchResult","id":"offer-42","ok":false,"message":"文件已失效，请在 Mac 上重新复制"}
+```
 
 #### 8. `error` — Structured Error Notification
 ```json

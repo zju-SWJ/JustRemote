@@ -1,6 +1,6 @@
-# JustRemote (轻远控) Architecture & Engineering Blueprint (`v3.0` — 100% Pure Native Swift)
+# JustRemote (轻远控) Architecture (`v3.0`)
 
-> Native Apple-only remote Mac control for **iPhone, iPad, and macOS** (`macOS 14.0+` ↔ `iOS 18.0+ / iPadOS 18.0+`, with automatic progressive enhancement for **iOS 26+ Liquid Glass** and **iOS 27.1+ iPhone Duo** half-fold): zero third-party packages, zero JavaScript/Node/browser overhead, zero third-party cloud — unleashing `ScreenCaptureKit` → `VideoToolbox` hardware HEVC/H.264 → zero-copy `AVSampleBufferDisplayLayer` 60fps over plain LAN + `0.33ms` micro-dirty lossless PNG patches + `13ms` Retina viewport crisp-up + 48kHz AAC-LC system audio + triple fail-safe Privacy Curtain + `CGVirtualDisplay` adaptive virtual display + Face ID direct password typing + bidirectional image clipboard & remote file drop + zero-config LAN Wake-on-LAN + Observe-Only mode.
+JustRemote connects a macOS 14+ menu bar host to an iOS or iPadOS 18+ client. The host uses ScreenCaptureKit and VideoToolbox for video and a small Objective-C bridge for virtual displays. Only the macOS app links Sparkle 2. The Swift host engine and mobile app have no third-party package dependencies. The client adopts Liquid Glass on iOS 26+ and supports the iPhone Duo half-fold layout on iOS 27.1+.
 
 ---
 
@@ -8,12 +8,13 @@
 
 ```mermaid
 flowchart LR
-    subgraph Mac["macOS Host (JustRemote.app · AppKit NSStatusItem + SwiftUI · Swift 6 · 0 Deps)"]
+    subgraph Mac["macOS Host (JustRemote.app · AppKit NSStatusItem + SwiftUI · Swift 6 · Sparkle 2)"]
         SCK["ScreenCaptureKit / MockCapture\n(Retina CVPixelBuffer · Multi-Display, Single-Window & Virtual Display)"]
         VT["VideoToolbox HEVC / H.264\n(Zero-Copy Hardware · 0.8KB Retina Deltas · Annex-B)"]
         PNG["ImageIO Retina PNG\n(0.33ms Micro-Dirty Patch & 13ms Viewport Crisp · crispQueue)"]
         AUD["AudioToolbox AAC-LC\n(48kHz Stereo ADTS · Optional Auto-Mute Mac)"]
-        PRIV["PrivacyCurtain + FileDropReceiver\n(SCContentFilter Curtain · ~/Downloads Atomic Drop)"]
+        PRIV["PrivacyCurtain"]
+        Files["FileDropReceiver + clipboard file offers"]
         Net["NetworkDiscovery\n(Bonjour _justremote._tcp · LAN · AF_LINK MAC · Tailscale)"]
         WS["WebSocketServer\n(NWListener HTTP/1.1 + RFC 6455 + CryptoKit E2EE + Heartbeat Reaper)"]
         Input["InputInjector\n(CGEvent · CGScrollPhase · typePassword · NSCursor · Pasteboard · IOPM)"]
@@ -23,6 +24,7 @@ flowchart LR
         SCK --> AUD --> WS
         WS <--> Input
         WS <--> PRIV
+        WS <--> Files
         Net --> UI
         Net --> WS
     end
@@ -38,10 +40,11 @@ flowchart LR
         Dec["HardwareVideoDecoder + AudioPlayer\n(Zero-Copy Direct Fast Path → AVSampleBufferDisplayLayer + AVAudioEngine)"]
         Canvas["Edge-to-Edge RemoteCanvasContainer\n(Video Layer + Zero-COW Micro-Patch & Crisp CALayers + 120Hz Cursor + PiP)"]
         Gest["MacGestureEngine + NativeKeyboardRouter\n(1/2/3/4-Finger + Taptic + Hardware Keyboard/Mouse + Observe-Only)"]
-        Hinge["UIHingeInteraction (iOS 27.1+ iPhone Duo)\n(Auto Half-Fold → 5-Row ANSI MacBook Deck + Force Touch Trackpad)"]
+        Hinge["UIHingeInteraction (iOS 27.1+ iPhone Duo)\n(Auto Half-Fold → 5-Row ANSI MacBook Deck + Multi-finger Trackpad)"]
         Disc --> Client
         Client --> Dec --> Canvas
         Gest --> Client
+        Client <--> Share["SessionView file picker + share sheet"]
         Hinge --> Canvas
     end
 
@@ -49,37 +52,41 @@ flowchart LR
     WS <--> TS <--> Client
 ```
 
-### Repository Layout (100% Pure Swift, Zero JS/Node)
+### Repository Layout
 
 ```text
 JustRemote/
 ├── docs/
 │   ├── ARCHITECTURE.md         # This engineering blueprint (v3.0)
-│   └── PROTOCOL.md             # Exact HTTP + Binary WS + JSON contract (v1.5)
+│   ├── PROTOCOL.md             # HTTP + WebSocket message formats (v1.5)
+│   └── licenses/Sparkle.txt    # Third-party notices for the macOS app
 ├── macos/
 │   ├── Package.swift           # Swift 6: JustRemoteCore + JustRemoteApp + Tests
-│   ├── Sources/JustRemoteCore/ # Zero-dependency host engine (RemoteEngine, HardwareVideoEncoder,
+│   ├── Sources/CGVirtualDisplayShim/ # Objective-C bridge to CGVirtualDisplay
+│   ├── Sources/JustRemoteCore/ # Host engine (RemoteEngine, HardwareVideoEncoder,
 │   │                           # FrameCodec, AudioEncoder, VirtualDisplayManager, PrivacyCurtain,
 │   │                           # FileDropReceiver, InputInjector, WebSocketServer, E2EESession,
 │   │                           # NetworkDiscovery, AuthStore, ProtocolModels)
-│   ├── Sources/JustRemoteApp/  # Native NSStatusItem/NSPopover SwiftUI menu bar app + --headless/--mock CLI
+│   ├── Sources/JustRemoteApp/  # Native NSStatusItem/NSPopover SwiftUI menu bar app + Sparkle 2 + --headless/--mock CLI
 │   └── Tests/JustRemoteCoreTests/
 ├── ios/
 │   ├── Config.xcconfig         # Default JR_BUNDLE_ID_PREFIX + includes optional Local.xcconfig
 │   ├── Local.xcconfig.example  # Contributor signing/Bundle ID template (Local.xcconfig gitignored)
-│   ├── JustRemoteiOS.xcodeproj # Xcode 26/27 (App + Unit Tests; iOS 18.0+ / iPadOS 18.0+)
+│   ├── JustRemoteiOS.xcodeproj # App and unit tests (iOS 27.1+ SDK, deployment target 18.0)
 │   ├── JustRemoteiOS/
-│   │   ├── App/                # JustRemoteiOSApp (URL scheme justremote://pair), ConnectMacIntent
+│   │   ├── App/                # JustRemoteiOSApp (URL scheme justremote://pair)
 │   │   ├── Core/               # ProtocolModels, E2EESession, KeychainStore, BonjourBrowser,
 │   │   │                       # HostStore, WakeOnLAN, RemoteClient, HardwareVideoDecoder,
-│   │   │                       # AudioPlayer, MacGestureEngine, NativeKeyboardRouter, L10n
+│   │   │                       # AudioPlayer, MacGestureEngine, NativeKeyboardRouter, L10n,
+│   │   │                       # ConnectMacIntent, VoiceDictationEngine
 │   │   ├── UI/                 # DiscoveryView, QRScannerView, SessionView, FloatingQuickDock,
 │   │   │                       # RemoteCanvasContainer, HoverMacBookDeck, ControlSheets,
 │   │   │                       # NativeKeyboardInputView, GlassSupport
 │   │   └── Resources/          # Info.plist, Assets.xcassets (procedural vector AppIcon)
 │   └── JustRemoteiOSTests/
 ├── scripts/
-│   └── bundle-app.sh           # Generates procedural icons, builds signed Release JustRemote.app
+│   ├── bundle-app.sh           # Generates icons and assembles the signed macOS app
+│   └── release-dmg.sh          # Creates a disk image with optional notarization
 ├── LICENSE                     # GNU General Public License v3.0 (GPLv3)
 ├── Makefile
 └── README.md
@@ -102,7 +109,7 @@ JustRemote/
   - Covers physical Mac displays with an `SCContentFilter`-excluded pure-black window + `CGEventTap` local input guard passing only remote events (`eventSourceUserData == 0x4A524D54`).
   - Immediately unlocked via `⌃⌥⌘Esc`, 5× rapid `Esc` (within 2s), Mac menu bar 1-click button, last-client disconnect, or `RemoteEngine.stop()`, pushing live `privacyState` notifications to iOS/iPadOS.
 
-### 2.2 AirDrop-Style Bonjour Discovery, `justremote://pair`, Zero-Cert E2EE & Apple Magic (`v1.5`)
+### 2.2 Discovery, pairing, encrypted sessions and file transfer (`v1.5`)
 - **Bonjour (`_justremote._tcp`) & Direct Camera QR Pairing**: macOS advertises via `NWListener.Service`; iOS/iPadOS `NWBrowser` discovers LAN Macs live. Scanning the Menu Bar QR code launches `JustRemoteiOS` via `justremote://pair?...`. `AuthStore.pairingURL(mode: .auto)` prefers LAN, omits stopped Tailscale IPs, and attaches optional primary `mac=` (`AF_LINK`) for zero-config Wake-on-LAN.
 - **Zero-Cert End-to-End Security (`v1.3`, 100% Apple `CryptoKit` + `Security.framework`)**:
   - 192-bit `SecRandomCopyBytes` pairing token (`0600` local file on Mac, iOS Keychain `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` on iPhone/iPad), rotatable with 1 click (`重置`) disconnecting all clients immediately.
@@ -110,8 +117,10 @@ JustRemote/
   - **`GET /ws?v=1.3` Mutual-Auth + PFS Handshake** over `NWConnection` + `NWProtocolWebSocket`: ephemeral `Curve25519` ECDH + `HKDF<SHA256>` derives directional `c2sKey` / `s2cKey`, mutually verified via `HMAC-SHA256`, followed by hardware **`AES-256-GCM`** framing (`[1B innerOpcode][8B BE seq][ciphertext][16B tag]`) with strict monotonic replay protection and per-IP auth rate limiting (`10 failures / 60s` → `429` / WS `4029`).
 - **Stage 2 Apple Magic Capabilities (`v1.5`)**:
   - **Face ID / Touch ID Direct Password Typing (`typePassword`)**: Per-host `SecAccessControl(.biometryCurrentSet)` Keychain storage on iOS/iPadOS; typed directly via `CGEvent` keystrokes on Mac with zero `NSPasteboard` touch and zero logging (works on Lock Screen & `sudo`).
-  - **Bidirectional Encrypted Image Clipboard (`frameType = 6` + `clipboardImageSet`, `<= 6 MB` PNG)** with concealed/transient filtering, SHA-256 deduplication, and `changeCount` anti-echo guard.
-  - **AirDrop-Style Remote File Drop (`fileDropStart`/`Chunk`/`Finish` → `fileDropResult`, `<= 50 MB`)**: Streaming `512 KB` chunks with strict path-traversal sanitization (`SharedFile` fallback, `name (1).ext` dedupe), atomic move into `~/Downloads`, optional Finder reveal, and automatic temp cleanup on disconnect.
+  - **Bidirectional Encrypted Image Clipboard (`frameType = 6` + `clipboardImageSet`, `<= 6 MiB` PNG)** with concealed/transient filtering, SHA-256 deduplication, and `changeCount` anti-echo guard.
+  - **Mobile to Mac (`fileDrop`)**. The client reads a selected file in chunks of up to 512 KiB. `FileDropReceiver` checks the chunk sequence, declared length and optional SHA-256 digest before moving the temporary file to `~/Downloads`. It sanitizes the filename and resolves collisions. The client waits for `fileDropResult`.
+  - **Mac to mobile (`fileFetch`)**. The Mac advertises a copied file’s name, size and offer ID to connected clients. Tapping **Get** requests the contents. `RemoteClient` checks chunk order, chunk count, byte count and the optional digest before presenting the share sheet. It discards incomplete downloads on failure, disconnect or inactivity (15 seconds by default).
+  - Both directions allow one nonempty file of up to 50 MiB per transfer. Check the two capabilities independently. See the [wire protocol](PROTOCOL.md) for message examples and compatibility rules.
   - **Zero-Config LAN Wake-on-LAN + Auto-Sync Tailscale IP**: `hello` auto-syncs `macAddress` (broadcasting 102B UDP `SO_BROADCAST` Magic Packet automatically on failed LAN probe) and newly installed `tailscaleIP` (zero QR re-scanning needed).
   - **Observe-Only Mode (`isObserveOnly`)**: Disables all remote pointer/keyboard/action injection while keeping local pinch-zoom and stream controls active, paired with a 1-tap bottom Liquid Glass resume pill.
 
@@ -128,13 +137,13 @@ JustRemote/
 
 ## 3. Native iPhone / iPad & iPhone Duo Ergonomics
 
-1. **Full-Screen Mode (iPhone / iPad / Unfolded iPhone Duo)**:
-   - 100% edge-to-edge unobstructed canvas with a single auto-hiding Liquid Glass floating capsule (`FloatingQuickDock`: live status/telemetry HUD, 1-tap native iOS keyboard + 42pt monochrome Mac modifier accessory bar, 1-tap mute, customizable quick actions, and Control Center sheet).
-   - Automatically snaps to a high-contrast edge tab on canvas touch so zero desktop area is obscured.
+1. **Full-Screen Mode (iPhone / iPad / iPhone Duo outer display or unfolded)**:
+   - `UnifiedFloatingPill` in `FloatingQuickDock.swift` provides customizable compact and expanded controls. Touching the remote canvas collapses the expanded controls.
+   - The capsule snaps to seven positions, three along each side and one at the top center. It remembers the selected position across layout changes.
 2. **Physical Half-Fold Hover Mode (`UIHingeInteraction`, `API_AVAILABLE(ios(27.1))` on iPhone Duo)**:
    - Automatically detects horizontal physical half-fold (`hinge.status == .partiallyOpen`) and exits immediately when unfolded — respecting `UIViewReservedRegion` (`.division` / `.occlusion`).
-   - **Top Half (above hinge)**: 100% pure, unobstructed Mac screen (zero floating buttons).
-   - **Bottom Half (`HoverMacBookDeck.swift`)**: System-appearance-adaptive **5-row standard ANSI MacBook keyboard** directly above a centered **Force Touch glass trackpad** (full 1/2/3/4-finger Mac gestures), with a single top-edge toggle to collapse/expand the keyboard into an expansive trackpad.
+   - The upper half shows the remote Mac without the floating capsule.
+   - `HoverMacBookDeck.swift` places a Touch Bar, five-row ANSI keyboard and multi-finger trackpad below the hinge. The `fn` key exposes F1–F12. Hiding the keyboard gives the trackpad more space.
 3. **Apple First-Party Continuity & Polish**:
    - Progressive **Liquid Glass** (`.glassEffect(.regular, in: Capsule())` / `GlassEffectContainer` on iOS 26+, `.ultraThinMaterial` fallback on iOS 18–25).
    - Native AppKit `NSStatusItem` + `NSPopover` on macOS (zero nested boxes, `Text(verbatim:)` port formatting, procedural separated two-wing vector `AppIcon` & monochrome `MenuBarIcon`, live `跟随系统 / 中文 / English` switching, and honest `—` telemetry until measured).

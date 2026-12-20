@@ -5,9 +5,29 @@ macos/.build/
 macos/.swiftpm/
 ios/build/
 DerivedData/
+*.xcresult/
+
+# Store assets, local archives and installers
+/AppStore/
+*.xcarchive/
+*.dSYM/
+*.ipa
+*.dmg
+*.pkg
 
 # Local signing & developer overrides
 ios/Local.xcconfig
+*.mobileprovision
+*.provisionprofile
+*.p8
+*.p12
+*.pfx
+*.key
+*.pem
+*.cer
+.env
+.env.*
+!.env.example
 
 # macOS & Xcode metadata
 .DS_Store
