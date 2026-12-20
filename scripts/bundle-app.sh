@@ -427,6 +427,7 @@ fi
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 cp "$MENUBAR_ICON_DIR/MenuBarIcon.png" "$RESOURCES_DIR/MenuBarIcon.png"
 cp "$MENUBAR_ICON_DIR/MenuBarIcon@2x.png" "$RESOURCES_DIR/MenuBarIcon@2x.png"
+cp "$ROOT_DIR/docs/licenses/Sparkle.txt" "$RESOURCES_DIR/Sparkle-LICENSE.txt"
 
 # Localized macOS bundle display names & privacy strings (zh-Hans: 轻远控 / en: JustRemote)
 mkdir -p "$RESOURCES_DIR/zh-Hans.lproj" "$RESOURCES_DIR/en.lproj"
