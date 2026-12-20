@@ -16,9 +16,14 @@ final class RemoteCanvasZoomController: ObservableObject {
     @Published var viewportSize: CGSize = .zero
 
     fileprivate var onResetZoom: (() -> Void)?
+    fileprivate var onTogglePiP: (() -> Void)?
 
     func resetZoom() {
         onResetZoom?()
+    }
+
+    func togglePictureInPicture() {
+        onTogglePiP?()
     }
 
     /// Computes even logical Mac virtual-display dimensions (`640...1920`) matching the live unobstructed viewport ratio.
@@ -163,6 +168,9 @@ final class RemoteCanvasViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         attachPiPAudioSessionCallback()
+        zoomController.onTogglePiP = { [weak self] in
+            self?.togglePictureInPicture()
+        }
         if client.isAudioSessionReadyForPiP {
             configurePictureInPicture()
         }
@@ -271,6 +279,21 @@ final class RemoteCanvasViewController: UIViewController {
         pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         if pipController?.isPictureInPictureActive == true {
             pipController?.stopPictureInPicture()
+        }
+    }
+
+    func togglePictureInPicture() {
+        guard client.connectionState.isConnected,
+              AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        if pipController == nil {
+            client.preparePiPAudioSession()
+            configurePictureInPicture()
+        }
+        guard let pipController else { return }
+        if pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        } else if pipController.isPictureInPicturePossible {
+            pipController.startPictureInPicture()
         }
     }
 

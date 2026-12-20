@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SessionView: View {
     @ObservedObject var client: RemoteClient
@@ -12,6 +13,9 @@ struct SessionView: View {
     @State private var canvasTouchSignal: Int = 0
     @State private var showingTelemetryHUD = false
     @State private var showingControlSheet = false
+    @State private var showingCapsuleCustomizer = false
+    @State private var showingDirectFileImporter = false
+    @State private var showingDirectBiometricSetup = false
     @State private var didApplyDebugLaunchFlags = false
     @State private var virtualDisplayResizeTask: Task<Void, Never>?
     @State private var lastSyncedViewportAspect: Double?
@@ -72,7 +76,10 @@ struct SessionView: View {
                             hostStore: hostStore,
                             zoomController: zoomController,
                             isHoverMode: isHoverActive,
-                            allowHardwareKeyboardFocus: !isNativeKeyboardActive && !showingControlSheet,
+                            allowHardwareKeyboardFocus: !isNativeKeyboardActive
+                                && !showingControlSheet
+                                && !showingCapsuleCustomizer
+                                && !showingDirectBiometricSetup,
                             onCanvasInteraction: {
                                 if showingTelemetryHUD {
                                     showingTelemetryHUD = false
@@ -129,7 +136,7 @@ struct SessionView: View {
             }
             .ignoresSafeArea(.all)
 
-            // Single Unified Auto-Hiding Liquid Glass Pill (Full-Screen Mode ONLY; hidden completely in Half-Fold!)
+            // Single Unified Auto-Hiding 2-Layer Liquid Glass Edge Capsule (Full-Screen Mode ONLY; hidden completely in Half-Fold!)
             if !isHoverActive {
                 UnifiedFloatingPill(
                     client: client,
@@ -139,11 +146,15 @@ struct SessionView: View {
                     canvasTouchSignal: canvasTouchSignal,
                     keyboardHeight: keyboardHeight,
                     isVoiceListening: voiceDictation.isListening,
-                    onToggleVoiceDictation: {
-                        toggleVoiceDictation()
+                    onExecuteAction: { action in
+                        handleCapsuleAction(action)
                     },
-                    onOpenControlSheet: {
-                        showingControlSheet = true
+                    onPasteProviders: { providers in
+                        handleCapsulePasteProviders(providers)
+                    },
+                    onOpenCapsuleCustomizer: {
+                        showingTelemetryHUD = false
+                        showingCapsuleCustomizer = true
                     }
                 )
             }
@@ -237,10 +248,58 @@ struct SessionView: View {
         .sheet(isPresented: $showingControlSheet) {
             ControlCenterSheet(
                 client: client,
-                hostStore: hostStore
+                hostStore: hostStore,
+                onTogglePiP: {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        zoomController.togglePictureInPicture()
+                    }
+                }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showingCapsuleCustomizer) {
+            NavigationStack {
+                CustomizeCapsuleView(hostStore: hostStore)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(L10n.tr("完成", "Done", language: lang)) {
+                                showingCapsuleCustomizer = false
+                            }
+                            .fontWeight(.semibold)
+                        }
+                    }
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .fileImporter(
+            isPresented: $showingDirectFileImporter,
+            allowedContentTypes: [.item]
+        ) { result in
+            if case .success(let url) = result {
+                Task { @MainActor in
+                    await client.sendFileToMac(url: url)
+                }
+            }
+        }
+        .sheet(isPresented: $showingDirectBiometricSetup) {
+            if let hostID = client.activeHost?.id {
+                BiometricPasswordSetupSheet(
+                    language: lang,
+                    biometricKind: KeychainStore.currentBiometricKind(),
+                    hasExistingPassword: client.hasBiometricPasswordForActiveHost,
+                    onSave: { password in
+                        try hostStore.saveBiometricPassword(password, for: hostID)
+                    },
+                    onRemove: {
+                        hostStore.deleteBiometricPassword(for: hostID)
+                    }
+                )
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+            }
         }
     }
 
@@ -468,6 +527,117 @@ struct SessionView: View {
         .padding(.trailing, 8)
         .padding(.vertical, 8)
         .adaptiveGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: true)
+    }
+
+    private func handleCapsuleAction(_ action: CapsuleActionID) {
+        switch action {
+        case .voice:
+            toggleVoiceDictation()
+
+        case .keyboard:
+            HapticFeedback.light()
+            if isNativeKeyboardActive {
+                isNativeKeyboardActive = false
+            } else {
+                if voiceDictation.isListening {
+                    voiceDictation.cancel()
+                }
+                isNativeKeyboardActive = true
+            }
+
+        case .paste:
+            // Handled natively via zero-popup SwiftUI PasteButton -> handleCapsulePasteProviders.
+            break
+
+        case .audio:
+            HapticFeedback.selection()
+            client.toggleAudioMute()
+
+        case .settings:
+            HapticFeedback.light()
+            showingTelemetryHUD = false
+            showingControlSheet = true
+
+        case .disconnect:
+            HapticFeedback.medium()
+            client.disconnect()
+
+        case .lockInput:
+            HapticFeedback.selection()
+            client.isObserveOnly.toggle()
+
+        case .privacy:
+            HapticFeedback.selection()
+            client.setPrivacyMode(enabled: !client.privacyModeEnabled)
+
+        case .pip:
+            HapticFeedback.light()
+            zoomController.togglePictureInPicture()
+
+        case .sendFile:
+            HapticFeedback.light()
+            showingDirectFileImporter = true
+
+        case .unlockMac:
+            HapticFeedback.light()
+            _ = hostStore.biometricPasswordRevision
+            if client.hasBiometricPasswordForActiveHost {
+                Task { @MainActor in
+                    await client.sendBiometricPassword(submit: false)
+                }
+            } else if client.activeHost != nil {
+                showingDirectBiometricSetup = true
+            }
+
+        case .missionControl:
+            HapticFeedback.light()
+            client.sendAction(.missionControl)
+
+        case .showDesktop:
+            HapticFeedback.light()
+            client.sendAction(.showDesktop)
+
+        case .shortcut(let shortcutID):
+            guard let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID) else { return }
+            HapticFeedback.light()
+            switch item.kind {
+            case .hostAction(let hostAction):
+                client.sendAction(hostAction)
+            case .shortcut(let key, let code, let modifiers):
+                client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
+            case .promptComposer:
+                isNativeKeyboardActive = true
+            }
+        }
+    }
+
+    private func handleCapsulePasteProviders(_ providers: [NSItemProvider]) {
+        guard !providers.isEmpty else { return }
+        HapticFeedback.light()
+
+        if let imageProvider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
+            let typeID = imageProvider.hasItemConformingToTypeIdentifier(UTType.png.identifier)
+                ? UTType.png.identifier
+                : UTType.image.identifier
+            let remoteClient = client
+            _ = imageProvider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
+                guard let data, !data.isEmpty else { return }
+                Task { @MainActor in
+                    remoteClient.pasteImageToMac(data)
+                }
+            }
+            return
+        }
+
+        if let textProvider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) {
+            let remoteClient = client
+            _ = textProvider.loadObject(ofClass: NSString.self) { reading, _ in
+                guard let text = reading as? String, !text.isEmpty else { return }
+                Task { @MainActor in
+                    remoteClient.pasteClipboardToMac(text)
+                }
+            }
+        }
     }
 
     private func toggleVoiceDictation() {

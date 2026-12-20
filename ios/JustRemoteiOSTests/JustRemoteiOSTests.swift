@@ -955,6 +955,76 @@ final class JustRemoteiOSTests: XCTestCase {
     }
 
     @MainActor
+    func testCapsuleLayoutConfigInvariantsPersistenceAndShortcutPruning() throws {
+        // 1. Default minimalist layout
+        var layout = CapsuleLayoutConfig.defaultLayout
+        XCTAssertEqual(layout.collapsedItems, [.voice, .keyboard])
+        XCTAssertEqual(layout.expandedItems, [.paste, .audio, .settings, .disconnect])
+
+        // 2. Promoting .settings to collapsed automatically removes it from expanded (zero duplicates!)
+        XCTAssertTrue(layout.moveToCollapsed(.settings, at: 0))
+        XCTAssertEqual(layout.collapsedItems, [.settings, .voice, .keyboard])
+        XCTAssertEqual(layout.expandedItems, [.paste, .audio, .disconnect])
+
+        // 3. Max-3 collapsed cap rejects a 4th item cleanly
+        XCTAssertFalse(layout.canAddToCollapsed)
+        XCTAssertFalse(layout.moveToCollapsed(.paste))
+        XCTAssertEqual(layout.collapsedItems.count, 3)
+
+        // 4. `.settings` can NEVER be hidden from either layer
+        XCTAssertFalse(layout.hide(.settings))
+        XCTAssertTrue(layout.contains(.settings))
+
+        // 5. Hiding both voice & keyboard is allowed (0-item or 1-item collapsed works!)
+        XCTAssertTrue(layout.hide(.voice))
+        XCTAssertTrue(layout.hide(.keyboard))
+        XCTAssertEqual(layout.collapsedItems, [.settings])
+        layout.moveToExpanded(.settings)
+        XCTAssertEqual(layout.collapsedItems, [])
+        XCTAssertTrue(layout.expandedItems.contains(.settings))
+
+        // 6. Reordering works cleanly in both layers
+        XCTAssertTrue(layout.moveToCollapsed(.paste))
+        XCTAssertTrue(layout.moveToCollapsed(.audio))
+        layout.reorderCollapsed(fromOffsets: IndexSet(integer: 1), toOffset: 0)
+        XCTAssertEqual(layout.collapsedItems, [.audio, .paste])
+
+        layout.reorderExpanded(fromOffsets: IndexSet(integer: 0), toOffset: layout.expandedItems.count)
+        XCTAssertEqual(layout.expandedItems.last, .disconnect)
+
+        // 7. Backward-compatible decode when `capsuleLayout` key is absent defaults cleanly,
+        // and HostStore persists + prunes deleted custom shortcuts automatically
+        let suiteName = "com.sunwujie.justremote.tests.capsule.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let kcService = "com.sunwujie.justremote.tests.capsule.kc.\(UUID().uuidString)"
+        let keychain = KeychainStore(service: kcService)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(Data(#"{"naturalScroll":true}"#.utf8), forKey: "cap.preferences")
+        let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "cap")
+        XCTAssertEqual(store.preferences.capsuleLayout, .defaultLayout)
+
+        let custom = QuickDockItem.customShortcut(title: "⌘B", key: "b", code: "KeyB", modifiers: ["cmd"])
+        store.addCustomQuickItem(custom)
+        store.updateCapsuleLayout { cfg in
+            cfg.moveToCollapsed(.shortcut(custom.id))
+            cfg.moveToExpanded(.showDesktop)
+        }
+
+        let reloaded = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "cap")
+        XCTAssertEqual(reloaded.preferences.capsuleLayout.collapsedItems, [.voice, .keyboard, .shortcut(custom.id)])
+        XCTAssertTrue(reloaded.preferences.capsuleLayout.expandedItems.contains(.showDesktop))
+        XCTAssertNotNil(reloaded.preferences.resolveCapsuleShortcut(id: "preset.esc"))
+        XCTAssertEqual(reloaded.preferences.resolveCapsuleShortcut(id: custom.id)?.title, "⌘B")
+
+        reloaded.removeCustomQuickItem(id: custom.id)
+        XCTAssertFalse(reloaded.preferences.capsuleLayout.contains(.shortcut(custom.id)))
+
+        reloaded.resetCapsuleLayout()
+        XCTAssertEqual(reloaded.preferences.capsuleLayout, .defaultLayout)
+    }
+
+    @MainActor
     func testPrivacyStateLocalOverrideAlertAndLegacyQuickDockMigration() throws {
         // 1. Decode S2C privacyState with reason = localOverride -> sets privacyOverrideAlert = true
         let overrideJSON = #"{"type":"privacyState","enabled":false,"reason":"localOverride"}"#

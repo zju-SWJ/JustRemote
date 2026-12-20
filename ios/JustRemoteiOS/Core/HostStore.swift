@@ -230,6 +230,53 @@ public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendabl
         kind: .shortcut(key: "c", code: "KeyC", modifiers: ["ctrl"])
     )
 
+    // Preset shortcut catalog available inside the customizable 2-layer Edge Capsule
+    public static let presetEsc = QuickDockItem(
+        id: "preset.esc",
+        title: "Esc",
+        symbol: "escape",
+        kind: .shortcut(key: "Escape", code: "Escape", modifiers: [])
+    )
+    public static let presetCopy = QuickDockItem(
+        id: "preset.copy",
+        title: "⌘C",
+        symbol: "doc.on.doc",
+        kind: .shortcut(key: "c", code: "KeyC", modifiers: ["cmd"])
+    )
+    public static let presetPaste = QuickDockItem(
+        id: "preset.paste",
+        title: "⌘V",
+        symbol: "doc.on.clipboard",
+        kind: .shortcut(key: "v", code: "KeyV", modifiers: ["cmd"])
+    )
+    public static let presetUndo = QuickDockItem(
+        id: "preset.undo",
+        title: "⌘Z",
+        symbol: "arrow.uturn.backward",
+        kind: .shortcut(key: "z", code: "KeyZ", modifiers: ["cmd"])
+    )
+    public static let presetSave = QuickDockItem(
+        id: "preset.save",
+        title: "⌘S",
+        symbol: "square.and.arrow.down",
+        kind: .shortcut(key: "s", code: "KeyS", modifiers: ["cmd"])
+    )
+    public static let presetSpotlight = QuickDockItem(
+        id: "preset.spotlight",
+        title: "⌘Space",
+        symbol: "magnifyingglass",
+        kind: .shortcut(key: " ", code: "Space", modifiers: ["cmd"])
+    )
+
+    public static let presetCapsuleShortcuts: [QuickDockItem] = [
+        .presetEsc,
+        .presetCopy,
+        .presetPaste,
+        .presetUndo,
+        .presetSave,
+        .presetSpotlight
+    ]
+
     public static let defaultPinned: [QuickDockItem] = [
         .missionControl,
         .showDesktop
@@ -283,6 +330,282 @@ public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendabl
     }
 }
 
+// MARK: - 2-Layer Highly Customizable Edge Capsule Configuration
+
+public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
+    case voice
+    case keyboard
+    case paste
+    case audio
+    case settings
+    case disconnect
+    case lockInput
+    case privacy
+    case pip
+    case sendFile
+    case unlockMac
+    case missionControl
+    case showDesktop
+    case shortcut(String)
+
+    public var id: String {
+        switch self {
+        case .voice: return "voice"
+        case .keyboard: return "keyboard"
+        case .paste: return "paste"
+        case .audio: return "audio"
+        case .settings: return "settings"
+        case .disconnect: return "disconnect"
+        case .lockInput: return "lockInput"
+        case .privacy: return "privacy"
+        case .pip: return "pip"
+        case .sendFile: return "sendFile"
+        case .unlockMac: return "unlockMac"
+        case .missionControl: return "missionControl"
+        case .showDesktop: return "showDesktop"
+        case .shortcut(let key): return "shortcut:\(key)"
+        }
+    }
+
+    public static let allBuiltIns: [CapsuleActionID] = [
+        .voice,
+        .keyboard,
+        .paste,
+        .audio,
+        .settings,
+        .disconnect,
+        .lockInput,
+        .privacy,
+        .pip,
+        .sendFile,
+        .unlockMac,
+        .missionControl,
+        .showDesktop
+    ]
+
+    /// `.settings` is movable anywhere across collapsed/expanded layers, but can never be hidden.
+    public var isHideable: Bool {
+        self != .settings
+    }
+
+    public var isDestructive: Bool {
+        self == .disconnect
+    }
+
+    public func localizedTitle(
+        in language: AppLanguage? = nil,
+        shortcutLookup: ((String) -> QuickDockItem?)? = nil
+    ) -> String {
+        switch self {
+        case .voice: return L10n.tr("语音", "Voice", language: language)
+        case .keyboard: return L10n.tr("键盘", "Keyboard", language: language)
+        case .paste: return L10n.tr("粘贴", "Paste", language: language)
+        case .audio: return L10n.tr("声音", "Audio", language: language)
+        case .settings: return L10n.tr("设置", "Settings", language: language)
+        case .disconnect: return L10n.tr("断开连接", "Disconnect", language: language)
+        case .lockInput: return L10n.tr("锁定输入", "Lock Input", language: language)
+        case .privacy: return L10n.tr("隐私屏", "Privacy Screen", language: language)
+        case .pip: return L10n.tr("画中画", "Picture in Picture", language: language)
+        case .sendFile: return L10n.tr("发送文件", "Send File", language: language)
+        case .unlockMac: return KeychainStore.currentBiometricKind().unlockTitle(in: language)
+        case .missionControl: return L10n.tr("调度中心", "Mission Control", language: language)
+        case .showDesktop: return L10n.tr("显示桌面", "Show Desktop", language: language)
+        case .shortcut(let shortcutID):
+            return shortcutLookup?(shortcutID)?.localizedTitle(in: language) ?? shortcutID
+        }
+    }
+
+    public func systemImage(isActive: Bool = false) -> String {
+        switch self {
+        case .voice: return isActive ? "mic.fill" : "mic"
+        case .keyboard: return isActive ? "keyboard.chevron.compact.down" : "keyboard"
+        case .paste: return "doc.on.clipboard"
+        case .audio: return isActive ? "speaker.wave.2.fill" : "speaker.slash"
+        case .settings: return "ellipsis"
+        case .disconnect: return "xmark.circle"
+        case .lockInput: return isActive ? "lock.fill" : "lock"
+        case .privacy: return isActive ? "eye.slash.fill" : "eye.slash"
+        case .pip: return isActive ? "pip.exit" : "pip.enter"
+        case .sendFile: return "doc.badge.arrow.up"
+        case .unlockMac: return KeychainStore.currentBiometricKind().systemImage
+        case .missionControl: return "rectangle.3.group"
+        case .showDesktop: return "menubar.dock.rectangle"
+        case .shortcut: return "command"
+        }
+    }
+}
+
+public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
+    public static let maxCollapsedCount: Int = 3
+
+    public var collapsedItems: [CapsuleActionID]
+    public var expandedItems: [CapsuleActionID]
+
+    public static let defaultLayout = CapsuleLayoutConfig(
+        collapsedItems: [.voice, .keyboard],
+        expandedItems: [.paste, .audio, .settings, .disconnect]
+    )
+
+    public init(
+        collapsedItems: [CapsuleActionID] = defaultLayout.collapsedItems,
+        expandedItems: [CapsuleActionID] = defaultLayout.expandedItems
+    ) {
+        self.collapsedItems = collapsedItems
+        self.expandedItems = expandedItems
+        normalizeInvariants()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case collapsedItems
+        case expandedItems
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.collapsedItems = try c.decodeIfPresent([CapsuleActionID].self, forKey: .collapsedItems)
+            ?? Self.defaultLayout.collapsedItems
+        self.expandedItems = try c.decodeIfPresent([CapsuleActionID].self, forKey: .expandedItems)
+            ?? Self.defaultLayout.expandedItems
+        normalizeInvariants()
+    }
+
+    public var canAddToCollapsed: Bool {
+        collapsedItems.count < Self.maxCollapsedCount
+    }
+
+    public func contains(_ item: CapsuleActionID) -> Bool {
+        collapsedItems.contains(item) || expandedItems.contains(item)
+    }
+
+    /// Returns all available built-ins + shortcuts that are currently hidden from both layers.
+    public func hiddenItems(allShortcuts: [QuickDockItem]) -> [CapsuleActionID] {
+        let active = Set(collapsedItems).union(expandedItems)
+        let builtIns = CapsuleActionID.allBuiltIns.filter { !active.contains($0) }
+        let shortcuts = allShortcuts.map { CapsuleActionID.shortcut($0.id) }.filter { !active.contains($0) }
+        return builtIns + shortcuts
+    }
+
+    /// Moves `item` into the high-frequency collapsed layer (max 3 items).
+    /// Automatically removes `item` from `expandedItems` to maintain zero duplicates.
+    @discardableResult
+    public mutating func moveToCollapsed(_ item: CapsuleActionID, at index: Int? = nil) -> Bool {
+        if let existingIdx = collapsedItems.firstIndex(of: item) {
+            if let index {
+                let clamped = min(max(index, 0), max(collapsedItems.count - 1, 0))
+                if clamped != existingIdx {
+                    collapsedItems.remove(at: existingIdx)
+                    collapsedItems.insert(item, at: clamped)
+                }
+            }
+            normalizeInvariants()
+            return true
+        }
+        guard collapsedItems.count < Self.maxCollapsedCount else {
+            return false
+        }
+        expandedItems.removeAll { $0 == item }
+        if let index {
+            let clamped = min(max(index, 0), collapsedItems.count)
+            collapsedItems.insert(item, at: clamped)
+        } else {
+            collapsedItems.append(item)
+        }
+        normalizeInvariants()
+        return true
+    }
+
+    /// Moves `item` into the mid-frequency expanded layer (automatically removing it from `collapsedItems`).
+    public mutating func moveToExpanded(_ item: CapsuleActionID, at index: Int? = nil) {
+        collapsedItems.removeAll { $0 == item }
+        expandedItems.removeAll { $0 == item }
+        if let index {
+            let clamped = min(max(index, 0), expandedItems.count)
+            expandedItems.insert(item, at: clamped)
+        } else {
+            expandedItems.append(item)
+        }
+        normalizeInvariants()
+    }
+
+    /// Hides `item` from both layers. `.settings` can never be hidden (returns `false`).
+    @discardableResult
+    public mutating func hide(_ item: CapsuleActionID) -> Bool {
+        guard item.isHideable else { return false }
+        collapsedItems.removeAll { $0 == item }
+        expandedItems.removeAll { $0 == item }
+        normalizeInvariants()
+        return true
+    }
+
+    public mutating func reorderCollapsed(fromOffsets source: IndexSet, toOffset destination: Int) {
+        Self.moveElements(in: &collapsedItems, fromOffsets: source, toOffset: destination)
+        normalizeInvariants()
+    }
+
+    public mutating func reorderExpanded(fromOffsets source: IndexSet, toOffset destination: Int) {
+        Self.moveElements(in: &expandedItems, fromOffsets: source, toOffset: destination)
+        normalizeInvariants()
+    }
+
+    public mutating func pruneDeletedShortcut(_ shortcutID: String) {
+        let target = CapsuleActionID.shortcut(shortcutID)
+        collapsedItems.removeAll { $0 == target }
+        expandedItems.removeAll { $0 == target }
+        normalizeInvariants()
+    }
+
+    public mutating func resetToDefault() {
+        self = Self.defaultLayout
+    }
+
+    private mutating func normalizeInvariants() {
+        var seen = Set<CapsuleActionID>()
+        var cleanCollapsed: [CapsuleActionID] = []
+        var overflow: [CapsuleActionID] = []
+
+        for item in collapsedItems where !seen.contains(item) {
+            seen.insert(item)
+            if cleanCollapsed.count < Self.maxCollapsedCount {
+                cleanCollapsed.append(item)
+            } else {
+                overflow.append(item)
+            }
+        }
+
+        var cleanExpanded: [CapsuleActionID] = overflow
+        for item in expandedItems where !seen.contains(item) {
+            seen.insert(item)
+            cleanExpanded.append(item)
+        }
+
+        // Invariant: `.settings` is movable anywhere, but NEVER hidden.
+        if !seen.contains(.settings) {
+            cleanExpanded.append(.settings)
+        }
+
+        collapsedItems = cleanCollapsed
+        expandedItems = cleanExpanded
+    }
+
+    private static func moveElements(
+        in array: inout [CapsuleActionID],
+        fromOffsets source: IndexSet,
+        toOffset destination: Int
+    ) {
+        let moving = source.sorted().compactMap { idx -> CapsuleActionID? in
+            guard idx >= 0 && idx < array.count else { return nil }
+            return array[idx]
+        }
+        guard !moving.isEmpty else { return }
+        let removedBeforeDest = source.filter { $0 < destination }.count
+        for idx in source.sorted(by: >) where idx >= 0 && idx < array.count {
+            array.remove(at: idx)
+        }
+        let targetIndex = min(max(destination - removedBeforeDest, 0), array.count)
+        array.insert(contentsOf: moving, at: targetIndex)
+    }
+}
+
 public struct UserPreferences: Codable, Equatable, Sendable {
     public var trackpadSensitivity: Double
     public var naturalScroll: Bool
@@ -291,6 +614,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
     public var gestureMappings: GestureActionMapping
     public var pinnedQuickDockItems: [QuickDockItem]
     public var customQuickItems: [QuickDockItem]
+    public var capsuleLayout: CapsuleLayoutConfig
     public var quickDockAutoCollapse: Bool
     public var language: AppLanguage
     public var audioMuted: Bool
@@ -304,6 +628,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         gestureMappings: GestureActionMapping = .macDefault,
         pinnedQuickDockItems: [QuickDockItem] = QuickDockItem.defaultPinned,
         customQuickItems: [QuickDockItem] = [],
+        capsuleLayout: CapsuleLayoutConfig = .defaultLayout,
         quickDockAutoCollapse: Bool = true,
         language: AppLanguage = .system,
         audioMuted: Bool = true,
@@ -316,10 +641,23 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         self.gestureMappings = gestureMappings
         self.pinnedQuickDockItems = pinnedQuickDockItems
         self.customQuickItems = customQuickItems
+        self.capsuleLayout = capsuleLayout
         self.quickDockAutoCollapse = quickDockAutoCollapse
         self.language = language
         self.audioMuted = audioMuted
         self.hoverKeyboardCollapsed = hoverKeyboardCollapsed
+    }
+
+    /// Full shortcut pool (preset Mac shortcuts + user-created custom shortcuts) for the customizable Edge Capsule.
+    public var allCapsuleShortcuts: [QuickDockItem] {
+        QuickDockItem.presetCapsuleShortcuts + customQuickItems
+    }
+
+    public func resolveCapsuleShortcut(id: String) -> QuickDockItem? {
+        if let preset = QuickDockItem.presetCapsuleShortcuts.first(where: { $0.id == id }) {
+            return preset
+        }
+        return customQuickItems.first(where: { $0.id == id })
     }
 
     private struct LegacyShortcutMacro: Decodable {
@@ -339,6 +677,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         case gestureMappings
         case pinnedQuickDockItems
         case customQuickItems
+        case capsuleLayout
         case customShortcuts // legacy decode-only migration
         case quickDockAutoCollapse
         case language
@@ -383,6 +722,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
             self.customQuickItems = []
         }
 
+        self.capsuleLayout = try c.decodeIfPresent(CapsuleLayoutConfig.self, forKey: .capsuleLayout) ?? .defaultLayout
         self.quickDockAutoCollapse = try c.decodeIfPresent(Bool.self, forKey: .quickDockAutoCollapse) ?? true
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         self.audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
@@ -398,6 +738,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         try c.encode(gestureMappings, forKey: .gestureMappings)
         try c.encode(pinnedQuickDockItems, forKey: .pinnedQuickDockItems)
         try c.encode(customQuickItems, forKey: .customQuickItems)
+        try c.encode(capsuleLayout, forKey: .capsuleLayout)
         try c.encode(quickDockAutoCollapse, forKey: .quickDockAutoCollapse)
         try c.encode(language, forKey: .language)
         try c.encode(audioMuted, forKey: .audioMuted)
@@ -728,6 +1069,17 @@ public final class HostStore: ObservableObject {
     public func removeCustomQuickItem(id: String) {
         preferences.customQuickItems.removeAll { $0.id == id }
         preferences.pinnedQuickDockItems.removeAll { $0.id == id }
+        preferences.capsuleLayout.pruneDeletedShortcut(id)
+    }
+
+    public func updateCapsuleLayout(_ mutate: (inout CapsuleLayoutConfig) -> Void) {
+        var next = preferences.capsuleLayout
+        mutate(&next)
+        preferences.capsuleLayout = next
+    }
+
+    public func resetCapsuleLayout() {
+        preferences.capsuleLayout = .defaultLayout
     }
 
     public func resetPreferencesToDefault() {
