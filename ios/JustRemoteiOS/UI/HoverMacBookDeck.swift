@@ -215,7 +215,7 @@ struct HoverMacBookDeck: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 26)
+            .frame(height: 28)
             .background {
                 let bar = RoundedRectangle(cornerRadius: 6, style: .continuous)
                 bar.fill(Color(white: 0.055).shadow(.inner(color: .black, radius: 1.5, y: 1)))
@@ -265,7 +265,7 @@ struct HoverMacBookDeck: View {
             // Generous brushed-aluminum clearance below the physical Duo hinge crease (mirrors real MacBook Pro top bezel)
             let topPad: CGFloat = 18
             let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 10)
-            let touchBarH: CGFloat = 32
+            let touchBarH: CGFloat = 34
             let touchBarGap: CGFloat = 4.5
             let spacing: CGFloat = 7
             let availBelowBar = max(geo.size.height - topPad - bottomPad - touchBarH - touchBarGap, 110)
@@ -408,7 +408,7 @@ private struct TouchBarPixelPet: View {
                 Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
                     let grid = activeGrid
                     let rows = grid.count
-                    let cols = grid.first?.count ?? 14
+                    let cols = grid.first?.count ?? 24
                     let px = min(size.width / CGFloat(cols), size.height / CGFloat(rows))
                     let originX = (size.width - px * CGFloat(cols)) * 0.5
                     let originY = size.height - px * CGFloat(rows)
@@ -426,18 +426,18 @@ private struct TouchBarPixelPet: View {
                         }
                     }
                 }
-                .frame(width: 28, height: 20)
+                .frame(width: 36, height: 24)
                 .offset(y: happyBounce ? -2.2 : 0)
 
                 if showHeart {
                     Image(systemName: "heart.fill")
                         .font(.system(size: 7.5, weight: .bold))
                         .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
-                        .offset(x: 3, y: -2)
+                        .offset(x: 2, y: -1)
                         .transition(.scale.combined(with: .opacity))
                 }
             }
-            .frame(width: 34, height: 22)
+            .frame(width: 40, height: 24)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -451,10 +451,10 @@ private struct TouchBarPixelPet: View {
             try? await Task.sleep(for: .milliseconds(initialDelayMs))
             while !Task.isCancelled {
                 altFrame = true
-                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 220 : 380))
+                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 240 : 420))
                 guard !Task.isCancelled else { break }
                 altFrame = false
-                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 2800 : 1900))
+                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 2800 : 1800))
             }
         }
         .onDisappear {
@@ -467,79 +467,106 @@ private struct TouchBarPixelPet: View {
         switch species {
         case .creamBritishShorthair:
             switch ch {
-            case "C": return Color(red: 0.96, green: 0.90, blue: 0.80) // Cream ivory fur
-            case "S": return Color(red: 0.86, green: 0.77, blue: 0.62) // Warm cream shadow
-            case "W": return Color(red: 1.00, green: 0.98, blue: 0.93) // Soft chest highlight
-            case "P": return Color(red: 0.96, green: 0.66, blue: 0.73) // Pink inner ears & nose
-            case "E": return Color(red: 0.85, green: 0.54, blue: 0.17) // Warm amber British Shorthair eyes
-            case "K": return Color(red: 0.28, green: 0.21, blue: 0.16) // Blinking eye line
+            case "O": return Color(red: 0.776, green: 0.667, blue: 0.502) // Warm cream outline
+            case "C": return Color(red: 0.965, green: 0.910, blue: 0.808) // Rich cream-ivory fur
+            case "H": return Color(red: 1.000, green: 0.973, blue: 0.918) // Bright cream highlight
+            case "W": return Color(red: 1.000, green: 0.992, blue: 0.973) // Fluffy white chest & paws
+            case "P": return Color(red: 0.961, green: 0.596, blue: 0.682) // Pink inner ears & nose
+            case "A": return Color(red: 0.863, green: 0.525, blue: 0.110) // Round amber British Shorthair eyes
+            case "D": return Color(red: 0.165, green: 0.110, blue: 0.071) // Dark pupil / blink line
             default: return nil
             }
         case .borderCollie:
             switch ch {
-            case "B": return Color(red: 0.20, green: 0.22, blue: 0.26) // Charcoal-black coat (visible on matte OLED!)
-            case "G": return Color(red: 0.34, green: 0.37, blue: 0.43) // Soft coat rim highlight
-            case "W": return Color(red: 0.97, green: 0.98, blue: 0.99) // Crisp Border Collie white blaze/ruff/paws
-            case "P": return Color(red: 0.95, green: 0.54, blue: 0.66) // Happy pink tongue
-            case "E": return Color(red: 0.92, green: 0.76, blue: 0.48) // Bright expressive eye glint
-            case "N": return Color(red: 0.08, green: 0.09, blue: 0.11) // Nose
+            case "O": return Color(red: 0.329, green: 0.361, blue: 0.424) // Crisp charcoal silhouette rim on OLED
+            case "B": return Color(red: 0.086, green: 0.098, blue: 0.125) // Deep black Border Collie coat
+            case "G": return Color(red: 0.188, green: 0.212, blue: 0.259) // Soft charcoal coat sheen
+            case "W": return Color(red: 0.973, green: 0.980, blue: 0.988) // Snow-white blaze, ruff, socks & tail tip
+            case "P": return Color(red: 0.973, green: 0.518, blue: 0.643) // Happy pink tongue
+            case "K": return Color(red: 0.039, green: 0.043, blue: 0.055) // Eye pupil
+            case "E": return Color(red: 1.000, green: 0.973, blue: 0.878) // Bright eye catchlight
+            case "N": return Color(red: 0.039, green: 0.043, blue: 0.055) // Nose tip
             default: return nil
             }
         }
     }
 
-    // 14×10 pixel sprites — chubby sitting Cream British Shorthair
+    // 24×16 visually verified pixel art — plump Cream British Shorthair with big amber eyes, pink ears/nose & curled tail
     private static let catIdle: [String] = [
-        "..SC.....CS...",
-        "..CPCCCCCPC...",
-        ".CCCCCCCCCCC..",
-        ".CCECCCCCECC..",
-        ".CCCCCPCCCCC..",
-        "..SCCWWWCCS...",
-        "..CCWWWWWCCC..",
-        "..CCWWWWWCCCS.",
-        "..SCCWWWCCC.C.",
-        "...CC.C.CC...."
+        "........................",
+        "..........OO.....OO.....",
+        ".........OCHO...OCHO....",
+        ".........OCPOOOOOCPO....",
+        "...OO...OCCCCCCCCCCCO...",
+        "..OCHO..OCDAWCCCDAWCO...",
+        "..OCCO..OCDAACCCDAACO...",
+        "..OCCO..OCCCCCPPCCCCO...",
+        "..OCCO.OCCCWWWWWWCCCO...",
+        "...OCOOCCCWWWWWWWWCCO...",
+        "...OCCCCCCWWWWWWWWCCO...",
+        "....OCCCCCCWWWWWWCCO....",
+        "....OCCCCCCCWWWWCCO.....",
+        ".....OCCCCCCCCCCCO......",
+        "......OWWO...OWWO.......",
+        ".......OO.....OO........",
     ]
 
     private static let catAlt: [String] = [
-        "..SC.....CS...",
-        "..CPCCCCCPC...",
-        ".CCCCCCCCCCC..",
-        ".CCKCCCCCKCC..",
-        ".CCCCCPCCCCC..",
-        "..SCCWWWCCS...",
-        "..CCWWWWWCCC..",
-        "..CCWWWWWCCCS.",
-        "..SCCWWWCCCC..",
-        "...CC.C.CC...."
+        "........................",
+        "..........OO.....OO.....",
+        ".........OCHO...OCHO....",
+        ".........OCPOOOOOCPO....",
+        "....OO..OCCCCCCCCCCCO...",
+        "...OCHO.OCCCCCCCCCCCO...",
+        "...OCCO.OCDDCCCCDDCCO...",
+        "...OCCO.OCCCCCPPCCCCO...",
+        "...OCCOOCCCWWWWWWCCCO...",
+        "....OCOCCCWWWWWWWWCCO...",
+        "....OCCCCCWWWWWWWWCCO...",
+        "....OCCCCCCWWWWWWCCO....",
+        "....OCCCCCCCWWWWCCO.....",
+        ".....OCCCCCCCCCCCO......",
+        "......OWWO...OWWO.......",
+        ".......OO.....OO........",
     ]
 
-    // 14×10 pixel sprites — sitting Border Collie with white blaze, ruff, socks & wagging white-tip tail
+    // 24×16 visually verified pixel art — Border Collie side profile with long snout, black eye-patch, white ruff/socks & wagging white-tip tail
     private static let collieIdle: [String] = [
-        ".GB......BG...",
-        ".BGBBWWBBGB...",
-        "..BBBWWBBB....",
-        "..BEWWWWEB....",
-        "...BWNNWB.....",
-        "....WPWW......",
-        "..GBWWWWBG..W.",
-        "..BBWWWWBB.B..",
-        "..BGWWWWGBB...",
-        "...WW..WW....."
+        "........................",
+        "......OO....OO..........",
+        ".....OBGO..OBBO.........",
+        "....OBBGOOOGBBBO........",
+        "....OBBWWBBBBBBO........",
+        "..OOOBBWWBKEBBBO.....OO.",
+        ".ONWWBWWWBBBGBBO....OWWO",
+        ".ONWWWWWWWWWGBBO...OWBBO",
+        "..OOOWWPPWWWBBOO...OBGBO",
+        ".....OOWWWWWWWBBBOOBGBO.",
+        "......OWWWWWWWBBBBBGGO..",
+        "......OWWWWWWWBBBBBBBO..",
+        ".......OWWWWWBBBBBBBO...",
+        ".......OWWO.OOBB.OWWO...",
+        ".......OWWO......OWWO...",
+        "........OO........OO....",
     ]
 
     private static let collieAlt: [String] = [
-        ".GB......BG...",
-        ".BGBBWWBBGB...",
-        "..BBBWWBBB....",
-        "..BEWWWWEB....",
-        "...BWNNWB.....",
-        "....WPWW...W..",
-        "..GBWWWWBGB...",
-        "..BBWWWWBB....",
-        "..BGWWWWGB....",
-        "...WW..WW....."
+        "........................",
+        "......OO....OO..........",
+        ".....OBGO..OBBO.........",
+        "....OBBGOOOGBBBO....OO..",
+        "....OBBWWBBBBBBO...OWWO.",
+        "..OOOBBWWBKEBBBO...OWBO.",
+        ".ONWWBWWWBBBGBBO...OBGO.",
+        ".ONWWWWWWWWWGBBO...OBBO.",
+        "..OOOWWPPWWWBBOO..OBGBO.",
+        ".....OOWWWWWWWBBBOOBGO..",
+        "......OWWWWWWWBBBBBGGO..",
+        "......OWWWWWWWBBBBBBBO..",
+        ".......OWWWWWBBBBBBBO...",
+        ".......OWWO.OOBB.OWWO...",
+        ".......OWWO......OWWO...",
+        "........OO........OO....",
     ]
 }
 
