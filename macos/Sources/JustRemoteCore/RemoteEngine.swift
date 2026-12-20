@@ -3,6 +3,7 @@ import ApplicationServices
 import Combine
 import CoreGraphics
 @preconcurrency import CoreMedia
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -2349,9 +2350,14 @@ public final class RemoteEngine: ObservableObject {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: error.localizedDescription), to: session)
             }
 
-        case .fileDropFinish(let id, let revealInFinder):
+        case .fileDropFinish(let id, let revealInFinder, let sha256):
             do {
-                let saved = try fileDropReceiver.finish(sessionID: session.id, id: id, revealInFinder: revealInFinder)
+                let saved = try fileDropReceiver.finish(
+                    sessionID: session.id,
+                    id: id,
+                    revealInFinder: revealInFinder,
+                    expectedSHA256: sha256
+                )
                 sendEncodable(FileDropResultMessage(id: id, ok: true, savedName: saved.savedName, message: ""), to: session)
             } catch let err as FileDropReceiver.FileDropError {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: err.userMessage), to: session)
@@ -3087,16 +3093,48 @@ public final class RemoteEngine: ObservableObject {
                     )
                     return
                 }
+                guard size == offered.totalBytes else {
+                    self?.sendEncodable(
+                        FileFetchResultMessage(id: id, ok: false, message: "文件在复制后发生变化，请在 Mac 上重新复制"),
+                        to: session
+                    )
+                    return
+                }
 
                 let handle = try FileHandle(forReadingFrom: offered.url)
                 defer { try? handle.close() }
 
                 let totalChunks = max(1, (size + chunkBytes - 1) / chunkBytes)
+                let pacingNs: UInt64 = (session.wireTransport == "tailscale") ? 10_000_000 : 4_000_000
+                var hasher = SHA256()
+                var sentBytes = 0
                 var index = 0
                 while index < totalChunks {
                     guard !Task.isCancelled, let self else { return }
-                    let chunkData = try handle.read(upToCount: chunkBytes) ?? Data()
+
+                    // Backpressure for slow 5G / congested DERP links: wait up to 15s for outbound queue to drain.
+                    var waitedMs = 0
+                    while session.isOutboundQueueSaturated {
+                        guard !Task.isCancelled else { return }
+                        if waitedMs >= 15_000 {
+                            self.sendEncodable(
+                                FileFetchResultMessage(id: id, ok: false, message: "网络拥塞导致文件发送超时，请重试"),
+                                to: session
+                            )
+                            return
+                        }
+                        try? await Task.sleep(nanoseconds: 25_000_000)
+                        waitedMs += 25
+                    }
+
+                    let remaining = size - sentBytes
+                    let toRead = min(chunkBytes, remaining)
+                    guard toRead > 0 else { break }
+                    let chunkData = try handle.read(upToCount: toRead) ?? Data()
                     if chunkData.isEmpty { break }
+
+                    hasher.update(data: chunkData)
+                    sentBytes += chunkData.count
                     let msg = FileFetchChunkMessage(
                         id: id,
                         index: index,
@@ -3106,11 +3144,19 @@ public final class RemoteEngine: ObservableObject {
                     self.sendEncodable(msg, to: session)
                     index += 1
                     if index < totalChunks {
-                        try? await Task.sleep(nanoseconds: 4_000_000)
+                        try? await Task.sleep(nanoseconds: pacingNs)
                     }
                 }
                 guard !Task.isCancelled, let self else { return }
-                self.sendEncodable(FileFetchResultMessage(id: id, ok: true, message: ""), to: session)
+                guard sentBytes == size && index == totalChunks else {
+                    self.sendEncodable(
+                        FileFetchResultMessage(id: id, ok: false, message: "文件在传输过程中发生变化，请重试"),
+                        to: session
+                    )
+                    return
+                }
+                let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                self.sendEncodable(FileFetchResultMessage(id: id, ok: true, message: "", sha256: digestHex), to: session)
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.sendEncodable(

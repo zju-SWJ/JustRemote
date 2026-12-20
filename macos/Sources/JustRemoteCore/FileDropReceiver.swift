@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import os
 
@@ -16,6 +17,7 @@ public final class FileDropReceiver: @unchecked Sendable {
         case invalidChunkIndex
         case invalidBase64
         case emptyFile
+        case integrityMismatch
         case ioFailed(String)
 
         public var userMessage: String {
@@ -27,6 +29,7 @@ public final class FileDropReceiver: @unchecked Sendable {
             case .invalidChunkIndex: return "文件分片顺序无效"
             case .invalidBase64: return "文件数据解码失败"
             case .emptyFile: return "文件内容为空"
+            case .integrityMismatch: return "文件传输不完整或校验失败，请重试"
             case .ioFailed(let detail): return "保存文件失败：\(detail)"
             }
         }
@@ -44,6 +47,7 @@ public final class FileDropReceiver: @unchecked Sendable {
         var handle: FileHandle?
         var nextIndex: Int = 0
         var receivedBytes: Int = 0
+        var hasher = SHA256()
 
         init(sanitizedName: String, expectedBytes: Int, tempURL: URL, handle: FileHandle) {
             self.sanitizedName = sanitizedName
@@ -199,13 +203,14 @@ public final class FileDropReceiver: @unchecked Sendable {
                 throw FileDropError.invalidChunkIndex
             }
             let newTotal = transfer.receivedBytes + chunkData.count
-            let declaredCeiling = transfer.expectedBytes > 0 ? min(Self.maxFileBytes, transfer.expectedBytes + 65_536) : Self.maxFileBytes
+            let declaredCeiling = transfer.expectedBytes > 0 ? min(Self.maxFileBytes, transfer.expectedBytes) : Self.maxFileBytes
             guard newTotal <= Self.maxFileBytes, newTotal <= declaredCeiling else {
                 map.removeValue(forKey: key)?.closeAndRemoveTemp()
                 throw FileDropError.fileTooLarge
             }
             do {
                 try handle.write(contentsOf: chunkData)
+                transfer.hasher.update(data: chunkData)
                 transfer.receivedBytes = newTotal
                 transfer.nextIndex += 1
             } catch {
@@ -215,7 +220,12 @@ public final class FileDropReceiver: @unchecked Sendable {
         }
     }
 
-    public func finish(sessionID: UUID, id: String, revealInFinder: Bool) throws -> (savedName: String, url: URL) {
+    public func finish(
+        sessionID: UUID,
+        id: String,
+        revealInFinder: Bool,
+        expectedSHA256: String? = nil
+    ) throws -> (savedName: String, url: URL) {
         let key = TransferKey(sessionID: sessionID, transferID: id)
         guard let transfer = lock.withLock({ $0.removeValue(forKey: key) }) else {
             throw FileDropError.transferNotFound
@@ -233,6 +243,19 @@ public final class FileDropReceiver: @unchecked Sendable {
         guard transfer.receivedBytes > 0 else {
             transfer.closeAndRemoveTemp()
             throw FileDropError.emptyFile
+        }
+
+        if transfer.expectedBytes > 0 && transfer.receivedBytes != transfer.expectedBytes {
+            transfer.closeAndRemoveTemp()
+            throw FileDropError.integrityMismatch
+        }
+
+        if let expectedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedHash.isEmpty {
+            let actualHash = transfer.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
+                transfer.closeAndRemoveTemp()
+                throw FileDropError.integrityMismatch
+            }
         }
 
         let fm = FileManager.default

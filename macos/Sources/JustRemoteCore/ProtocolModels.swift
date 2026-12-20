@@ -783,12 +783,14 @@ public struct FileFetchResultMessage: Codable, Sendable, Equatable {
     public let id: String
     public let ok: Bool
     public let message: String
+    public let sha256: String?
 
-    public init(id: String, ok: Bool, message: String) {
+    public init(id: String, ok: Bool, message: String, sha256: String? = nil) {
         self.type = "fileFetchResult"
         self.id = id
         self.ok = ok
         self.message = message
+        self.sha256 = sha256
     }
 }
 
@@ -872,7 +874,7 @@ public enum ClientControlMessage: Sendable, Equatable {
     case clipboardImageSet(dataBase64: String, paste: Bool)
     case fileDropStart(id: String, fileName: String, totalBytes: Int)
     case fileDropChunk(id: String, index: Int, dataBase64: String)
-    case fileDropFinish(id: String, revealInFinder: Bool)
+    case fileDropFinish(id: String, revealInFinder: Bool, sha256: String?)
     case fileFetchRequest(id: String)
     case action(name: String, params: [String: String])
 
@@ -1057,7 +1059,8 @@ public enum ClientControlMessage: Sendable, Equatable {
         case "fileDropFinish":
             guard let id = dict["id"] as? String else { return nil }
             let reveal = (dict["revealInFinder"] as? Bool) ?? false
-            return .fileDropFinish(id: id, revealInFinder: reveal)
+            let sha256 = dict["sha256"] as? String
+            return .fileDropFinish(id: id, revealInFinder: reveal, sha256: sha256)
 
         case "fileFetchRequest":
             guard let id = dict["id"] as? String, !id.isEmpty else { return nil }

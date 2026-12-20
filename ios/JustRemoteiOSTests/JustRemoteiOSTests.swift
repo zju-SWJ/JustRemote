@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreMedia
+import CryptoKit
 import Foundation
 import ImageIO
 import Network
@@ -1765,7 +1766,7 @@ final class JustRemoteiOSTests: XCTestCase {
     }
 
     @MainActor
-    func testMacToPhoneFileOfferDecodingSanitizationAndChunkAssembly() throws {
+    func testMacToPhoneFileOfferDecodingSanitizationAndChunkAssembly() async throws {
         // 1. Decode S2C clipboardFileOffer, fileFetchChunk, fileFetchResult
         let offerJSON = #"{"type":"clipboardFileOffer","id":"offer-42","fileName":"report.pdf","totalBytes":11,"ts":1700000000}"#
         let decodedOffer = try XCTUnwrap(ServerMessage.decode(from: offerJSON))
@@ -1783,7 +1784,7 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertEqual(RemoteClient.sanitizeIncomingFileName("   "), "JustRemoteFile")
         XCTAssertEqual(RemoteClient.sanitizeIncomingFileName("Desktop/我的报告.pdf"), "我的报告.pdf")
 
-        // 3. Multi-chunk assembly writes exact file bytes and cleans up temp file on dismissal
+        // 3. Multi-chunk assembly with valid SHA-256 writes exact bytes and cleans up on dismissal
         let suiteName = "com.sunwujie.justremote.tests.filefetch.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1796,20 +1797,47 @@ final class JustRemoteiOSTests: XCTestCase {
         client.beginIncomingFileTransfer(for: offer, sendRequest: false)
         XCTAssertNotNil(client.incomingFileProgress)
 
+        let fullData = Data("Hello World".utf8)
+        let validSHA256 = SHA256.hash(data: fullData).map { String(format: "%02x", $0) }.joined()
         let part1 = Data("Hello ".utf8).base64EncodedString()
         let part2 = Data("World".utf8).base64EncodedString()
         client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-42", index: 0, totalChunks: 2, dataBase64: part1))
         client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-42", index: 1, totalChunks: 2, dataBase64: part2))
-        client.handleIncomingFileResult(FileFetchResultMessage(type: "fileFetchResult", id: "offer-42", ok: true, message: ""))
+        client.handleIncomingFileResult(FileFetchResultMessage(type: "fileFetchResult", id: "offer-42", ok: true, message: "", sha256: validSHA256))
 
         XCTAssertNil(client.incomingFileProgress)
         let savedURL = try XCTUnwrap(client.receivedMacFileURL)
         XCTAssertEqual(savedURL.lastPathComponent, "report.pdf")
-        XCTAssertEqual(try Data(contentsOf: savedURL), Data("Hello World".utf8))
+        XCTAssertEqual(try Data(contentsOf: savedURL), fullData)
 
         client.clearReceivedMacFile()
         XCTAssertNil(client.receivedMacFileURL)
         XCTAssertFalse(FileManager.default.fileExists(atPath: savedURL.path))
+
+        // 4. Regression: iPhone expects 11 bytes, receives only 6 bytes, server sends ok=true -> MUST reject & NEVER open Share Sheet
+        let shortOffer = ClipboardFileOfferMessage(id: "offer-short", fileName: "short.pdf", totalBytes: 11)
+        client.beginIncomingFileTransfer(for: shortOffer, sendRequest: false)
+        client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-short", index: 0, totalChunks: 2, dataBase64: part1))
+        client.handleIncomingFileResult(FileFetchResultMessage(type: "fileFetchResult", id: "offer-short", ok: true, message: ""))
+        XCTAssertNil(client.receivedMacFileURL, "Truncated 6/11-byte file must NEVER be offered to Share Sheet")
+        XCTAssertNil(client.incomingFileProgress)
+
+        // 5. Regression: SHA-256 mismatch rejects even when byte count & chunk count match
+        let badHashOffer = ClipboardFileOfferMessage(id: "offer-badhash", fileName: "tampered.pdf", totalBytes: 11)
+        client.beginIncomingFileTransfer(for: badHashOffer, sendRequest: false)
+        client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-badhash", index: 0, totalChunks: 2, dataBase64: part1))
+        client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-badhash", index: 1, totalChunks: 2, dataBase64: part2))
+        client.handleIncomingFileResult(FileFetchResultMessage(type: "fileFetchResult", id: "offer-badhash", ok: true, message: "", sha256: "0000000000000000000000000000000000000000000000000000000000000000"))
+        XCTAssertNil(client.receivedMacFileURL, "Corrupted SHA-256 file must NEVER be offered to Share Sheet")
+
+        // 6. Regression: per-chunk inactivity timeout cleans up stalled transfer automatically
+        client.incomingFileIdleTimeoutSeconds = 0.12
+        let stallOffer = ClipboardFileOfferMessage(id: "offer-stall", fileName: "stall.pdf", totalBytes: 1024)
+        client.beginIncomingFileTransfer(for: stallOffer, sendRequest: false)
+        XCTAssertNotNil(client.incomingFileProgress)
+        try? await Task.sleep(for: .milliseconds(260))
+        XCTAssertNil(client.incomingFileProgress, "Stalled file fetch must auto-timeout and clear progress spinner")
+        XCTAssertNil(client.receivedMacFileURL)
     }
 
     // MARK: - Helpers

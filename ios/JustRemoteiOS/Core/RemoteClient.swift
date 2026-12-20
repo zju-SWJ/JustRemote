@@ -1,6 +1,7 @@
 import Combine
 import CoreGraphics
 @preconcurrency import CoreMedia
+import CryptoKit
 import Foundation
 import Network
 import os
@@ -268,7 +269,11 @@ public final class RemoteClient: ObservableObject {
     private var toastClearTask: Task<Void, Never>?
     private var badgeClearTask: Task<Void, Never>?
     private var fileOfferDismissTask: Task<Void, Never>?
+    private var incomingFileTimeoutTask: Task<Void, Never>?
+    private var outgoingFileResultTimeoutTask: Task<Void, Never>?
     private var activeIncomingFile: IncomingFileTransfer?
+    /// Per-chunk inactivity timeout for Mac -> iPhone file fetch (reset on every chunk so slow 5G works smoothly).
+    public var incomingFileIdleTimeoutSeconds: TimeInterval = 15.0
     private var lockEpoch: Int = 0
 
     private final class IncomingFileTransfer {
@@ -280,6 +285,8 @@ public final class RemoteClient: ObservableObject {
         var fileHandle: FileHandle?
         var receivedBytes: Int = 0
         var nextExpectedIndex: Int = 0
+        var expectedTotalChunks: Int?
+        var hasher = SHA256()
 
         init(id: String, fileName: String, expectedBytes: Int, tempDirURL: URL, fileURL: URL, fileHandle: FileHandle) {
             self.id = id
@@ -1051,14 +1058,17 @@ public final class RemoteClient: ObservableObject {
 
         var chunkIndex = 0
         var bytesSent = 0
-        while true {
+        var hasher = SHA256()
+        let pacingNs: UInt64 = (activeTransport == .tailscale) ? 10_000_000 : 2_000_000
+        while bytesSent < fileSize {
             guard sessionNonce == activeNonce, connectionState.isConnected else {
                 fileTransferProgress = nil
                 return
             }
+            let toRead = min(chunkBytes, fileSize - bytesSent)
             let chunk: Data
             do {
-                guard let readData = try handle.read(upToCount: chunkBytes), !readData.isEmpty else {
+                guard let readData = try handle.read(upToCount: toRead), !readData.isEmpty else {
                     break
                 }
                 chunk = readData
@@ -1068,6 +1078,7 @@ public final class RemoteClient: ObservableObject {
                 return
             }
 
+            hasher.update(data: chunk)
             let encoded = chunk.base64EncodedString()
             sendControl(ClientMessageEncoder.FileDropChunkMessage(
                 id: transferID,
@@ -1077,17 +1088,35 @@ public final class RemoteClient: ObservableObject {
             chunkIndex += 1
             bytesSent += chunk.count
             fileTransferProgress = min(0.95, Double(bytesSent) / Double(max(fileSize, 1)))
-            await Task.yield()
+            if bytesSent < fileSize {
+                try? await Task.sleep(nanoseconds: pacingNs)
+            }
         }
 
         guard sessionNonce == activeNonce, connectionState.isConnected else {
             fileTransferProgress = nil
             return
         }
+        guard bytesSent == fileSize else {
+            fileTransferProgress = nil
+            showToast(.warning, L10n.tr("文件读取不完整，请重试", "File changed during read, please retry"))
+            return
+        }
+        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         sendControl(ClientMessageEncoder.FileDropFinishMessage(
             id: transferID,
-            revealInFinder: revealInFinder
+            revealInFinder: revealInFinder,
+            sha256: digestHex
         ))
+        outgoingFileResultTimeoutTask?.cancel()
+        outgoingFileResultTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, let self, self.sessionNonce == activeNonce else { return }
+            if self.fileTransferProgress != nil {
+                self.fileTransferProgress = nil
+                self.showToast(.warning, L10n.tr("文件保存确认超时，请检查 Mac 下载目录", "File transfer confirmation timed out"))
+            }
+        }
     }
 
     public nonisolated static func isActionAllowedInObserveOnly(_ action: HostAction) -> Bool {
@@ -1698,6 +1727,8 @@ public final class RemoteClient: ObservableObject {
             applyScreenLockState(locked: state.locked, isFreshConnect: false)
 
         case .fileDropResult(let res):
+            outgoingFileResultTimeoutTask?.cancel()
+            outgoingFileResultTimeoutTask = nil
             fileTransferProgress = nil
             if res.ok {
                 let name = res.savedName ?? "File"
@@ -2137,6 +2168,10 @@ public final class RemoteClient: ObservableObject {
         displayAdaptationSettleTask = nil
         fileOfferDismissTask?.cancel()
         fileOfferDismissTask = nil
+        incomingFileTimeoutTask?.cancel()
+        incomingFileTimeoutTask = nil
+        outgoingFileResultTimeoutTask?.cancel()
+        outgoingFileResultTimeoutTask = nil
         activeIncomingFile?.cleanupFiles()
         activeIncomingFile = nil
         incomingFileProgress = nil
@@ -2344,6 +2379,7 @@ public final class RemoteClient: ObservableObject {
                 fileHandle: handle
             )
             incomingFileProgress = 0.02
+            armIncomingFileTimeout(for: offer.id)
             if sendRequest {
                 HapticFeedback.light()
                 sendControl(ClientMessageEncoder.FileFetchRequestMessage(id: offer.id))
@@ -2351,6 +2387,22 @@ public final class RemoteClient: ObservableObject {
         } catch {
             try? FileManager.default.removeItem(at: dirURL)
             showToast(.warning, L10n.tr("无法准备本地文件缓存", "Could not prepare local file cache"))
+        }
+    }
+
+    private func armIncomingFileTimeout(for transferID: String) {
+        incomingFileTimeoutTask?.cancel()
+        let timeoutSeconds = max(incomingFileIdleTimeoutSeconds, 0.05)
+        incomingFileTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled, let self else { return }
+            guard let transfer = self.activeIncomingFile, transfer.id == transferID else { return }
+            transfer.cleanupFiles()
+            self.activeIncomingFile = nil
+            self.incomingFileProgress = nil
+            self.incomingFileTimeoutTask = nil
+            HapticFeedback.trigger(.warning)
+            self.showToast(.warning, L10n.tr("文件获取超时，请重试", "File download timed out"))
         }
     }
 
@@ -2368,45 +2420,89 @@ public final class RemoteClient: ObservableObject {
 
     public func handleIncomingFileChunk(_ chunk: FileFetchChunkMessage) {
         guard let transfer = activeIncomingFile, transfer.id == chunk.id else { return }
+        if let expectedChunks = transfer.expectedTotalChunks {
+            guard chunk.totalChunks == expectedChunks else {
+                abortIncomingFileTransfer(transfer, message: L10n.tr("文件分片校验失败，请重试", "File chunk count mismatch"))
+                return
+            }
+        } else {
+            guard chunk.totalChunks > 0 else {
+                abortIncomingFileTransfer(transfer, message: L10n.tr("文件分片校验失败，请重试", "Invalid file chunk metadata"))
+                return
+            }
+            transfer.expectedTotalChunks = chunk.totalChunks
+        }
+
         guard chunk.index == transfer.nextExpectedIndex,
+              chunk.index < chunk.totalChunks,
               let data = Data(base64Encoded: chunk.dataBase64),
+              !data.isEmpty,
+              transfer.receivedBytes + data.count <= transfer.expectedBytes,
               transfer.receivedBytes + data.count <= 50 * 1024 * 1024 else {
-            transfer.cleanupFiles()
-            activeIncomingFile = nil
-            incomingFileProgress = nil
-            showToast(.warning, L10n.tr("文件接收异常，请重试", "File download interrupted"))
+            abortIncomingFileTransfer(transfer, message: L10n.tr("文件接收异常，请重试", "File download interrupted"))
             return
         }
 
         do {
             try transfer.fileHandle?.write(contentsOf: data)
+            transfer.hasher.update(data: data)
             transfer.receivedBytes += data.count
             transfer.nextExpectedIndex += 1
             let denom = max(transfer.expectedBytes, 1)
             incomingFileProgress = min(max(Double(transfer.receivedBytes) / Double(denom), 0.05), 0.99)
+            armIncomingFileTimeout(for: transfer.id)
         } catch {
-            transfer.cleanupFiles()
-            activeIncomingFile = nil
-            incomingFileProgress = nil
-            showToast(.warning, L10n.tr("写入临时文件失败", "Failed to write temporary file"))
+            abortIncomingFileTransfer(transfer, message: L10n.tr("写入临时文件失败", "Failed to write temporary file"))
         }
     }
 
     public func handleIncomingFileResult(_ result: FileFetchResultMessage) {
         guard let transfer = activeIncomingFile, transfer.id == result.id else { return }
+        incomingFileTimeoutTask?.cancel()
+        incomingFileTimeoutTask = nil
         activeIncomingFile = nil
         incomingFileProgress = nil
 
-        guard result.ok, transfer.receivedBytes > 0 else {
+        guard result.ok else {
             transfer.cleanupFiles()
             HapticFeedback.trigger(.warning)
             showToast(.warning, result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : result.message)
             return
         }
 
+        // Strict integrity gate: exact byte count, exact chunk count, and SHA-256 digest (when provided).
+        let bytesComplete = transfer.receivedBytes > 0 && transfer.receivedBytes == transfer.expectedBytes
+        let chunksComplete = (transfer.expectedTotalChunks != nil && transfer.nextExpectedIndex == transfer.expectedTotalChunks)
+        guard bytesComplete && chunksComplete else {
+            transfer.cleanupFiles()
+            HapticFeedback.trigger(.warning)
+            showToast(.warning, L10n.tr("文件传输不完整，请重试", "Incomplete file transfer, please retry"))
+            return
+        }
+
+        if let expectedHash = result.sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedHash.isEmpty {
+            let actualHash = transfer.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
+                transfer.cleanupFiles()
+                HapticFeedback.trigger(.warning)
+                showToast(.warning, L10n.tr("文件校验失败，请重试", "File integrity check failed"))
+                return
+            }
+        }
+
         transfer.closeHandle()
         HapticFeedback.trigger(.success)
         receivedMacFileURL = transfer.fileURL
+    }
+
+    private func abortIncomingFileTransfer(_ transfer: IncomingFileTransfer, message: String) {
+        incomingFileTimeoutTask?.cancel()
+        incomingFileTimeoutTask = nil
+        transfer.cleanupFiles()
+        activeIncomingFile = nil
+        incomingFileProgress = nil
+        HapticFeedback.trigger(.warning)
+        showToast(.warning, message)
     }
 
     /// Processes a real-time S2C `privacyState` broadcast (also exposed internally for unit testing).
@@ -2433,6 +2529,10 @@ public final class RemoteClient: ObservableObject {
         } else {
             fileOfferDismissTask?.cancel()
         fileOfferDismissTask = nil
+        incomingFileTimeoutTask?.cancel()
+        incomingFileTimeoutTask = nil
+        outgoingFileResultTimeoutTask?.cancel()
+        outgoingFileResultTimeoutTask = nil
         activeIncomingFile?.cleanupFiles()
         activeIncomingFile = nil
         incomingFileProgress = nil
@@ -2454,6 +2554,10 @@ public final class RemoteClient: ObservableObject {
         autoUnlockEpochTriggered = lockEpoch
         fileOfferDismissTask?.cancel()
         fileOfferDismissTask = nil
+        incomingFileTimeoutTask?.cancel()
+        incomingFileTimeoutTask = nil
+        outgoingFileResultTimeoutTask?.cancel()
+        outgoingFileResultTimeoutTask = nil
         activeIncomingFile?.cleanupFiles()
         activeIncomingFile = nil
         incomingFileProgress = nil

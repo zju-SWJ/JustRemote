@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Network
 import XCTest
@@ -3405,11 +3406,12 @@ final class JustRemoteCoreTests: XCTestCase {
         }
         XCTAssertEqual(rejectedOK, false)
 
-        // 4) Request the real offered ID -> verify multi-chunk byte-for-byte reassembly
+        // 4) Request the real offered ID -> verify multi-chunk byte-for-byte reassembly + SHA-256 integrity
         try await ws.send(.string(#"{"type":"fileFetchRequest","id":"\#(offer.id)"}"#))
         var assembled = Data()
         var chunkCount = 0
         var fetchOK = false
+        var fetchSHA256: String?
         for _ in 0..<40 {
             let msg = try await ws.receive()
             if case .string(let text) = msg, let data = text.data(using: .utf8) {
@@ -3425,14 +3427,51 @@ final class JustRemoteCoreTests: XCTestCase {
                           res.type == "fileFetchResult",
                           res.id == offer.id {
                     fetchOK = res.ok
+                    fetchSHA256 = res.sha256
                     break
                 }
             }
         }
 
+        let expectedHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         XCTAssertTrue(fetchOK)
         XCTAssertEqual(chunkCount, 2)
         XCTAssertEqual(assembled, payload)
+        XCTAssertEqual(fetchSHA256, expectedHash)
+
+        // 5) Regression: if offered 600 KB file is truncated to 6 bytes before fetch, Mac MUST report ok == false (never ok == true!)
+        try Data("123456".utf8).write(to: fileURL)
+        try await ws.send(.string(#"{"type":"fileFetchRequest","id":"\#(offer.id)"}"#))
+        var truncatedResultOK: Bool?
+        for _ in 0..<25 {
+            let msg = try await ws.receive()
+            if case .string(let text) = msg,
+               let data = text.data(using: .utf8),
+               let res = try? JSONDecoder().decode(FileFetchResultMessage.self, from: data),
+               res.type == "fileFetchResult",
+               res.id == offer.id {
+                truncatedResultOK = res.ok
+                break
+            }
+        }
+        XCTAssertEqual(truncatedResultOK, false, "Truncated 6-byte read for 600 KB offer must fail, never report ok: true")
+
+        // 6) Regression: FileDropReceiver (iPhone -> Mac) rejects truncated byte count & wrong SHA-256
+        let dropDir = tempDir.appendingPathComponent("drops", isDirectory: true)
+        let receiver = FileDropReceiver(destinationDirectory: dropDir, isDryRun: true)
+        let sid = UUID()
+        try receiver.start(sessionID: sid, id: "trunc-1", fileName: "short.bin", totalBytes: 100)
+        try receiver.appendChunk(sessionID: sid, id: "trunc-1", index: 0, dataBase64: Data("123456".utf8).base64EncodedString())
+        XCTAssertThrowsError(try receiver.finish(sessionID: sid, id: "trunc-1", revealInFinder: false)) { err in
+            XCTAssertEqual(err as? FileDropReceiver.FileDropError, .integrityMismatch)
+        }
+
+        try receiver.start(sessionID: sid, id: "badhash-1", fileName: "hash.bin", totalBytes: 6)
+        try receiver.appendChunk(sessionID: sid, id: "badhash-1", index: 0, dataBase64: Data("123456".utf8).base64EncodedString())
+        XCTAssertThrowsError(try receiver.finish(sessionID: sid, id: "badhash-1", revealInFinder: false, expectedSHA256: "deadbeef")) { err in
+            XCTAssertEqual(err as? FileDropReceiver.FileDropError, .integrityMismatch)
+        }
+
         ws.cancel(with: .goingAway, reason: nil)
     }
 

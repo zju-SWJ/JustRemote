@@ -692,6 +692,15 @@ public struct FileFetchResultMessage: Codable, Sendable, Equatable {
     public let id: String
     public let ok: Bool
     public let message: String
+    public let sha256: String?
+
+    public init(type: String = "fileFetchResult", id: String, ok: Bool, message: String, sha256: String? = nil) {
+        self.type = type
+        self.id = id
+        self.ok = ok
+        self.message = message
+        self.sha256 = sha256
+    }
 }
 
 public struct AuthChallengeMessage: Codable, Sendable, Equatable {
@@ -1031,10 +1040,12 @@ public enum ClientMessageEncoder {
         public let type = "fileDropFinish"
         public let id: String
         public let revealInFinder: Bool
+        public let sha256: String?
 
-        public init(id: String, revealInFinder: Bool = false) {
+        public init(id: String, revealInFinder: Bool = false, sha256: String? = nil) {
             self.id = id
             self.revealInFinder = revealInFinder
+            self.sha256 = sha256
         }
     }
 
