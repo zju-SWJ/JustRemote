@@ -840,8 +840,9 @@ public final class RemoteClient: ObservableObject {
     /// encrypted v1.3 `typePassword` (never touching `UIPasteboard` and never logging the password).
     public func sendBiometricPassword(submit: Bool = true) async {
         guard !isObserveOnly, connectionState.isConnected, let host = activeHost else { return }
+        let bioKind = KeychainStore.currentBiometricKind()
         do {
-            let reason = L10n.tr("验证面容以解锁 \(host.hostName)", "Authenticate to unlock \(host.hostName)")
+            let reason = bioKind.authReason(hostName: host.hostName)
             guard let password = try await hostStore.loadBiometricPassword(for: host.id, reason: reason),
                   !password.isEmpty else {
                 return
@@ -850,9 +851,9 @@ public final class RemoteClient: ObservableObject {
             sendControl(ClientMessageEncoder.TypePasswordMessage(password: password, submit: submit))
             HapticFeedback.light()
         } catch let err as KeychainError where err == .authenticationCancelled {
-            // User cancelled Face ID silently — no noisy error toast.
+            // User cancelled biometric prompt silently — no noisy error toast.
         } catch {
-            showToast(.warning, L10n.tr("面容验证未通过", "Biometric authentication failed"))
+            showToast(.warning, bioKind.failureToast())
         }
     }
 

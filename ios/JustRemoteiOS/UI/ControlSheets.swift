@@ -24,6 +24,10 @@ struct ControlCenterSheet: View {
         return client.hasBiometricPasswordForActiveHost
     }
 
+    private var biometricKind: BiometricKind {
+        KeychainStore.currentBiometricKind()
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -59,6 +63,7 @@ struct ControlCenterSheet: View {
                 if let hostID = client.activeHost?.id {
                     BiometricPasswordSetupSheet(
                         language: lang,
+                        biometricKind: biometricKind,
                         hasExistingPassword: hasSavedBiometricPassword,
                         onSave: { password in
                             try hostStore.saveBiometricPassword(password, for: hostID)
@@ -155,7 +160,7 @@ struct ControlCenterSheet: View {
         }
     }
 
-    // MARK: - Face ID Mac Unlock & Observe-Only Mode
+    // MARK: - Dynamic Touch ID / Face ID Mac Unlock & Observe-Only Mode
 
     private var sessionToolsSection: some View {
         Section {
@@ -173,7 +178,7 @@ struct ControlCenterSheet: View {
                         }
                     } label: {
                         HStack(spacing: 12) {
-                            Label(L10n.tr("面容解锁 Mac", "Face ID Mac Unlock", language: lang), systemImage: "faceid")
+                            Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
                                 .foregroundStyle(.primary)
                             Spacer()
                             if !hasSavedBiometricPassword {
@@ -310,10 +315,11 @@ struct ControlCenterSheet: View {
     }
 }
 
-// MARK: - Minimal Face ID Keychain Mac Unlock Password Sheet
+// MARK: - Minimal Biometric Keychain Mac Unlock Password Sheet
 
 private struct BiometricPasswordSetupSheet: View {
     let language: AppLanguage
+    let biometricKind: BiometricKind
     let hasExistingPassword: Bool
     let onSave: (String) throws -> Void
     let onRemove: () -> Void
@@ -331,11 +337,7 @@ private struct BiometricPasswordSetupSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 } footer: {
-                    Text(L10n.tr(
-                        "仅存于本机面容钥匙串，绝不经过剪贴板。",
-                        "Stored only in this device's Face ID Keychain — never touches the clipboard.",
-                        language: language
-                    ))
+                    Text(biometricKind.keychainNotice(in: language))
                 }
 
                 if let errorMessage {
@@ -358,7 +360,7 @@ private struct BiometricPasswordSetupSheet: View {
                     }
                 }
             }
-            .navigationTitle(L10n.tr("面容解锁 Mac", "Face ID Mac Unlock", language: language))
+            .navigationTitle(biometricKind.unlockTitle(in: language))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

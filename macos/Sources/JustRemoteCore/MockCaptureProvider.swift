@@ -12,68 +12,73 @@ import os
 public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
     public let isMock: Bool = true
 
-    public static let mockDisplays: [DisplayInfo] = [
-        DisplayInfo(
-            id: 1,
-            name: "内建显示器",
-            width: 2400,
-            height: 1500,
-            logicalWidth: 1200,
-            logicalHeight: 750,
-            scale: 2.0,
-            isMain: true,
-            originX: 0,
-            originY: 0
-        ),
-        DisplayInfo(
-            id: 2,
-            name: "Studio Display",
-            width: 2560,
-            height: 1440,
-            logicalWidth: 1280,
-            logicalHeight: 720,
-            scale: 2.0,
-            isMain: false,
-            originX: 1200,
-            originY: 0
-        )
-    ]
+    public static var mockDisplays: [DisplayInfo] {
+        [
+            DisplayInfo(
+                id: 1,
+                name: isEnglishMock ? "Built-in Display" : "内建显示器",
+                width: 2400,
+                height: 1500,
+                logicalWidth: 1200,
+                logicalHeight: 750,
+                scale: 2.0,
+                isMain: true,
+                originX: 0,
+                originY: 0
+            ),
+            DisplayInfo(
+                id: 2,
+                name: "Studio Display",
+                width: 2560,
+                height: 1440,
+                logicalWidth: 1280,
+                logicalHeight: 720,
+                scale: 2.0,
+                isMain: false,
+                originX: 1200,
+                originY: 0
+            )
+        ]
+    }
 
-    public static let mockWindows: [WindowInfo] = [
-        WindowInfo(
-            id: 1001,
-            title: "Codex — JustRemote",
-            appName: "Codex",
-            bundleId: "com.openai.codex",
-            displayId: 1,
-            width: 960,
-            height: 620,
-            originX: 120,
-            originY: 70
-        ),
-        WindowInfo(
-            id: 1002,
-            title: "备忘录 — 周末出行计划",
-            appName: "备忘录",
-            bundleId: "com.apple.Notes",
-            displayId: 1,
-            width: 860,
-            height: 540,
-            originX: 180,
-            originY: 110
-        ),
-        WindowInfo(
-            id: 1003,
-            title: "Safari — 轻远控",
-            appName: "Safari",
-            bundleId: "com.apple.Safari",
-            displayId: 2,
-            width: 1020,
-            height: 640,
-            originX: 1320,
-            originY: 40
-        )
-    ]
+    public static var mockWindows: [WindowInfo] {
+        let en = isEnglishMock
+        return [
+            WindowInfo(
+                id: 1001,
+                title: "Codex — JustRemote",
+                appName: "Codex",
+                bundleId: "com.openai.codex",
+                displayId: 1,
+                width: 960,
+                height: 620,
+                originX: 120,
+                originY: 70
+            ),
+            WindowInfo(
+                id: 1002,
+                title: en ? "Notes — Weekend Trip" : "备忘录 — 周末出行计划",
+                appName: en ? "Notes" : "备忘录",
+                bundleId: "com.apple.Notes",
+                displayId: 1,
+                width: 860,
+                height: 540,
+                originX: 180,
+                originY: 110
+            ),
+            WindowInfo(
+                id: 1003,
+                title: en ? "Safari — JustRemote" : "Safari — 轻远控",
+                appName: "Safari",
+                bundleId: "com.apple.Safari",
+                displayId: 2,
+                width: 1020,
+                height: 640,
+                originX: 1320,
+                originY: 40
+            )
+        ]
+    }
 
     public static let mockVirtualDisplayID: UInt32 = 99
 

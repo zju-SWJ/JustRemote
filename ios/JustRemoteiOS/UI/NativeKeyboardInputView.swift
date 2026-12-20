@@ -478,7 +478,7 @@ final class MacKeyboardAccessoryBar: UIView {
     }
 
     func updateAccessibility(language: AppLanguage) {
-        biometricKeyButton.accessibilityLabel = L10n.tr("面容解锁 Mac", "Unlock Mac with Face ID", language: language)
+        biometricKeyButton.accessibilityLabel = KeychainStore.currentBiometricKind().unlockTitle(in: language)
         dismissButton.accessibilityLabel = L10n.tr("收起键盘", "Hide Keyboard", language: language)
     }
 }

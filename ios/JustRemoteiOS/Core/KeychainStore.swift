@@ -15,6 +15,58 @@ public protocol TokenKeychain: Sendable {
     func deleteBiometricPassword(forHostID hostID: UUID)
 }
 
+public enum BiometricKind: Equatable, Sendable {
+    case faceID
+    case touchID
+    case passcode
+
+    public var systemImage: String {
+        switch self {
+        case .faceID: return "faceid"
+        case .touchID: return "touchid"
+        case .passcode: return "lock.shield"
+        }
+    }
+
+    public func unlockTitle(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .faceID: return L10n.tr("面容 ID 解锁 Mac", "Face ID Mac Unlock", language: language)
+        case .touchID: return L10n.tr("触控 ID 解锁 Mac", "Touch ID Mac Unlock", language: language)
+        case .passcode: return L10n.tr("快捷解锁 Mac", "Quick Mac Unlock", language: language)
+        }
+    }
+
+    public func keychainNotice(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .faceID:
+            return L10n.tr("仅存于本机面容 ID 钥匙串，绝不经过剪贴板。", "Stored in Face ID Keychain on this device. Never touches clipboard.", language: language)
+        case .touchID:
+            return L10n.tr("仅存于本机触控 ID 钥匙串，绝不经过剪贴板。", "Stored in Touch ID Keychain on this device. Never touches clipboard.", language: language)
+        case .passcode:
+            return L10n.tr("仅存于本机安全钥匙串，绝不经过剪贴板。", "Stored securely in Keychain on this device. Never touches clipboard.", language: language)
+        }
+    }
+
+    public func authReason(hostName: String, in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .faceID:
+            return L10n.tr("使用面容 ID 解锁 \(hostName)", "Use Face ID to unlock \(hostName)", language: language)
+        case .touchID:
+            return L10n.tr("使用触控 ID 解锁 \(hostName)", "Use Touch ID to unlock \(hostName)", language: language)
+        case .passcode:
+            return L10n.tr("验证身份以解锁 \(hostName)", "Authenticate to unlock \(hostName)", language: language)
+        }
+    }
+
+    public func failureToast(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .faceID: return L10n.tr("面容 ID 验证未通过", "Face ID authentication failed", language: language)
+        case .touchID: return L10n.tr("触控 ID 验证未通过", "Touch ID authentication failed", language: language)
+        case .passcode: return L10n.tr("身份验证未通过", "Authentication failed", language: language)
+        }
+    }
+}
+
 public enum KeychainError: Error, Equatable, Sendable {
     case encodingFailed
     case authenticationCancelled
@@ -27,6 +79,24 @@ public final class KeychainStore: TokenKeychain, @unchecked Sendable {
 
     public init(service: String = "com.sunwujie.JustRemote.iOS.tokens") {
         self.service = service
+    }
+
+    /// Detects the active device's enrolled biometric capability (`Touch ID` on iPhone Duo / iPad Air,
+    /// `Face ID` on Pro iPhones / iPad Pro, or `.passcode` fallback when biometrics are unavailable).
+    public static func currentBiometricKind() -> BiometricKind {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else {
+            return .passcode
+        }
+        switch context.biometryType {
+        case .touchID:
+            return .touchID
+        case .faceID:
+            return .faceID
+        default:
+            return .passcode
+        }
     }
 
     public func save(token: String, account: String) throws {

@@ -1094,6 +1094,17 @@ final class JustRemoteiOSTests: XCTestCase {
         }
         XCTAssertTrue(dropRes.ok)
         XCTAssertEqual(dropRes.savedName, "spec.pdf")
+
+        // 5. Dynamic Touch ID vs Face ID vs Passcode biometric branding
+        XCTAssertEqual(BiometricKind.touchID.systemImage, "touchid")
+        XCTAssertEqual(BiometricKind.touchID.unlockTitle(in: .zhHans), "触控 ID 解锁 Mac")
+        XCTAssertEqual(BiometricKind.touchID.unlockTitle(in: .en), "Touch ID Mac Unlock")
+        XCTAssertEqual(BiometricKind.faceID.systemImage, "faceid")
+        XCTAssertEqual(BiometricKind.faceID.unlockTitle(in: .zhHans), "面容 ID 解锁 Mac")
+        XCTAssertEqual(BiometricKind.faceID.unlockTitle(in: .en), "Face ID Mac Unlock")
+        XCTAssertEqual(BiometricKind.passcode.systemImage, "lock.shield")
+        XCTAssertEqual(BiometricKind.passcode.unlockTitle(in: .zhHans), "快捷解锁 Mac")
+        XCTAssertEqual(BiometricKind.passcode.unlockTitle(in: .en), "Quick Mac Unlock")
     }
 
     // MARK: - 5. MacGestureEngine 1/2/3/4-Finger Gesture Recognition
