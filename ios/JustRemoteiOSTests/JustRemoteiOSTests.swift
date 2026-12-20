@@ -959,12 +959,12 @@ final class JustRemoteiOSTests: XCTestCase {
         // 1. Default minimalist layout
         var layout = CapsuleLayoutConfig.defaultLayout
         XCTAssertEqual(layout.collapsedItems, [.voice, .keyboard])
-        XCTAssertEqual(layout.expandedItems, [.paste, .audio, .settings, .disconnect])
+        XCTAssertEqual(layout.expandedItems, [.paste, .audio, .settings])
 
         // 2. Promoting .settings to collapsed automatically removes it from expanded (zero duplicates!)
         XCTAssertTrue(layout.moveToCollapsed(.settings, at: 0))
         XCTAssertEqual(layout.collapsedItems, [.settings, .voice, .keyboard])
-        XCTAssertEqual(layout.expandedItems, [.paste, .audio, .disconnect])
+        XCTAssertEqual(layout.expandedItems, [.paste, .audio])
 
         // 3. Max-3 collapsed cap rejects a 4th item cleanly
         XCTAssertFalse(layout.canAddToCollapsed)
@@ -989,8 +989,9 @@ final class JustRemoteiOSTests: XCTestCase {
         layout.reorderCollapsed(fromOffsets: IndexSet(integer: 1), toOffset: 0)
         XCTAssertEqual(layout.collapsedItems, [.audio, .paste])
 
+        layout.moveToExpanded(.disconnect)
         layout.reorderExpanded(fromOffsets: IndexSet(integer: 0), toOffset: layout.expandedItems.count)
-        XCTAssertEqual(layout.expandedItems.last, .disconnect)
+        XCTAssertEqual(layout.expandedItems.last, .settings)
 
         // 7. Backward-compatible decode when `capsuleLayout` key is absent defaults cleanly,
         // and HostStore persists + prunes deleted custom shortcuts automatically

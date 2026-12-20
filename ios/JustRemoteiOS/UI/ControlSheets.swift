@@ -32,7 +32,8 @@ struct ControlCenterSheet: View {
                 if selectableDisplays.count > 1 {
                     displaysSection
                 }
-                preferencesSection
+                settingsSection
+                infoSection
                 disconnectSection
             }
             .listStyle(.insetGrouped)
@@ -106,10 +107,10 @@ struct ControlCenterSheet: View {
         }
     }
 
-    // MARK: - Low-Frequency Preferences & Status
+    // MARK: - Editable Settings (Strictly Separate from Read-Only Info)
 
-    private var preferencesSection: some View {
-        Section {
+    private var settingsSection: some View {
+        Section(L10n.tr("设置", "Settings", language: lang)) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(L10n.tr("触控灵敏度", "Tracking Speed", language: lang))
@@ -149,14 +150,13 @@ struct ControlCenterSheet: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
 
-            NavigationLink {
-                GesturesReferenceView(language: lang)
-            } label: {
-                Label(L10n.tr("手势", "Gestures", language: lang), systemImage: "hand.draw")
-                    .foregroundStyle(.primary)
-            }
+    // MARK: - Read-Only Information (Connection Status & Gestures Guide)
 
+    private var infoSection: some View {
+        Section(L10n.tr("信息", "Info", language: lang)) {
             NavigationLink {
                 ConnectionStatusView(client: client, language: lang)
             } label: {
@@ -171,12 +171,12 @@ struct ControlCenterSheet: View {
                 }
             }
 
-            Picker(L10n.tr("语言", "Language", language: lang), selection: $hostStore.preferences.language) {
-                ForEach(AppLanguage.allCases) { option in
-                    Text(option.displayName(in: lang)).tag(option)
-                }
+            NavigationLink {
+                GesturesReferenceView(language: lang)
+            } label: {
+                Label(L10n.tr("手势说明", "Gestures Guide", language: lang), systemImage: "hand.draw")
+                    .foregroundStyle(.primary)
             }
-            .pickerStyle(.menu)
         }
     }
 

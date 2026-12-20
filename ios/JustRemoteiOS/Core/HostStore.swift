@@ -441,7 +441,7 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
 
     public static let defaultLayout = CapsuleLayoutConfig(
         collapsedItems: [.voice, .keyboard],
-        expandedItems: [.paste, .audio, .settings, .disconnect]
+        expandedItems: [.paste, .audio, .settings]
     )
 
     public init(
