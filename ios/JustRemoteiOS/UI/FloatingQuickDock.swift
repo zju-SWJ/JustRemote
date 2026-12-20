@@ -18,7 +18,6 @@ struct UnifiedFloatingPill: View {
     var keyboardHeight: CGFloat = 0
     var isVoiceListening: Bool = false
     let onExecuteAction: (CapsuleActionID) -> Void
-    let onPasteProviders: ([NSItemProvider]) -> Void
     let onOpenCapsuleCustomizer: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -40,16 +39,8 @@ struct UnifiedFloatingPill: View {
         nonmutating set { anchorRaw = newValue.rawValue }
     }
 
-    private var statusDotColor: Color {
-        switch client.connectionState {
-        case .connected: return .green
-        case .connecting, .reconnecting: return .orange
-        case .disconnected, .failed: return .red
-        }
-    }
-
     private var collapsedSlotCount: Int {
-        layout.collapsedItems.count + 1 // 0...3 user items + fixed expand anchor (`● <`)
+        layout.collapsedItems.count + 1 // 0...3 user items + fixed expand chevron
     }
 
     private var collapsedVisualLength: CGFloat {
@@ -159,29 +150,11 @@ struct UnifiedFloatingPill: View {
             HapticFeedback.light()
             isExpanded = true
         } label: {
-            Group {
-                if isVertical {
-                    VStack(spacing: 4) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 6.5, height: 6.5)
-                        Image(systemName: chevronName)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.82))
-                    }
-                } else {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 6.5, height: 6.5)
-                        Image(systemName: chevronName)
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.82))
-                    }
-                }
-            }
-            .frame(width: isVertical ? 38 : 42, height: isVertical ? 42 : 38)
-            .contentShape(Rectangle())
+            Image(systemName: chevronName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.75))
+                .frame(width: isVertical ? 38 : 42, height: isVertical ? 42 : 38)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.tr("展开控制条", "Show Controls", language: lang))
@@ -325,33 +298,15 @@ struct UnifiedFloatingPill: View {
         let hitH: CGFloat = compact ? (isVertical ? 42 : 38) : 44
         let title = action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
 
-        if case .paste = action {
-            // Real native zero-popup `PasteButton` in BOTH collapsed & expanded layers!
-            PasteButton(supportedContentTypes: [.image, .utf8PlainText]) { providers in
-                onPasteProviders(providers)
-                if !compact && hostStore.preferences.quickDockAutoCollapse && !showingTelemetryHUD {
-                    isExpanded = false
-                } else if !compact {
-                    scheduleAutoHide()
-                }
-            }
-            .labelStyle(.iconOnly)
-            .buttonBorderShape(.circle)
-            .controlSize(compact ? .mini : .small)
-            .tint(.secondary)
-            .frame(width: hitW, height: hitH)
-            .accessibilityLabel(title)
-        } else {
-            Button {
-                trigger(action, fromExpanded: !compact)
-            } label: {
-                actionIconContent(for: action, compact: compact)
-                    .frame(width: hitW, height: hitH)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(title)
+        Button {
+            trigger(action, fromExpanded: !compact)
+        } label: {
+            actionIconContent(for: action, compact: compact)
+                .frame(width: hitW, height: hitH)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     @ViewBuilder
@@ -374,9 +329,9 @@ struct UnifiedFloatingPill: View {
 
         case .audio:
             Image(systemName: action.systemImage(isActive: !client.isAudioMuted))
-                .font(.system(size: compact ? 15 : 17, weight: .semibold))
+                .font(.system(size: iconSize, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(client.isAudioMuted ? Color.red.opacity(0.85) : Color.primary)
+                .foregroundStyle(!client.isAudioMuted ? Color.accentColor : Color.primary)
 
         case .disconnect:
             Image(systemName: action.systemImage())
@@ -614,47 +569,88 @@ struct UnifiedFloatingPill: View {
     }
 }
 
-// MARK: - Apple-Native 2-Layer Edge Capsule Customizer (`边缘胶囊`)
+// MARK: - Apple-Native Edge Capsule Customizer (`边缘胶囊`, strictly aligned with Settings → Control Center)
 
 struct CustomizeCapsuleView: View {
+    private enum LayerTab: Int, CaseIterable, Identifiable {
+        case collapsed
+        case expanded
+        var id: Int { rawValue }
+    }
+
     @ObservedObject var hostStore: HostStore
+    @State private var selectedTab: LayerTab = .collapsed
     @State private var showingAddShortcut = false
 
     private var lang: AppLanguage { hostStore.preferences.language }
     private var layout: CapsuleLayoutConfig { hostStore.preferences.capsuleLayout }
 
-    private var hiddenItems: [CapsuleActionID] {
-        layout.hiddenItems(allShortcuts: hostStore.preferences.allCapsuleShortcuts)
+    private var activeItems: [CapsuleActionID] {
+        selectedTab == .collapsed ? layout.collapsedItems : layout.expandedItems
+    }
+
+    private var addableItems: [CapsuleActionID] {
+        let allItems = CapsuleActionID.allBuiltIns + hostStore.preferences.allCapsuleShortcuts.map { .shortcut($0.id) }
+        let currentSet = Set(activeItems)
+        return allItems.filter { !currentSet.contains($0) }
+    }
+
+    private var canAddToSelectedTab: Bool {
+        selectedTab == .expanded || layout.canAddToCollapsed
     }
 
     var body: some View {
-        List {
-            previewSection
-            collapsedSection
-            expandedSection
-            behaviorSection
-            hiddenPoolSection
-            actionsSection
+        VStack(spacing: 0) {
+            Picker("", selection: $selectedTab) {
+                Text(L10n.tr("收起时", "Collapsed", language: lang)).tag(LayerTab.collapsed)
+                Text(L10n.tr("展开时", "Expanded", language: lang)).tag(LayerTab.expanded)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
+            .background(Color(.systemGroupedBackground))
+
+            List {
+                includedSection
+                availableSection
+
+                if layout != .defaultLayout {
+                    Section {
+                        Button(role: .destructive) {
+                            HapticFeedback.selection()
+                            hostStore.resetCapsuleLayout()
+                        } label: {
+                            Text(L10n.tr("恢复默认", "Reset to Default", language: lang))
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .environment(\.editMode, .constant(.active))
         }
-        .listStyle(.insetGrouped)
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(L10n.tr("边缘胶囊", "Edge Capsule", language: lang))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                EditButton()
+            ToolbarItem(placement: .topBarTrailing) {
                 Button {
                     showingAddShortcut = true
                 } label: {
                     Image(systemName: "plus")
                 }
-                .accessibilityLabel(L10n.tr("新建自定义组合键", "New Custom Shortcut", language: lang))
+                .accessibilityLabel(L10n.tr("新增组合键", "New Shortcut", language: lang))
             }
         }
         .sheet(isPresented: $showingAddShortcut) {
             AddCustomShortcutSheet(language: lang) { newItem in
                 hostStore.addCustomQuickItem(newItem)
                 hostStore.updateCapsuleLayout { cfg in
-                    cfg.moveToExpanded(.shortcut(newItem.id))
+                    if selectedTab == .collapsed && cfg.canAddToCollapsed {
+                        _ = cfg.moveToCollapsed(.shortcut(newItem.id))
+                    } else {
+                        cfg.moveToExpanded(.shortcut(newItem.id))
+                    }
                 }
             }
             .presentationDetents([.medium])
@@ -662,246 +658,99 @@ struct CustomizeCapsuleView: View {
         }
     }
 
-    // MARK: - Live Compact Dual-Layer Visual Preview
-
-    private var previewSection: some View {
+    private var includedSection: some View {
         Section {
-            HStack(spacing: 24) {
-                VStack(spacing: 8) {
-                    Text(L10n.tr("收起常显", "Collapsed", language: lang))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    VStack(spacing: 0) {
-                        ForEach(layout.collapsedItems) { action in
-                            previewGlyph(for: action, compact: true)
-                                .frame(width: 30, height: 28)
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.12))
-                                .frame(width: 14, height: 0.5)
-                        }
-                        VStack(spacing: 2) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 5, height: 5)
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 7, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(width: 30, height: 26)
-                    }
-                    .padding(.vertical, 3)
-                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
-                }
-                .frame(maxWidth: .infinity)
-
-                Divider()
-                    .frame(height: 100)
-
-                VStack(spacing: 8) {
-                    Text(L10n.tr("展开显示", "Expanded", language: lang))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach(layout.expandedItems) { action in
-                                previewGlyph(for: action, compact: false)
-                                    .frame(width: 32, height: 32)
-                            }
-                            Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, height: 32)
-                        }
-                        .padding(.horizontal, 6)
-                    }
-                    .frame(height: 36)
-                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .padding(.vertical, 6)
-        }
-    }
-
-    @ViewBuilder
-    private func previewGlyph(for action: CapsuleActionID, compact: Bool) -> some View {
-        if case .shortcut(let id) = action {
-            Text(verbatim: previewShortcutLabel(for: id))
-                .font(.system(size: compact ? 8.5 : 10, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-        } else {
-            Image(systemName: action.systemImage(isActive: false))
-                .font(.system(size: compact ? 11.5 : 13.5, weight: .semibold))
-                .foregroundStyle(action.isDestructive ? Color.red.opacity(0.85) : Color.primary)
-        }
-    }
-
-    // MARK: - Section 1: Collapsed (High-Frequency, 0–3)
-
-    private var collapsedSection: some View {
-        Section {
-            if layout.collapsedItems.isEmpty {
-                Text(L10n.tr("仅显示展开按钮（● <）", "Expand button only (● <)", language: lang))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            if activeItems.isEmpty {
+                Text(
+                    selectedTab == .collapsed
+                        ? L10n.tr("仅保留展开按钮", "Expand button only", language: lang)
+                        : L10n.tr("暂无按钮", "No buttons", language: lang)
+                )
+                .foregroundStyle(.secondary)
             } else {
-                ForEach(layout.collapsedItems) { action in
+                ForEach(activeItems) { action in
                     HStack(spacing: 12) {
                         rowIcon(for: action)
                         Text(verbatim: displayTitle(for: action))
                             .foregroundStyle(action.isDestructive ? Color.red : Color.primary)
-                        Spacer(minLength: 8)
-
-                        Button {
-                            HapticFeedback.selection()
-                            hostStore.updateCapsuleLayout { $0.moveToExpanded(action) }
-                        } label: {
-                            Image(systemName: "arrow.down.circle")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("移至展开层", "Move to Expanded", language: lang))
-
-                        if action.isHideable {
-                            Button {
-                                HapticFeedback.selection()
-                                hostStore.updateCapsuleLayout { _ = $0.hide(action) }
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .font(.body)
-                                    .foregroundStyle(.red.opacity(0.85))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.tr("隐藏按钮", "Hide Button", language: lang))
-                        }
                     }
                     .deleteDisabled(!action.isHideable)
                 }
                 .onMove { source, destination in
-                    hostStore.updateCapsuleLayout { $0.reorderCollapsed(fromOffsets: source, toOffset: destination) }
+                    hostStore.updateCapsuleLayout { cfg in
+                        if selectedTab == .collapsed {
+                            cfg.reorderCollapsed(fromOffsets: source, toOffset: destination)
+                        } else {
+                            cfg.reorderExpanded(fromOffsets: source, toOffset: destination)
+                        }
+                    }
                 }
                 .onDelete { offsets in
-                    let items = offsets.map { layout.collapsedItems[$0] }
+                    let items = offsets.map { activeItems[$0] }
                     hostStore.updateCapsuleLayout { cfg in
-                        for item in items { _ = cfg.hide(item) }
+                        for item in items {
+                            _ = cfg.hide(item)
+                        }
                     }
                 }
             }
         } header: {
-            Text(verbatim: L10n.tr(
-                "收起时常显（高频，\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount)）",
-                "Collapsed — Frequent (\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount))",
-                language: lang
-            ))
-        } footer: {
-            Text(L10n.tr(
-                "始终停靠屏幕边缘，1 击直达；拖动调整顺序，或随时移至展开层。",
-                "Always docked at the screen edge for 1-tap access. Drag to reorder or move between layers.",
-                language: lang
-            ))
-        }
-    }
-
-    // MARK: - Section 2: Expanded (Mid-Frequency)
-
-    private var expandedSection: some View {
-        Section {
-            if layout.expandedItems.isEmpty {
-                Text(L10n.tr("暂无展开按钮", "No expanded buttons", language: lang))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            if selectedTab == .collapsed {
+                Text(verbatim: L10n.tr(
+                    "已添加（\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount)）",
+                    "Included (\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount))",
+                    language: lang
+                ))
             } else {
-                ForEach(layout.expandedItems) { action in
+                Text(L10n.tr("已添加", "Included", language: lang))
+            }
+        }
+    }
+
+    private var availableSection: some View {
+        Section(L10n.tr("可添加", "More Controls", language: lang)) {
+            ForEach(addableItems) { action in
+                let inOtherLayer = selectedTab == .collapsed
+                    ? layout.expandedItems.contains(action)
+                    : layout.collapsedItems.contains(action)
+
+                Button {
+                    guard canAddToSelectedTab else { return }
+                    HapticFeedback.selection()
+                    hostStore.updateCapsuleLayout { cfg in
+                        if selectedTab == .collapsed {
+                            _ = cfg.moveToCollapsed(action)
+                        } else {
+                            cfg.moveToExpanded(action)
+                        }
+                    }
+                } label: {
                     HStack(spacing: 12) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(canAddToSelectedTab ? Color.green : Color.secondary.opacity(0.35))
+
                         rowIcon(for: action)
+
                         Text(verbatim: displayTitle(for: action))
-                            .foregroundStyle(action.isDestructive ? Color.red : Color.primary)
+                            .foregroundStyle(canAddToSelectedTab ? Color.primary : Color.secondary)
+
                         Spacer(minLength: 8)
 
-                        if layout.canAddToCollapsed {
-                            Button {
-                                HapticFeedback.selection()
-                                hostStore.updateCapsuleLayout { _ = $0.moveToCollapsed(action) }
-                            } label: {
-                                Image(systemName: "arrow.up.circle")
-                                    .font(.body)
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.tr("置入收起常显", "Pin to Collapsed", language: lang))
-                        }
-
-                        if action.isHideable {
-                            Button {
-                                HapticFeedback.selection()
-                                hostStore.updateCapsuleLayout { _ = $0.hide(action) }
-                            } label: {
-                                Image(systemName: "minus.circle.fill")
-                                    .font(.body)
-                                    .foregroundStyle(.red.opacity(0.85))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.tr("隐藏按钮", "Hide Button", language: lang))
+                        if inOtherLayer {
+                            Text(
+                                selectedTab == .collapsed
+                                    ? L10n.tr("展开中", "Expanded", language: lang)
+                                    : L10n.tr("收起中", "Collapsed", language: lang)
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                         }
                     }
-                    .deleteDisabled(!action.isHideable)
+                    .contentShape(Rectangle())
                 }
-                .onMove { source, destination in
-                    hostStore.updateCapsuleLayout { $0.reorderExpanded(fromOffsets: source, toOffset: destination) }
-                }
-                .onDelete { offsets in
-                    let items = offsets.map { layout.expandedItems[$0] }
-                    hostStore.updateCapsuleLayout { cfg in
-                        for item in items { _ = cfg.hide(item) }
-                    }
-                }
-            }
-        } header: {
-            Text(L10n.tr("展开时显示（中频）", "Expanded — Mid-Frequency", language: lang))
-        }
-    }
-
-    // MARK: - Section 3: Behavior
-
-    private var behaviorSection: some View {
-        Section {
-            Toggle(L10n.tr("点击后收起", "Auto-Hide After Tap", language: lang), isOn: $hostStore.preferences.quickDockAutoCollapse)
-        }
-    }
-
-    // MARK: - Section 4: Hidden Action Pool (Built-Ins + Preset & Custom Shortcuts)
-
-    private var hiddenPoolSection: some View {
-        Section(L10n.tr("更多按钮", "More Buttons", language: lang)) {
-            ForEach(hiddenItems) { action in
-                HStack(spacing: 10) {
-                    rowIcon(for: action)
-                    Text(verbatim: displayTitle(for: action))
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-
-                    Button(L10n.tr("收起", "Dock", language: lang)) {
-                        HapticFeedback.selection()
-                        hostStore.updateCapsuleLayout { _ = $0.moveToCollapsed(action) }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(!layout.canAddToCollapsed)
-
-                    Button(L10n.tr("展开", "Menu", language: lang)) {
-                        HapticFeedback.selection()
-                        hostStore.updateCapsuleLayout { $0.moveToExpanded(action) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
-                }
+                .buttonStyle(.plain)
+                .disabled(!canAddToSelectedTab)
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                     if case .shortcut(let id) = action,
                        hostStore.preferences.customQuickItems.contains(where: { $0.id == id }) {
@@ -916,40 +765,18 @@ struct CustomizeCapsuleView: View {
         }
     }
 
-    // MARK: - Section 5: Add Custom Shortcut & Reset
-
-    private var actionsSection: some View {
-        Section {
-            Button {
-                showingAddShortcut = true
-            } label: {
-                Label(L10n.tr("新建自定义组合键", "New Custom Shortcut", language: lang), systemImage: "plus.circle")
-            }
-
-            if layout != .defaultLayout {
-                Button(role: .destructive) {
-                    HapticFeedback.selection()
-                    hostStore.resetCapsuleLayout()
-                } label: {
-                    Text(L10n.tr("恢复默认布局", "Reset to Default Layout", language: lang))
-                }
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
     @ViewBuilder
     private func rowIcon(for action: CapsuleActionID) -> some View {
         if case .shortcut(let id) = action {
-            Text(verbatim: previewShortcutLabel(for: id))
-                .font(.caption.weight(.semibold).monospaced())
-                .foregroundStyle(Color.accentColor)
-                .frame(minWidth: 28, alignment: .center)
+            Text(verbatim: shortcutBadgeLabel(for: id))
+                .font(.subheadline.weight(.semibold).monospaced())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 26, alignment: .center)
         } else {
             Image(systemName: action.systemImage(isActive: false))
-                .foregroundStyle(action.isDestructive ? Color.red : Color.accentColor)
-                .frame(width: 24)
+                .font(.body)
+                .foregroundStyle(action.isDestructive ? Color.red : Color.secondary)
+                .frame(width: 24, alignment: .center)
         }
     }
 
@@ -957,7 +784,7 @@ struct CustomizeCapsuleView: View {
         action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
     }
 
-    private func previewShortcutLabel(for shortcutID: String) -> String {
+    private func shortcutBadgeLabel(for shortcutID: String) -> String {
         guard let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID) else {
             return "⌘"
         }

@@ -1,4 +1,3 @@
-import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -6,7 +5,6 @@ import UniformTypeIdentifiers
 struct ControlCenterSheet: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
-    var onTogglePiP: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingFileImporter = false
@@ -157,8 +155,6 @@ struct ControlCenterSheet: View {
             .disabled(client.fileTransferProgress != nil)
         } header: {
             Text(L10n.tr("剪贴板与文件", "Clipboard & Files", language: lang))
-        } footer: {
-            Text(L10n.tr("Mac 复制的文字和图片会自动同步到本机", "Text and images copied on Mac sync automatically", language: lang))
         }
     }
 
@@ -220,43 +216,6 @@ struct ControlCenterSheet: View {
                 }
             }
 
-            Toggle(isOn: Binding(
-                get: { client.privacyModeEnabled },
-                set: { newValue in
-                    HapticFeedback.selection()
-                    client.setPrivacyMode(enabled: newValue)
-                }
-            )) {
-                Label(
-                    L10n.tr("隐私屏", "Privacy Screen", language: lang),
-                    systemImage: client.privacyModeEnabled ? "eye.slash.fill" : "eye.slash"
-                )
-            }
-
-            if AVPictureInPictureController.isPictureInPictureSupported(), let onTogglePiP {
-                Button {
-                    HapticFeedback.light()
-                    dismiss()
-                    onTogglePiP()
-                } label: {
-                    HStack(spacing: 12) {
-                        Label(
-                            L10n.tr("画中画", "Picture in Picture", language: lang),
-                            systemImage: client.isPiPActive ? "pip.exit" : "pip.enter"
-                        )
-                        .foregroundStyle(.primary)
-                        Spacer()
-                        if client.isPiPActive {
-                            Text(L10n.tr("运行中", "Active", language: lang))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
             Toggle(isOn: $client.isObserveOnly) {
                 Label(L10n.tr("锁定输入", "Lock Input", language: lang), systemImage: client.isObserveOnly ? "lock.fill" : "lock")
             }
@@ -311,20 +270,8 @@ struct ControlCenterSheet: View {
             NavigationLink {
                 CustomizeCapsuleView(hostStore: hostStore)
             } label: {
-                let layout = hostStore.preferences.capsuleLayout
-                LabeledContent {
-                    Text(
-                        L10n.tr(
-                            "\(layout.collapsedItems.count) 常显 · \(layout.expandedItems.count) 展开",
-                            "\(layout.collapsedItems.count) · \(layout.expandedItems.count)",
-                            language: lang
-                        )
-                    )
-                    .monospacedDigit()
-                } label: {
-                    Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
-                        .foregroundStyle(.primary)
-                }
+                Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
+                    .foregroundStyle(.primary)
             }
 
             NavigationLink {

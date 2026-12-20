@@ -144,9 +144,6 @@ struct SessionView: View {
                     onExecuteAction: { action in
                         handleCapsuleAction(action)
                     },
-                    onPasteProviders: { providers in
-                        handleCapsulePasteProviders(providers)
-                    },
                     onOpenCapsuleCustomizer: {
                         showingTelemetryHUD = false
                         showingCapsuleCustomizer = true
@@ -243,13 +240,7 @@ struct SessionView: View {
         .sheet(isPresented: $showingControlSheet) {
             ControlCenterSheet(
                 client: client,
-                hostStore: hostStore,
-                onTogglePiP: {
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(220))
-                        zoomController.togglePictureInPicture()
-                    }
-                }
+                hostStore: hostStore
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
@@ -541,8 +532,12 @@ struct SessionView: View {
             }
 
         case .paste:
-            // Handled natively via zero-popup SwiftUI PasteButton -> handleCapsulePasteProviders.
-            break
+            HapticFeedback.light()
+            if let image = UIPasteboard.general.image, let pngData = image.pngData() {
+                client.pasteImageToMac(pngData)
+            } else if let text = UIPasteboard.general.string, !text.isEmpty {
+                client.pasteClipboardToMac(text)
+            }
 
         case .audio:
             HapticFeedback.selection()
@@ -602,35 +597,6 @@ struct SessionView: View {
                 client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
             case .promptComposer:
                 isNativeKeyboardActive = true
-            }
-        }
-    }
-
-    private func handleCapsulePasteProviders(_ providers: [NSItemProvider]) {
-        guard !providers.isEmpty else { return }
-        HapticFeedback.light()
-
-        if let imageProvider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
-            let typeID = imageProvider.hasItemConformingToTypeIdentifier(UTType.png.identifier)
-                ? UTType.png.identifier
-                : UTType.image.identifier
-            let remoteClient = client
-            _ = imageProvider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
-                guard let data, !data.isEmpty else { return }
-                Task { @MainActor in
-                    remoteClient.pasteImageToMac(data)
-                }
-            }
-            return
-        }
-
-        if let textProvider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) {
-            let remoteClient = client
-            _ = textProvider.loadObject(ofClass: NSString.self) { reading, _ in
-                guard let text = reading as? String, !text.isEmpty else { return }
-                Task { @MainActor in
-                    remoteClient.pasteClipboardToMac(text)
-                }
             }
         }
     }

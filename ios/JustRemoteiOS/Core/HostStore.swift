@@ -375,8 +375,6 @@ public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
         .settings,
         .disconnect,
         .lockInput,
-        .privacy,
-        .pip,
         .sendFile,
         .unlockMac,
         .missionControl,
