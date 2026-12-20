@@ -9,6 +9,12 @@ struct DiscoveryView: View {
     @State private var showingManualSheet = false
     @State private var manualPrefillURL: String = ""
     @State private var manualPrefillName: String = ""
+    @State private var foldState = HingeFoldState()
+    @State private var showingManualDeskStage = false
+
+    private var isHolographicDeskActive: Bool {
+        foldState.isPartiallyOpen || showingManualDeskStage
+    }
 
     private var lang: AppLanguage { hostStore.preferences.language }
 
@@ -30,7 +36,35 @@ struct DiscoveryView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            if isHolographicDeskActive {
+                HolographicDeskCompanionView(
+                    client: client,
+                    hostStore: hostStore,
+                    browser: browser,
+                    hardwareFoldState: foldState,
+                    isManualPresentation: showingManualDeskStage && !foldState.isPartiallyOpen,
+                    onTapSavedHost: { host, nearby in
+                        handleTapSavedHost(host, nearby: nearby)
+                    },
+                    onOpenQRScanner: {
+                        showingQRScanner = true
+                    },
+                    onOpenManualEntry: {
+                        manualPrefillURL = ""
+                        manualPrefillName = ""
+                        showingManualSheet = true
+                    },
+                    onDismissManual: {
+                        HapticFeedback.selection()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            showingManualDeskStage = false
+                        }
+                    }
+                )
+                .transition(.opacity)
+            } else {
+                NavigationStack {
             Group {
                 if isEmptyState {
                     ContentUnavailableView {
@@ -153,8 +187,18 @@ struct DiscoveryView: View {
                     .accessibilityLabel(L10n.tr("语言", "Language", language: lang))
                 }
 
-                if !isEmptyState {
-                    ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        HapticFeedback.selection()
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                            showingManualDeskStage = true
+                        }
+                    } label: {
+                        Image(systemName: "cube.transparent")
+                    }
+                    .accessibilityLabel(L10n.tr("桌面全息摆件", "3D Desk Companion", language: lang))
+
+                    if !isEmptyState {
                         Menu {
                             Button {
                                 HapticFeedback.light()
@@ -178,6 +222,21 @@ struct DiscoveryView: View {
                 }
             }
         }
+        .transition(.opacity)
+            }
+        }
+        .animation(.spring(response: 0.36, dampingFraction: 0.88), value: isHolographicDeskActive)
+        .background(
+            HingeFoldObserver { next in
+                if next != foldState {
+                    foldState = next
+                    if next.isPartiallyOpen {
+                        showingManualDeskStage = false
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+        )
         .overlay(alignment: .bottom) {
             if let toast = client.lastToast {
                 HStack(spacing: 8) {
@@ -472,13 +531,20 @@ struct ManualConnectSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("取消", "Cancel", language: language)) { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("连接", "Connect", language: language)) {
+                    Button {
                         submit()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
-                    .fontWeight(.semibold)
+                    .accessibilityLabel(L10n.tr("连接", "Connect", language: language))
                     .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }

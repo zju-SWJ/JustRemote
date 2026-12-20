@@ -10,7 +10,6 @@ struct MenuBarView: View {
 
     @AppStorage(AppLanguage.storageKey) private var languageRawValue: String = AppLanguage.system.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var pairingMode: PairingURLMode = .auto
     @State private var copiedFeedback: Bool = false
     @State private var confirmingRegenerate: Bool = false
     @State private var tokenRegeneratedFeedback: Bool = false
@@ -29,7 +28,7 @@ struct MenuBarView: View {
     }
 
     private var activePairingURL: URL? {
-        engine.pairingURL(mode: hasTailscalePresence ? pairingMode : .lanOnly)
+        engine.pairingURL(mode: hasTailscalePresence ? .auto : .lanOnly)
     }
 
     private var isStreamingActive: Bool {
@@ -48,14 +47,6 @@ struct MenuBarView: View {
             isRunning: engine.isRunning,
             isPaused: engine.isPaused,
             clientCount: engine.connectedClients.count
-        )
-    }
-
-    private var localizedActiveTargetLabel: String {
-        lang.activeTargetLabel(
-            target: engine.activeTarget,
-            displays: engine.displays,
-            windows: engine.windows
         )
     }
 
@@ -319,17 +310,6 @@ struct MenuBarView: View {
 
     private var pairingSection: some View {
         VStack(spacing: 10) {
-            if hasTailscalePresence {
-                Picker(lang.t("连接模式", "Connection Mode"), selection: $pairingMode) {
-                    Text(verbatim: lang.t("自动优选", "Auto")).tag(PairingURLMode.auto)
-                    Text(verbatim: lang.t("仅局域网", "LAN Only")).tag(PairingURLMode.lanOnly)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .accessibilityLabel(lang.t("二维码连接模式", "QR Connection Mode"))
-            }
-
             qrCodeView
 
             if confirmingRegenerate {
@@ -427,11 +407,7 @@ struct MenuBarView: View {
                     .font(.title2)
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(.secondary)
-                Text(
-                    verbatim: pairingMode == .lanOnly
-                        ? lang.t("未检测到可用局域网地址", "No LAN address available")
-                        : lang.t("暂无可用网络地址", "No network address available")
-                )
+                Text(verbatim: lang.t("暂无可用网络地址", "No network address available"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
             }
@@ -442,23 +418,18 @@ struct MenuBarView: View {
     }
 
     private var pairingHintText: String {
-        switch pairingMode {
-        case .auto:
-            let hasActiveTailscale = engine.network.tailscaleStatus.running
-                && (engine.network.tailscaleIP != nil || engine.network.tailscaleStatus.selfIPv4 != nil)
-            if engine.network.lanIP != nil && hasActiveTailscale {
-                return lang.t("iPhone 扫码直连，离网自动切 Tailscale", "Scan with iPhone · Auto Tailscale")
-            }
-            if engine.network.lanIP != nil {
-                if engine.network.tailscaleStatus.installed && !engine.network.tailscaleStatus.running {
-                    return lang.t("局域网直连（Tailscale 已停止）", "LAN Direct · Tailscale Off")
-                }
-                return lang.t("iPhone 相机扫码即可配对", "Scan with iPhone Camera")
-            }
-            return lang.t("通过 Tailscale 私有网络直连", "Connect via Tailscale")
-        case .lanOnly:
-            return lang.t("仅使用当前局域网地址直连", "Connect via local LAN only")
+        let hasActiveTailscale = engine.network.tailscaleStatus.running
+            && (engine.network.tailscaleIP != nil || engine.network.tailscaleStatus.selfIPv4 != nil)
+        if engine.network.lanIP != nil && hasActiveTailscale {
+            return lang.t("iPhone 扫码直连，离网自动切 Tailscale", "Scan with iPhone · Auto Tailscale")
         }
+        if engine.network.lanIP != nil {
+            if engine.network.tailscaleStatus.installed && !engine.network.tailscaleStatus.running {
+                return lang.t("局域网直连（Tailscale 已停止）", "LAN Direct · Tailscale Off")
+            }
+            return lang.t("iPhone 相机扫码即可配对", "Scan with iPhone Camera")
+        }
+        return lang.t("通过 Tailscale 私有网络直连", "Connect via Tailscale")
     }
 
     // MARK: - Network & Display Status
@@ -466,26 +437,15 @@ struct MenuBarView: View {
     private var statusSection: some View {
         VStack(alignment: .leading, spacing: 7) {
             JustKeyValueRow(label: lang.t("局域网", "LAN")) {
-                VStack(alignment: .trailing, spacing: 1.5) {
-                    if let lanIP = engine.network.lanIP {
-                        Text(verbatim: "\(lanIP):\(String(engine.port))")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-                    } else {
-                        Text(verbatim: lang.t("未检测到", "Unavailable"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let bonjourHost = engine.network.bonjourHostName {
-                        Text(verbatim: bonjourHost)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                    }
+                if let lanIP = engine.network.lanIP {
+                    Text(verbatim: "\(lanIP):\(String(engine.port))")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                } else {
+                    Text(verbatim: lang.t("未检测到", "Unavailable"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -493,10 +453,6 @@ struct MenuBarView: View {
                 JustKeyValueRow(label: "Tailscale") {
                     tailscaleValueView
                 }
-            }
-
-            JustKeyValueRow(label: lang.t("当前画面", "Display")) {
-                targetPickerMenu
             }
 
             if !engine.connectedClients.isEmpty {
@@ -621,79 +577,6 @@ struct MenuBarView: View {
         }
     }
 
-    @ViewBuilder
-    private var targetPickerMenu: some View {
-        if engine.displays.count + engine.windows.count > 1 {
-            Menu {
-                if !engine.displays.isEmpty {
-                    Section(lang.t("显示器", "Displays")) {
-                        ForEach(engine.displays, id: \.id) { display in
-                            Button {
-                                Task {
-                                    await engine.selectTarget(ActiveTarget(type: .display, id: display.id))
-                                }
-                            } label: {
-                                HStack {
-                                    Text(verbatim: lang.displayName(display))
-                                    if engine.activeTarget.type == .display && engine.activeTarget.id == display.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !engine.windows.isEmpty {
-                    Section(lang.t("窗口", "Windows")) {
-                        ForEach(engine.windows.prefix(12), id: \.id) { window in
-                            Button {
-                                Task {
-                                    await engine.selectTarget(ActiveTarget(type: .window, id: window.id))
-                                }
-                            } label: {
-                                HStack {
-                                    Text(verbatim: displayTitle(for: window))
-                                    if engine.activeTarget.type == .window && engine.activeTarget.id == window.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button(lang.t("刷新列表", "Refresh")) {
-                    Task {
-                        await engine.refreshTargets()
-                    }
-                }
-            } label: {
-                Text(verbatim: localizedActiveTargetLabel)
-                    .font(.caption)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 176, alignment: .trailing)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.visible)
-            .fixedSize(horizontal: true, vertical: true)
-        } else {
-            Text(verbatim: localizedActiveTargetLabel)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-        }
-    }
-
-    private func displayTitle(for window: WindowInfo) -> String {
-        if window.title.hasPrefix(window.appName) {
-            return window.title
-        }
-        return "\(window.appName) · \(window.title)"
-    }
-
     private func rttText(for client: ConnectedClientInfo) -> String {
         if let rtt = client.rttMs {
             return "\(Int(rtt.rounded())) ms"
@@ -705,16 +588,6 @@ struct MenuBarView: View {
 
     private var switchesSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            JustSwitchRow(
-                title: lang.t("连接时防休眠", "Keep Mac Awake"),
-                badgeText: engine.isSleepPreventionActive ? lang.t("已生效", "Active") : nil,
-                badgeTint: .green,
-                isOn: Binding(
-                    get: { engine.isKeepAwakeEnabled },
-                    set: { engine.setKeepAwakeEnabled($0) }
-                )
-            )
-
             JustSwitchRow(
                 title: lang.t("开机启动", "Launch at Login"),
                 isOn: $launchAtLogin

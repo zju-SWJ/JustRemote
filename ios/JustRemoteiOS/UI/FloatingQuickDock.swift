@@ -28,7 +28,6 @@ struct UnifiedFloatingPill: View {
     @State private var isExpanded: Bool = false
     @GestureState private var dragOffset: CGSize = .zero
     @State private var isDragging: Bool = false
-    @State private var autoHideTask: Task<Void, Never>?
 
     private var lang: AppLanguage { hostStore.preferences.language }
     private var layout: CapsuleLayoutConfig { hostStore.preferences.capsuleLayout }
@@ -82,36 +81,9 @@ struct UnifiedFloatingPill: View {
             }
         }
         .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
-        .onAppear {
-            if isExpanded {
-                scheduleAutoHide()
-            }
-        }
         .onChange(of: client.connectionState.isConnected) { _, connected in
             if connected {
                 isExpanded = false
-            }
-        }
-        .onChange(of: client.isAdaptingDisplay) { _, adapting in
-            if !adapting && isExpanded {
-                scheduleAutoHide()
-            }
-        }
-        .onDisappear {
-            autoHideTask?.cancel()
-        }
-        .onChange(of: isExpanded) { _, expanded in
-            if expanded {
-                scheduleAutoHide()
-            } else {
-                autoHideTask?.cancel()
-            }
-        }
-        .onChange(of: showingTelemetryHUD) { _, hudOpen in
-            if hudOpen {
-                autoHideTask?.cancel()
-            } else if isExpanded {
-                scheduleAutoHide()
             }
         }
         .onChange(of: layout.expandedItems.isEmpty) { _, isEmpty in
@@ -395,18 +367,6 @@ struct UnifiedFloatingPill: View {
         }()
         if shouldCollapseImmediately {
             isExpanded = false
-        } else {
-            scheduleAutoHide()
-        }
-    }
-
-    private func scheduleAutoHide() {
-        autoHideTask?.cancel()
-        guard isExpanded, !showingTelemetryHUD, !isDragging, !client.isAdaptingDisplay else { return }
-        autoHideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(3.0))
-            guard !Task.isCancelled, !showingTelemetryHUD, !isDragging, !client.isAdaptingDisplay else { return }
-            isExpanded = false
         }
     }
 
@@ -420,7 +380,6 @@ struct UnifiedFloatingPill: View {
             .onChanged { _ in
                 if !isDragging {
                     isDragging = true
-                    autoHideTask?.cancel()
                 }
             }
             .onEnded { value in
@@ -484,9 +443,6 @@ struct UnifiedFloatingPill: View {
                     normalizedRatio = min(max(Double(endY / max(containerSize.height, 1)), 0.12), 0.88)
                 }
                 HapticFeedback.selection()
-                if isExpanded {
-                    scheduleAutoHide()
-                }
             }
     }
 
@@ -564,6 +520,7 @@ struct CustomizeCapsuleView: View {
 
     @ObservedObject var hostStore: HostStore
     @State private var selectedTab: LayerTab = .collapsed
+    @State private var editMode: EditMode = .active
     @State private var showingAddShortcut = false
 
     private var lang: AppLanguage { hostStore.preferences.language }
@@ -611,9 +568,16 @@ struct CustomizeCapsuleView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .environment(\.editMode, .constant(.active))
+            .id(selectedTab)
+            .environment(\.editMode, $editMode)
         }
         .background(Color(.systemGroupedBackground))
+        .onAppear {
+            editMode = .active
+        }
+        .onChange(of: selectedTab) { _, _ in
+            editMode = .active
+        }
         .navigationTitle(L10n.tr("边缘胶囊", "Edge Capsule", language: lang))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -889,10 +853,15 @@ private struct AddCustomShortcutSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("取消", "Cancel", language: language)) { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("添加", "Add", language: language)) {
+                    Button {
                         var mods: [String] = []
                         if useCmd { mods.append("cmd") }
                         if useCtrl { mods.append("ctrl") }
@@ -907,8 +876,10 @@ private struct AddCustomShortcutSheet: View {
                         )
                         onAdd(item)
                         dismiss()
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
-                    .fontWeight(.semibold)
+                    .accessibilityLabel(L10n.tr("添加", "Add", language: language))
                 }
             }
         }

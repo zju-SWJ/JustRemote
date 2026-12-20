@@ -419,7 +419,7 @@ public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
         case .keyboard: return isActive ? "keyboard.chevron.compact.down" : "keyboard"
         case .paste: return "doc.on.clipboard"
         case .audio: return isActive ? "speaker.wave.2.fill" : "speaker.slash"
-        case .settings: return "ellipsis"
+        case .settings: return "gearshape"
         case .disconnect: return "xmark.circle"
         case .lockInput: return isActive ? "lock.fill" : "lock"
         case .privacy: return isActive ? "eye.slash.fill" : "eye.slash"

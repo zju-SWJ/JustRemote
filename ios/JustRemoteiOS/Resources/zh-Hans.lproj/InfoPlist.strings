@@ -1,5 +1,5 @@
 "CFBundleDisplayName" = "轻远控";
-"NSCameraUsageDescription" = "轻远控需要使用相机扫描 Mac 端配对二维码以建立安全连接。";
+"NSCameraUsageDescription" = "轻远控需要使用相机扫描 Mac 端配对二维码，并在您主动开启 3D 摆件眼动立体模式时追踪头部视角。";
 "NSFaceIDUsageDescription" = "轻远控使用面容 ID 保护您保存在本机钥匙串中的 Mac 解锁密码。";
 "NSMicrophoneUsageDescription" = "轻远控需要麦克风权限以进行语音转文字输入。";
 "NSSpeechRecognitionUsageDescription" = "轻远控需要语音识别权限，以便在不弹出键盘的情况下将你的语音直接转为文字发送到 Mac。";

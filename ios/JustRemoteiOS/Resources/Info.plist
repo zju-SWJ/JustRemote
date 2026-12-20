@@ -47,7 +47,7 @@
 		<string>_justremote._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>轻远控需要使用相机扫描 Mac 端配对二维码以建立安全连接。</string>
+	<string>轻远控需要使用相机扫描 Mac 端配对二维码，并在您主动开启 3D 摆件眼动立体模式时追踪头部视角。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>轻远控使用面容 ID 保护您保存在本机钥匙串中的 Mac 解锁密码。</string>
 	<key>NSMicrophoneUsageDescription</key>

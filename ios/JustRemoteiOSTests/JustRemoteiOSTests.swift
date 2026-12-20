@@ -3,8 +3,11 @@ import CoreMedia
 import Foundation
 import ImageIO
 import Network
+import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import XCTest
+import simd
 @testable import JustRemoteiOS
 
 final class JustRemoteiOSTests: XCTestCase {
@@ -1611,6 +1614,153 @@ final class JustRemoteiOSTests: XCTestCase {
             TouchSample(id: 8, location: CGPoint(x: 260, y: 260), timestamp: 2.08)
         ])
         XCTAssertTrue(spreadOut.contains(.hostAction(.showDesktop)))
+    }
+
+    // MARK: - Dual-Plane Off-Axis Projection Math (Foldable 3D Holographic Desk Companion)
+
+    func testOffAxisProjectionMapsPanelCornersAndCreaseSeamlessly() {
+        let testCases: [(Bool, CGFloat, CGSize)] = [
+            (true, .pi * 0.5, CGSize(width: 1017, height: 740)),     // Horizontal 90° L-fold
+            (true, .pi * 0.65, CGSize(width: 1017, height: 740)),    // Horizontal 117° laptop fold
+            (false, .pi * 0.62, CGSize(width: 740, height: 1017)),   // Vertical 112° book V-fold
+            (false, .pi * 0.85, CGSize(width: 740, height: 1017))    // Vertical 153° open book
+        ]
+
+        func project(_ point: SIMD3<Float>, solution: OffAxisCameraSolution) -> SIMD2<Float> {
+            let viewMatrix = simd_inverse(solution.cameraTransform)
+            let clip = solution.projectionTransform * viewMatrix * SIMD4<Float>(point.x, point.y, point.z, 1)
+            return SIMD2<Float>(clip.x / clip.w, clip.y / clip.w)
+        }
+
+        for (isHorizontal, angle, viewport) in testCases {
+            let geom = OffAxisProjectionMath.makeDualPanelGeometry(
+                isHorizontalCrease: isHorizontal,
+                angleRadians: angle,
+                creaseRatio: 0.5,
+                viewportSize: viewport
+            )
+            // Shift eye slightly off-center to verify true asymmetric off-axis behavior
+            let eye = geom.defaultEyePosition
+                + geom.viewerRight * 0.25
+                + geom.viewerUp * 0.14
+
+            for panel in [geom.primaryPanel, geom.secondaryPanel] {
+                let sol = OffAxisProjectionMath.solveCamera(for: panel, eyePosition: eye)
+                let ndcBL = project(panel.bottomLeft, solution: sol)
+                let ndcBR = project(panel.bottomRight, solution: sol)
+                let ndcTL = project(panel.topLeft, solution: sol)
+
+                XCTAssertEqual(ndcBL.x, -1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcBL.y, -1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcBR.x, 1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcBR.y, -1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcTL.x, -1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcTL.y, 1.0, accuracy: 0.002)
+            }
+
+            // Verify the shared crease midpoint aligns seamlessly across both halves
+            let solA = OffAxisProjectionMath.solveCamera(for: geom.primaryPanel, eyePosition: eye)
+            let solB = OffAxisProjectionMath.solveCamera(for: geom.secondaryPanel, eyePosition: eye)
+            if isHorizontal {
+                let creaseMid = (geom.primaryPanel.bottomLeft + geom.primaryPanel.bottomRight) * 0.5
+                let ndcTop = project(creaseMid, solution: solA)
+                let ndcBottom = project(creaseMid, solution: solB)
+                XCTAssertEqual(ndcTop.x, ndcBottom.x, accuracy: 0.002)
+                XCTAssertEqual(ndcTop.y, -1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcBottom.y, 1.0, accuracy: 0.002)
+            } else {
+                let creaseMid = (geom.primaryPanel.bottomRight + geom.secondaryPanel.topLeft) * 0.5
+                let ndcLeft = project(creaseMid, solution: solA)
+                let ndcRight = project(creaseMid, solution: solB)
+                XCTAssertEqual(ndcLeft.y, ndcRight.y, accuracy: 0.002)
+                XCTAssertEqual(ndcLeft.x, 1.0, accuracy: 0.002)
+                XCTAssertEqual(ndcRight.x, -1.0, accuracy: 0.002)
+            }
+        }
+    }
+
+    @MainActor
+    func testVisualSnapshotHolographicDeskStages() async throws {
+        let outDir = URL(fileURLWithPath: "/tmp/justremote-3d-verify", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let window = scene.windows.first else {
+            XCTFail("No active simulator window")
+            return
+        }
+
+        let suiteName = "com.sunwujie.justremote.tests.visual3d.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let keychain = KeychainStore(service: "com.sunwujie.justremote.tests.visual3d.kc.\(UUID().uuidString)")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "v3d")
+        _ = store.importPairingURL("justremote://pair?token=tok1&lan=http://192.168.1.10:9876&host=MacBook%20Pro")
+        _ = store.importPairingURL("justremote://pair?token=tok2&lan=http://192.168.1.11:9876&host=Mac%20Studio&mac=AA:BB:CC:DD:EE:FF")
+        let client = RemoteClient(hostStore: store, processArguments: [])
+        let browser = BonjourBrowser()
+
+        let cases: [(String, CGSize, HingeCreaseAxis, DeskOrnamentKind, DeskStageAmbience)] = [
+            ("01_vertical_macbook_aurora", CGSize(width: 740, height: 1017), .vertical, .macbook, .aurora),
+            ("02_vertical_planet_aurora", CGSize(width: 740, height: 1017), .vertical, .planet, .aurora),
+            ("03_horizontal_macbook_aurora", CGSize(width: 1017, height: 740), .horizontal, .macbook, .aurora),
+            ("04_horizontal_portal_amber", CGSize(width: 1017, height: 740), .horizontal, .portal, .amber),
+            ("05_horizontal_clock_studio", CGSize(width: 1017, height: 740), .horizontal, .clock, .studioLight)
+        ]
+
+        let savedRoot = window.rootViewController
+        let hostContainer = UIViewController()
+        hostContainer.view.backgroundColor = .black
+        window.rootViewController = hostContainer
+        window.makeKeyAndVisible()
+        defer { window.rootViewController = savedRoot }
+
+        for (name, size, axis, ornament, ambience) in cases {
+            UserDefaults.standard.set(ornament.rawValue, forKey: "justremote.deskOrnament")
+            UserDefaults.standard.set(ambience.rawValue, forKey: "justremote.deskAmbience")
+
+            let fold = HingeFoldState(
+                hasHingeHardware: true,
+                isPartiallyOpen: true,
+                angleRadians: CGFloat(112.0 * .pi / 180.0),
+                creaseAxis: axis,
+                creaseRatio: 0.5
+            )
+            let view = HolographicDeskCompanionView(
+                client: client,
+                hostStore: store,
+                browser: browser,
+                hardwareFoldState: fold,
+                isManualPresentation: false,
+                onTapSavedHost: { _, _ in },
+                onOpenQRScanner: {},
+                onOpenManualEntry: {},
+                onDismissManual: nil
+            )
+            .frame(width: size.width, height: size.height)
+
+            let child = UIHostingController(rootView: view)
+            child.view.translatesAutoresizingMaskIntoConstraints = true
+            child.view.frame = CGRect(origin: .zero, size: size)
+            hostContainer.addChild(child)
+            hostContainer.view.addSubview(child.view)
+            child.didMove(toParent: hostContainer)
+            child.view.setNeedsLayout()
+            child.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(700))
+
+            let renderer = UIGraphicsImageRenderer(size: size)
+            let image = renderer.image { _ in
+                child.view.drawHierarchy(in: CGRect(origin: .zero, size: size), afterScreenUpdates: true)
+            }
+            if let png = image.pngData() {
+                try png.write(to: outDir.appendingPathComponent("\(name).png"))
+            }
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+        }
     }
 
     // MARK: - Helpers

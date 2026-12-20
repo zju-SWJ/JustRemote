@@ -41,8 +41,12 @@ struct ControlCenterSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("完成", "Done", language: lang)) { dismiss() }
-                        .fontWeight(.semibold)
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("关闭", "Close", language: lang))
                 }
             }
             .sheet(isPresented: $showingBiometricPasswordSheet) {
@@ -352,10 +356,15 @@ struct BiometricPasswordSetupSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.tr("取消", "Cancel", language: language)) { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(L10n.tr("保存", "Save", language: language)) {
+                    Button {
                         do {
                             try onSave(password)
                             HapticFeedback.trigger(.success)
@@ -363,8 +372,10 @@ struct BiometricPasswordSetupSheet: View {
                         } catch {
                             errorMessage = error.localizedDescription
                         }
+                    } label: {
+                        Image(systemName: "checkmark")
                     }
-                    .fontWeight(.semibold)
+                    .accessibilityLabel(L10n.tr("保存", "Save", language: language))
                     .disabled(password.isEmpty)
                 }
             }
