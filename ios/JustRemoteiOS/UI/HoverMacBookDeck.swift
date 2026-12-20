@@ -216,6 +216,7 @@ struct HoverMacBookDeck: View {
             }
             .frame(maxWidth: .infinity)
             .frame(height: 28)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .background {
                 let bar = RoundedRectangle(cornerRadius: 6, style: .continuous)
                 bar.fill(Color(white: 0.055).shadow(.inner(color: .black, radius: 1.5, y: 1)))
@@ -373,11 +374,11 @@ private struct TouchBarPixelPet: View {
             }
         }
 
-        /// Exact native logical size matching @3x (57×69 / 63×69 px, exact 2×2 OLED px per art pixel) for crisp chunky retro pixels.
+        /// Compact 20pt height leaves a crisp 3pt OLED floor margin aligned with Touch Bar pills and 5pt headroom so taps never touch the bezel.
         var nativeSize: CGSize {
             switch self {
-            case .creamBritishShorthair: return CGSize(width: 19, height: 23)
-            case .borderCollie: return CGSize(width: 21, height: 23)
+            case .creamBritishShorthair: return CGSize(width: 16.5, height: 20)
+            case .borderCollie: return CGSize(width: 18.5, height: 20)
             }
         }
 
@@ -401,12 +402,12 @@ private struct TouchBarPixelPet: View {
         Button {
             HapticFeedback.soft()
             heartResetTask?.cancel()
-            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.55)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.82)) {
                 happyBounce = true
                 showHeart = true
             }
             heartResetTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(260))
+                try? await Task.sleep(for: .milliseconds(240))
                 guard !Task.isCancelled else { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
                     happyBounce = false
@@ -418,7 +419,7 @@ private struct TouchBarPixelPet: View {
                 }
             }
         } label: {
-            ZStack(alignment: .topTrailing) {
+            ZStack(alignment: .bottom) {
                 Image(species.assetName)
                     .interpolation(.none)
                     .resizable()
@@ -428,18 +429,25 @@ private struct TouchBarPixelPet: View {
                         y: (idleBob && !happyBounce) ? 0.96 : 1.0,
                         anchor: .bottom
                     )
-                    .rotationEffect(.degrees(happyBounce ? (species == .creamBritishShorthair ? -4 : 4) : 0), anchor: .bottom)
-                    .offset(y: happyBounce ? -2.2 : 0)
+                    .rotationEffect(.degrees(happyBounce ? (species == .creamBritishShorthair ? -3 : 3) : 0), anchor: .bottom)
+                    .offset(y: happyBounce ? -1.5 : 0)
+                    .padding(.bottom, 3)
 
                 if showHeart {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 7.5, weight: .bold))
-                        .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
-                        .offset(x: 3, y: 0)
-                        .transition(.scale.combined(with: .opacity))
+                    HStack {
+                        Spacer(minLength: 0)
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 6, weight: .bold))
+                            .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, 3)
+                    .padding(.trailing, 2)
+                    .transition(.scale.combined(with: .opacity))
                 }
             }
-            .frame(width: 32, height: 28)
+            .frame(width: 34, height: 28)
+            .clipped()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
