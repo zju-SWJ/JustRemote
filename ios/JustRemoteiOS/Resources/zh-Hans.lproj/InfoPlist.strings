@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "轻远控";
+"NSCameraUsageDescription" = "轻远控需要使用相机扫描 Mac 端配对二维码以建立安全连接。";
+"NSLocalNetworkUsageDescription" = "轻远控需要访问局域网以发现并直连您的 Mac，提供低延迟远程控制体验。";

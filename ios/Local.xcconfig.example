@@ -1,0 +1,9 @@
+// Copy this file to `ios/Local.xcconfig` (gitignored) to enable Automatic Signing in Xcode
+// without committing your personal Apple Developer Team ID or Bundle Identifier.
+//
+// Find your Team ID at https://developer.apple.com/account -> Membership details.
+
+DEVELOPMENT_TEAM = YOUR_APPLE_TEAM_ID
+// Optional: override the bundle identifier prefix (no project.pbxproj edits needed!)
+// Produces `$(JR_BUNDLE_ID_PREFIX).iOS` and `$(JR_BUNDLE_ID_PREFIX).iOSTests`.
+// JR_BUNDLE_ID_PREFIX = com.yourname.JustRemote

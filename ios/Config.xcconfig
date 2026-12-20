@@ -1,0 +1,5 @@
+// Default bundle identifier prefix (contributors can override cleanly in gitignored `ios/Local.xcconfig`).
+JR_BUNDLE_ID_PREFIX = com.sunwujie.JustRemote
+
+// Optional local signing override (gitignored — copy Local.xcconfig.example to Local.xcconfig).
+#include? "Local.xcconfig"

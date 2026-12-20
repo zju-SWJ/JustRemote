@@ -1,0 +1,5 @@
+Local.xcconfig
+*.xcuserdata
+xcuserdata/
+DerivedData/
+.DS_Store

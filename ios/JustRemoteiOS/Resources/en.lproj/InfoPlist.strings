@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "JustRemote";
+"NSCameraUsageDescription" = "JustRemote uses the camera to scan your Mac's pairing QR code for an encrypted connection.";
+"NSLocalNetworkUsageDescription" = "JustRemote uses your local network to discover and connect directly to your Mac with low latency.";

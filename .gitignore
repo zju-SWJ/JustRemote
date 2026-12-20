@@ -1,0 +1,22 @@
+# Build outputs
+dist/
+.build/
+macos/.build/
+macos/.swiftpm/
+ios/build/
+DerivedData/
+
+# Local signing & developer overrides
+ios/Local.xcconfig
+
+# macOS & Xcode metadata
+.DS_Store
+*.xcuserdata
+*.xcuserstate
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
