@@ -59,14 +59,14 @@ struct UnifiedFloatingPill: View {
         GeometryReader { geo in
             let usableHeight = max(geo.size.height - keyboardHeight, 96)
             let usableSize = CGSize(width: geo.size.width, height: usableHeight)
-            let pos = snappedCenter(in: usableSize, safeArea: geo.safeAreaInsets)
+            let pos = snappedCenter(in: usableSize)
 
             ZStack {
                 pillOrSliver(containerSize: usableSize)
-                    .gesture(pillGesture(containerSize: usableSize, safeArea: geo.safeAreaInsets))
+                    .gesture(pillGesture(containerSize: usableSize))
                     .position(
-                        x: clampedX(pos.x + dragOffset.width, in: usableSize.width, safeArea: geo.safeAreaInsets),
-                        y: clampedY(pos.y + dragOffset.height, in: usableSize.height, safeArea: geo.safeAreaInsets)
+                        x: clampedX(pos.x + dragOffset.width, in: usableSize.width),
+                        y: clampedY(pos.y + dragOffset.height, in: usableSize.height)
                     )
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -79,7 +79,7 @@ struct UnifiedFloatingPill: View {
                 isDragging = false
             }
         }
-        .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
+        .ignoresSafeArea(.all)
         .onChange(of: client.connectionState.isConnected) { _, connected in
             if connected {
                 isExpanded = false
@@ -345,7 +345,9 @@ struct UnifiedFloatingPill: View {
 
     // MARK: - Free Edge Drag (Left / Right / Top) + Short Inward Flick Expand
 
-    private func pillGesture(containerSize: CGSize, safeArea: EdgeInsets) -> some Gesture {
+    private static let edgeInset: CGFloat = 6
+
+    private func pillGesture(containerSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 10)
             .updating($dragOffset) { value, state, _ in
                 state = value.translation
@@ -359,10 +361,10 @@ struct UnifiedFloatingPill: View {
                 isDragging = false
                 let predicted = value.predictedEndTranslation
 
-                let current = snappedCenter(in: containerSize, safeArea: safeArea)
+                let current = snappedCenter(in: containerSize)
                 let endX = current.x + value.translation.width
                 let endY = current.y + value.translation.height
-                let topThreshold = max(safeArea.top + 80, 80)
+                let topThreshold: CGFloat = 64
 
                 if !isExpanded {
                     if hasExpandableItems {
@@ -418,65 +420,58 @@ struct UnifiedFloatingPill: View {
             }
     }
 
-    private func hardwareEdgeInset(_ safeInset: CGFloat) -> CGFloat {
-        safeInset > 24 ? (safeInset + 4) : 4
-    }
-
-    private func snappedCenter(in size: CGSize, safeArea: EdgeInsets) -> CGPoint {
-        let leadingPad = hardwareEdgeInset(safeArea.leading)
-        let trailingPad = hardwareEdgeInset(safeArea.trailing)
-        let topPad = max(safeArea.top, 4)
+    private func snappedCenter(in size: CGSize) -> CGPoint {
+        let pad = Self.edgeInset
         let clampedRatio = CGFloat(min(max(normalizedRatio, 0.12), 0.88))
 
         if isExpanded {
-            let halfW: CGFloat = 24
+            let halfThickness: CGFloat = 24
             switch anchor {
             case .trailing:
-                let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
-                return CGPoint(x: max(size.width - trailingPad - halfW, halfW), y: y)
+                let y = clampedY(size.height * clampedRatio, in: size.height)
+                return CGPoint(x: max(size.width - pad - halfThickness, halfThickness), y: y)
             case .leading:
-                let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
-                return CGPoint(x: leadingPad + halfW, y: y)
+                let y = clampedY(size.height * clampedRatio, in: size.height)
+                return CGPoint(x: pad + halfThickness, y: y)
             case .top:
-                let x = clampedX(size.width * clampedRatio, in: size.width, safeArea: safeArea)
-                return CGPoint(x: x, y: topPad + 28)
+                let x = clampedX(size.width * clampedRatio, in: size.width)
+                return CGPoint(x: x, y: pad + halfThickness)
             }
         } else {
-            let halfW: CGFloat = 19
+            let halfThickness: CGFloat = 19
             switch anchor {
             case .trailing:
-                let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
-                return CGPoint(x: max(size.width - trailingPad - halfW, halfW), y: y)
+                let y = clampedY(size.height * clampedRatio, in: size.height)
+                return CGPoint(x: max(size.width - pad - halfThickness, halfThickness), y: y)
             case .leading:
-                let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
-                return CGPoint(x: leadingPad + halfW, y: y)
+                let y = clampedY(size.height * clampedRatio, in: size.height)
+                return CGPoint(x: pad + halfThickness, y: y)
             case .top:
-                let x = clampedX(size.width * clampedRatio, in: size.width, safeArea: safeArea)
-                return CGPoint(x: x, y: topPad + 19)
+                let x = clampedX(size.width * clampedRatio, in: size.width)
+                return CGPoint(x: x, y: pad + halfThickness)
             }
         }
     }
 
-    private func clampedX(_ x: CGFloat, in width: CGFloat, safeArea: EdgeInsets) -> CGFloat {
-        let leadingPad = hardwareEdgeInset(safeArea.leading)
-        let trailingPad = hardwareEdgeInset(safeArea.trailing)
+    private func clampedX(_ x: CGFloat, in width: CGFloat) -> CGFloat {
+        let pad = Self.edgeInset
         let maxExpandedW = max(min(width * 0.78, width - 20), 120)
         let desiredHalfW: CGFloat = isExpanded
             ? (anchor == .top ? min(naturalExpandedLength, maxExpandedW) * 0.5 : 24)
             : (anchor == .top ? collapsedVisualLength * 0.5 : 19)
-        let minX = min(leadingPad + desiredHalfW, width * 0.5)
-        let maxX = max(width - trailingPad - desiredHalfW, width * 0.5)
+        let minX = min(pad + desiredHalfW, width * 0.5)
+        let maxX = max(width - pad - desiredHalfW, width * 0.5)
         return min(max(x, minX), maxX)
     }
 
-    private func clampedY(_ y: CGFloat, in height: CGFloat, safeArea: EdgeInsets) -> CGFloat {
-        let topPad = max(safeArea.top, 4)
+    private func clampedY(_ y: CGFloat, in height: CGFloat) -> CGFloat {
+        let pad = Self.edgeInset
         let maxExpandedH = max(min(height * 0.78, height - 20), 88)
         let desiredHalfH: CGFloat = isExpanded
             ? (anchor == .top ? 24 : min(naturalExpandedLength, maxExpandedH) * 0.5)
             : (anchor == .top ? 19 : collapsedVisualLength * 0.5)
-        let minY = min(topPad + desiredHalfH, height * 0.5)
-        let maxY = max(height - desiredHalfH - 4, height * 0.5)
+        let minY = min(pad + desiredHalfH, height * 0.5)
+        let maxY = max(height - pad - desiredHalfH, height * 0.5)
         return min(max(y, minY), maxY)
     }
 }

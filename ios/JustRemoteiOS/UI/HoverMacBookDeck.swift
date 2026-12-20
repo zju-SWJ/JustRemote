@@ -393,57 +393,50 @@ private struct TouchBarPixelPet: View {
     let species: Species
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var idleBob: Bool = false
-    @State private var happyBounce: Bool = false
+    @State private var wiggleAngle: Double = 0
     @State private var showHeart: Bool = false
-    @State private var heartResetTask: Task<Void, Never>?
+    @State private var interactionTask: Task<Void, Never>?
 
     var body: some View {
         Button {
             HapticFeedback.soft()
-            heartResetTask?.cancel()
-            withAnimation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.82)) {
-                happyBounce = true
+            interactionTask?.cancel()
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
                 showHeart = true
             }
-            heartResetTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(240))
-                guard !Task.isCancelled else { return }
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
-                    happyBounce = false
+            interactionTask = Task { @MainActor in
+                if !reduceMotion {
+                    let dir: Double = (species == .creamBritishShorthair) ? -1 : 1
+                    for (angle, ms) in [(9.0 * dir, 95), (-9.0 * dir, 110), (5.0 * dir, 95), (0.0, 95)] {
+                        guard !Task.isCancelled else { return }
+                        withAnimation(.easeInOut(duration: Double(ms) / 1000.0)) {
+                            wiggleAngle = angle
+                        }
+                        try? await Task.sleep(for: .milliseconds(ms))
+                    }
                 }
-                try? await Task.sleep(for: .milliseconds(560))
+                try? await Task.sleep(for: .milliseconds(420))
                 guard !Task.isCancelled else { return }
                 withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
                     showHeart = false
                 }
             }
         } label: {
-            ZStack(alignment: .bottom) {
+            ZStack {
                 Image(species.assetName)
                     .interpolation(.none)
                     .resizable()
                     .frame(width: species.nativeSize.width, height: species.nativeSize.height)
-                    .scaleEffect(
-                        x: (idleBob && !happyBounce) ? 1.03 : 1.0,
-                        y: (idleBob && !happyBounce) ? 0.96 : 1.0,
-                        anchor: .bottom
-                    )
-                    .rotationEffect(.degrees(happyBounce ? (species == .creamBritishShorthair ? -3 : 3) : 0), anchor: .bottom)
-                    .offset(y: happyBounce ? -1.5 : 0)
-                    .padding(.bottom, 3)
+                    .rotationEffect(.degrees(wiggleAngle), anchor: .center)
 
                 if showHeart {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Image(systemName: "heart.fill")
-                            .font(.system(size: 6, weight: .bold))
-                            .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    .padding(.top, 3)
-                    .padding(.trailing, 2)
-                    .transition(.scale.combined(with: .opacity))
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 6, weight: .bold))
+                        .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(.top, 3)
+                        .padding(.trailing, 2)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
             .frame(width: 34, height: 28)
@@ -452,28 +445,9 @@ private struct TouchBarPixelPet: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(species.accessibilityTitle)
-        .task(id: reduceMotion) {
-            guard !reduceMotion else {
-                idleBob = false
-                return
-            }
-            let initialDelayMs = species == .creamBritishShorthair ? 1400 : 2100
-            try? await Task.sleep(for: .milliseconds(initialDelayMs))
-            while !Task.isCancelled {
-                withAnimation(.easeInOut(duration: 0.22)) {
-                    idleBob = true
-                }
-                try? await Task.sleep(for: .milliseconds(240))
-                guard !Task.isCancelled else { break }
-                withAnimation(.easeInOut(duration: 0.24)) {
-                    idleBob = false
-                }
-                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 2800 : 2000))
-            }
-        }
         .onDisappear {
-            heartResetTask?.cancel()
-            heartResetTask = nil
+            interactionTask?.cancel()
+            interactionTask = nil
         }
     }
 }
