@@ -89,6 +89,16 @@ struct SessionView: View {
                             }
                         )
 
+                        // Calm Apple-native lock card when Mac reports a live lock screen (auto-dismisses on unlock)
+                        if client.connectionState.isConnected
+                            && client.isMacScreenLocked
+                            && !client.isAdaptingDisplay
+                            && !client.isPiPActive
+                            && !isNativeKeyboardActive {
+                            macScreenLockedOverlay
+                                .transition(.opacity)
+                        }
+
                         // Apple-native frosted glass veil during initial display match & rotation/fold layout adaptation (zero flicker!)
                         if client.connectionState.isConnected && client.isAdaptingDisplay && !client.isPiPActive {
                             displayAdaptationVeil
@@ -107,6 +117,7 @@ struct SessionView: View {
                     }
                     .frame(width: geo.size.width, height: topHeight)
                     .animation(.easeOut(duration: 0.22), value: client.isAdaptingDisplay)
+                    .animation(.easeOut(duration: 0.2), value: client.isMacScreenLocked)
 
                     if isHoverActive {
                         // Bottom Half: Authentic MacBook Deck with integrated Status + Text + Voice + Keyboard + More in hinge strip
@@ -729,7 +740,64 @@ struct SessionView: View {
         .accessibilityLabel(L10n.tr("忽略提醒", "Dismiss Alert", language: lang))
     }
 
-    // MARK: - Single-Layer Material Connecting Overlay & Frosted Display Adaptation Veil
+    // MARK: - Single-Layer Material Connecting Overlay, Mac Lock Card & Frosted Display Adaptation Veil
+
+    private var macScreenLockedOverlay: some View {
+        let _ = hostStore.biometricPasswordRevision
+        let hasBioPassword = client.hasBiometricPasswordForActiveHost
+        let bioKind = KeychainStore.currentBiometricKind()
+
+        return VStack(spacing: 14) {
+            Image(systemName: "lock.fill")
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(.primary)
+
+            Text(L10n.tr("Mac 已锁定", "Mac is Locked", language: lang))
+                .font(.headline)
+                .foregroundStyle(.primary)
+
+            HStack(spacing: 10) {
+                if hasBioPassword {
+                    Button {
+                        HapticFeedback.light()
+                        Task { @MainActor in
+                            await client.sendBiometricPassword(submit: true)
+                        }
+                    } label: {
+                        Label(bioKind.unlockTitle(in: lang), systemImage: bioKind.systemImage)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(client.isObserveOnly)
+                } else {
+                    Button {
+                        HapticFeedback.light()
+                        showingDirectBiometricSetup = true
+                    } label: {
+                        Label(L10n.tr("设置生物解锁", "Set Up Biometric Unlock", language: lang), systemImage: bioKind.systemImage)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(client.activeHost == nil)
+                }
+
+                Button {
+                    HapticFeedback.light()
+                    isNativeKeyboardActive = true
+                } label: {
+                    Label(L10n.tr("键盘输入", "Keyboard", language: lang), systemImage: "keyboard")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(client.isObserveOnly)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 18)
+        .adaptiveGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: true)
+        .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
+        .padding(.horizontal, 20)
+    }
 
     private var displayAdaptationVeil: some View {
         ZStack {

@@ -491,6 +491,7 @@ public struct HelloPayload: Codable, Sendable {
     public let privacyModeEnabled: Bool?
     public let macNaturalScroll: Bool?
     public let macThreeFingerDrag: Bool?
+    public let screenLocked: Bool?
 
     public init(
         includeType: Bool = true,
@@ -515,7 +516,8 @@ public struct HelloPayload: Codable, Sendable {
         audioEnabled: Bool? = nil,
         privacyModeEnabled: Bool? = nil,
         macNaturalScroll: Bool? = nil,
-        macThreeFingerDrag: Bool? = nil
+        macThreeFingerDrag: Bool? = nil,
+        screenLocked: Bool? = nil
     ) {
         self.type = includeType ? "hello" : nil
         self.protocolVersion = protocolVersion
@@ -540,6 +542,17 @@ public struct HelloPayload: Codable, Sendable {
         self.privacyModeEnabled = privacyModeEnabled
         self.macNaturalScroll = macNaturalScroll
         self.macThreeFingerDrag = macThreeFingerDrag
+        self.screenLocked = screenLocked
+    }
+}
+
+public struct ScreenLockStateMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let locked: Bool
+
+    public init(locked: Bool) {
+        self.type = "screenLockState"
+        self.locked = locked
     }
 }
 

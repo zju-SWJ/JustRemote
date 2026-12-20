@@ -1680,6 +1680,54 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertFalse(engine.isMomentumActive)
     }
 
+    @MainActor
+    func testScreenLockStateAndHelloScreenLockedDecoding() throws {
+        // 1. HelloMessage decodes `screenLocked: true` cleanly (and remains backward-compatible when omitted)
+        let helloLockedJSON = """
+        {
+          "type": "hello",
+          "protocolVersion": 1,
+          "hostName": "Studio-Mac",
+          "tailscaleRelay": "direct",
+          "tailscaleRelayRegion": "",
+          "transport": "lan",
+          "mockMode": false,
+          "displays": [{"id": 1, "name": "Main", "width": 1920, "height": 1080, "logicalWidth": 960, "logicalHeight": 540, "scale": 2, "isMain": true, "originX": 0, "originY": 0}],
+          "windows": [],
+          "activeTarget": {"type": "display", "id": 1},
+          "qualityMode": "auto",
+          "permissions": {"screenRecording": true, "accessibility": true},
+          "screenLocked": true
+        }
+        """
+        let decodedHello = try XCTUnwrap(ServerMessage.decode(from: helloLockedJSON))
+        guard case .hello(let helloMsg) = decodedHello else {
+            return XCTFail("Expected .hello")
+        }
+        XCTAssertEqual(helloMsg.screenLocked, true)
+
+        // 2. Real-time S2C `screenLockState` messages decode both locked=true and locked=false
+        let lockedMsg = try XCTUnwrap(ServerMessage.decode(from: #"{"type":"screenLockState","locked":true}"#))
+        XCTAssertEqual(lockedMsg, .screenLockState(ScreenLockStateMessage(locked: true)))
+
+        let unlockedMsg = try XCTUnwrap(ServerMessage.decode(from: #"{"type":"screenLockState","locked":false}"#))
+        XCTAssertEqual(unlockedMsg, .screenLockState(ScreenLockStateMessage(locked: false)))
+
+        // 3. RemoteClient reflects lock/unlock transitions cleanly without requiring active socket
+        let suiteName = "com.sunwujie.justremote.tests.lockstate.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = HostStore(userDefaults: defaults, keychain: KeychainStore(service: suiteName), storageKeyPrefix: "lock")
+        let client = RemoteClient(hostStore: store, processArguments: [])
+        XCTAssertFalse(client.isMacScreenLocked)
+
+        client.applyScreenLockState(locked: true, isFreshConnect: true)
+        XCTAssertTrue(client.isMacScreenLocked)
+
+        client.applyScreenLockState(locked: false)
+        XCTAssertFalse(client.isMacScreenLocked)
+    }
+
     // MARK: - Helpers
 
     private func makeSolidPNG(

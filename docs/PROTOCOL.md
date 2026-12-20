@@ -547,6 +547,7 @@ Sent immediately upon WebSocket connection:
 - `macAddress` (`v1.5`, optional string or `null`): Primary active LAN interface MAC address (`aa:bb:cc:dd:ee:ff`) cached automatically by iOS for zero-config LAN Wake-on-LAN Magic Packet.
 - `tailscaleIP` (`v1.5`, optional string or `null`): Current Tailscale IPv4 (`100.x.y.z`) cached automatically by iOS on every connect so installing Tailscale later never requires re-scanning.
 - `macNaturalScroll` / `macThreeFingerDrag` (optional booleans): Reflect macOS trackpad natural scroll direction and three-finger drag preference so iOS matches Mac behavior automatically.
+- `screenLocked` (`v1.5`, optional boolean): Current macOS lock-screen state (`CGSessionCopyCurrentDictionary()["CGSSessionScreenIsLocked"] == true`; always `false` in mock mode), enabling iOS/iPadOS to trigger automatic biometric unlock safely.
 - `tailscaleRelay`: `"direct"` | `"derp"` | `"unavailable"` | `"unknown"`.
 - `tailscaleRelayRegion`: DERP region code (e.g. `"hkg"`, `"tok"`, `"sfo"`) when `tailscaleRelay === "derp"`, else `""`.
 - `transport`: `"lan"` | `"tailscale"`.
@@ -668,6 +669,15 @@ Pushed only when cursor shape, visibility, or Mac-side position changes (for cli
 }
 ```
 - Broadcast to connected clients immediately when the Privacy Curtain is unlocked or toggled from the Mac side (e.g. `⌃⌥⌘Esc`, 5× rapid `Esc`, or Mac menu bar unlock) so iOS can display a non-intrusive heads-up banner.
+
+#### 7d. `screenLockState` — Live macOS Lock-Screen State Push (`v1.5`)
+```json
+{
+  "type": "screenLockState",
+  "locked": true
+}
+```
+- Broadcast immediately upon `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked` distributed notifications so iOS/iPadOS can present the lock-screen prompt and safely trigger biometric auto-unlock (`typePassword` with `submit: true` strictly while `locked == true`).
 
 #### 8. `error` — Structured Error Notification
 ```json

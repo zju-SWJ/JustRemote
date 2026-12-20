@@ -562,6 +562,7 @@ public struct HelloMessage: Codable, Sendable, Equatable {
     public let macThreeFingerDrag: Bool?
     public let audioEnabled: Bool?
     public let privacyModeEnabled: Bool?
+    public let screenLocked: Bool?
 }
 
 public struct TargetsUpdateMessage: Codable, Sendable, Equatable {
@@ -629,12 +630,23 @@ public struct ActionResultMessage: Codable, Sendable, Equatable {
     public let keepAwake: Bool?
     public let audioEnabled: Bool?
     public let privacyModeEnabled: Bool?
+    public let screenLocked: Bool?
 }
 
 public struct PrivacyStateMessage: Codable, Sendable, Equatable {
     public let type: String
     public let enabled: Bool
     public let reason: String?
+}
+
+public struct ScreenLockStateMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let locked: Bool
+
+    public init(type: String = "screenLockState", locked: Bool) {
+        self.type = type
+        self.locked = locked
+    }
 }
 
 public struct FileDropResultMessage: Codable, Sendable, Equatable {
@@ -678,6 +690,7 @@ public enum ServerMessage: Sendable, Equatable {
     case clipboardAck(ClipboardAckMessage)
     case actionResult(ActionResultMessage)
     case privacyState(PrivacyStateMessage)
+    case screenLockState(ScreenLockStateMessage)
     case fileDropResult(FileDropResultMessage)
     case error(ServerErrorMessage)
     case unknown(String)
@@ -722,6 +735,8 @@ public enum ServerMessage: Sendable, Equatable {
             return (try? decoder.decode(ActionResultMessage.self, from: data)).map(ServerMessage.actionResult)
         case "privacyState":
             return (try? decoder.decode(PrivacyStateMessage.self, from: data)).map(ServerMessage.privacyState)
+        case "screenLockState":
+            return (try? decoder.decode(ScreenLockStateMessage.self, from: data)).map(ServerMessage.screenLockState)
         case "fileDropResult":
             return (try? decoder.decode(FileDropResultMessage.self, from: data)).map(ServerMessage.fileDropResult)
         case "error":

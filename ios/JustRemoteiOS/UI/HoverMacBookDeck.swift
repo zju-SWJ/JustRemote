@@ -123,7 +123,12 @@ struct HoverMacBookDeck: View {
                                             ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
                                             : L10n.tr("语音转文字", "Voice to Text", language: lang))
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 2)
+
+                        // Pixel-art Cream British Shorthair divider between Input group and Action group
+                        TouchBarPixelPet(species: .creamBritishShorthair)
+
+                        Spacer(minLength: 2)
 
                         // Center Touch Bar Quick Actions (high-frequency phone-to-Mac & macOS desktop actions not on a single ANSI key)
                         touchBarPill(
@@ -150,12 +155,12 @@ struct HoverMacBookDeck: View {
                             onMissionControl()
                         }
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 2)
 
-                        // Right Control Strip divider (authentic macOS Touch Bar Control Strip)
-                        Rectangle()
-                            .fill(Color.white.opacity(0.16))
-                            .frame(width: 0.5, height: 14)
+                        // Pixel-art Border Collie divider between Action group and Control Strip
+                        TouchBarPixelPet(species: .borderCollie)
+
+                        Spacer(minLength: 2)
 
                         Button {
                             HapticFeedback.selection()
@@ -351,6 +356,191 @@ struct HoverMacBookDeck: View {
             stickyModifiers.removeAll()
         }
     }
+}
+
+// MARK: - Touch Bar Pixel Pets (Cream British Shorthair & Border Collie Group Dividers)
+
+private struct TouchBarPixelPet: View {
+    enum Species {
+        case creamBritishShorthair
+        case borderCollie
+    }
+
+    let species: Species
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var altFrame: Bool = false
+    @State private var happyBounce: Bool = false
+    @State private var showHeart: Bool = false
+    @State private var heartResetTask: Task<Void, Never>?
+
+    private var activeGrid: [String] {
+        switch species {
+        case .creamBritishShorthair:
+            return (altFrame || happyBounce) ? Self.catAlt : Self.catIdle
+        case .borderCollie:
+            return (altFrame || happyBounce) ? Self.collieAlt : Self.collieIdle
+        }
+    }
+
+    var body: some View {
+        Button {
+            HapticFeedback.soft()
+            heartResetTask?.cancel()
+            withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.55)) {
+                happyBounce = true
+                showHeart = true
+            }
+            heartResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(260))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    happyBounce = false
+                }
+                try? await Task.sleep(for: .milliseconds(560))
+                guard !Task.isCancelled else { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                    showHeart = false
+                }
+            }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+                    let grid = activeGrid
+                    let rows = grid.count
+                    let cols = grid.first?.count ?? 14
+                    let px = min(size.width / CGFloat(cols), size.height / CGFloat(rows))
+                    let originX = (size.width - px * CGFloat(cols)) * 0.5
+                    let originY = size.height - px * CGFloat(rows)
+
+                    for (r, row) in grid.enumerated() {
+                        for (c, ch) in row.enumerated() {
+                            guard let color = pixelColor(for: ch) else { continue }
+                            let rect = CGRect(
+                                x: originX + CGFloat(c) * px,
+                                y: originY + CGFloat(r) * px,
+                                width: px + 0.15,
+                                height: px + 0.15
+                            )
+                            context.fill(Path(rect), with: .color(color))
+                        }
+                    }
+                }
+                .frame(width: 28, height: 20)
+                .offset(y: happyBounce ? -2.2 : 0)
+
+                if showHeart {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(Color(red: 0.98, green: 0.45, blue: 0.62))
+                        .offset(x: 3, y: -2)
+                        .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .frame(width: 34, height: 22)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(species == .creamBritishShorthair ? "Cream British Shorthair" : "Border Collie")
+        .task(id: reduceMotion) {
+            guard !reduceMotion else {
+                altFrame = false
+                return
+            }
+            let initialDelayMs = species == .creamBritishShorthair ? 1400 : 2100
+            try? await Task.sleep(for: .milliseconds(initialDelayMs))
+            while !Task.isCancelled {
+                altFrame = true
+                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 220 : 380))
+                guard !Task.isCancelled else { break }
+                altFrame = false
+                try? await Task.sleep(for: .milliseconds(species == .creamBritishShorthair ? 2800 : 1900))
+            }
+        }
+        .onDisappear {
+            heartResetTask?.cancel()
+            heartResetTask = nil
+        }
+    }
+
+    private func pixelColor(for ch: Character) -> Color? {
+        switch species {
+        case .creamBritishShorthair:
+            switch ch {
+            case "C": return Color(red: 0.96, green: 0.90, blue: 0.80) // Cream ivory fur
+            case "S": return Color(red: 0.86, green: 0.77, blue: 0.62) // Warm cream shadow
+            case "W": return Color(red: 1.00, green: 0.98, blue: 0.93) // Soft chest highlight
+            case "P": return Color(red: 0.96, green: 0.66, blue: 0.73) // Pink inner ears & nose
+            case "E": return Color(red: 0.85, green: 0.54, blue: 0.17) // Warm amber British Shorthair eyes
+            case "K": return Color(red: 0.28, green: 0.21, blue: 0.16) // Blinking eye line
+            default: return nil
+            }
+        case .borderCollie:
+            switch ch {
+            case "B": return Color(red: 0.20, green: 0.22, blue: 0.26) // Charcoal-black coat (visible on matte OLED!)
+            case "G": return Color(red: 0.34, green: 0.37, blue: 0.43) // Soft coat rim highlight
+            case "W": return Color(red: 0.97, green: 0.98, blue: 0.99) // Crisp Border Collie white blaze/ruff/paws
+            case "P": return Color(red: 0.95, green: 0.54, blue: 0.66) // Happy pink tongue
+            case "E": return Color(red: 0.92, green: 0.76, blue: 0.48) // Bright expressive eye glint
+            case "N": return Color(red: 0.08, green: 0.09, blue: 0.11) // Nose
+            default: return nil
+            }
+        }
+    }
+
+    // 14×10 pixel sprites — chubby sitting Cream British Shorthair
+    private static let catIdle: [String] = [
+        "..SC.....CS...",
+        "..CPCCCCCPC...",
+        ".CCCCCCCCCCC..",
+        ".CCECCCCCECC..",
+        ".CCCCCPCCCCC..",
+        "..SCCWWWCCS...",
+        "..CCWWWWWCCC..",
+        "..CCWWWWWCCCS.",
+        "..SCCWWWCCC.C.",
+        "...CC.C.CC...."
+    ]
+
+    private static let catAlt: [String] = [
+        "..SC.....CS...",
+        "..CPCCCCCPC...",
+        ".CCCCCCCCCCC..",
+        ".CCKCCCCCKCC..",
+        ".CCCCCPCCCCC..",
+        "..SCCWWWCCS...",
+        "..CCWWWWWCCC..",
+        "..CCWWWWWCCCS.",
+        "..SCCWWWCCCC..",
+        "...CC.C.CC...."
+    ]
+
+    // 14×10 pixel sprites — sitting Border Collie with white blaze, ruff, socks & wagging white-tip tail
+    private static let collieIdle: [String] = [
+        ".GB......BG...",
+        ".BGBBWWBBGB...",
+        "..BBBWWBBB....",
+        "..BEWWWWEB....",
+        "...BWNNWB.....",
+        "....WPWW......",
+        "..GBWWWWBG..W.",
+        "..BBWWWWBB.B..",
+        "..BGWWWWGBB...",
+        "...WW..WW....."
+    ]
+
+    private static let collieAlt: [String] = [
+        ".GB......BG...",
+        ".BGBBWWBBGB...",
+        "..BBBWWBBB....",
+        "..BEWWWWEB....",
+        "...BWNNWB.....",
+        "....WPWW...W..",
+        "..GBWWWWBGB...",
+        "..BBWWWWBB....",
+        "..BGWWWWGB....",
+        "...WW..WW....."
+    ]
 }
 
 // MARK: - Authentic 5-Row Real Apple MacBook ANSI Keyboard

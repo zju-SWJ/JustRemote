@@ -3297,6 +3297,63 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(tracker.inFlightDynamicCount, 0)
     }
 
+    // MARK: - 40. Mac Lock-Screen Detection, HelloPayload.screenLocked & ScreenLockStateMessage JSON Roundtrip
+
+    func testScreenLockStateMessageAndHelloPayloadScreenLockedRoundTrip() throws {
+        // 1) ScreenLockStateMessage JSON roundtrip (locked = true & false)
+        for locked in [true, false] {
+            let msg = ScreenLockStateMessage(locked: locked)
+            let data = try JSONEncoder().encode(msg)
+            let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(json["type"] as? String, "screenLockState")
+            XCTAssertEqual(json["locked"] as? Bool, locked)
+
+            let decoded = try JSONDecoder().decode(ScreenLockStateMessage.self, from: data)
+            XCTAssertEqual(decoded, msg)
+        }
+
+        // 2) HelloPayload.screenLocked JSON roundtrip (true, false, and backward-compatible omitted nil)
+        let helloLocked = HelloPayload(
+            hostName: "MacBook Pro",
+            lanUrl: "http://192.168.1.10:9876",
+            tsUrl: nil,
+            tailscaleRelay: "unavailable",
+            tailscaleRelayRegion: "",
+            transport: "lan",
+            mockMode: false,
+            displays: [],
+            windows: [],
+            activeTarget: ActiveTarget(type: .display, id: 1),
+            qualityMode: .auto,
+            permissions: PermissionsSnapshot(screenRecording: true, accessibility: true),
+            screenLocked: true
+        )
+        let helloData = try JSONEncoder().encode(helloLocked)
+        let helloDecoded = try JSONDecoder().decode(HelloPayload.self, from: helloData)
+        XCTAssertEqual(helloDecoded.screenLocked, true)
+
+        let helloOmitted = HelloPayload(
+            hostName: "MacBook Pro",
+            lanUrl: nil,
+            tsUrl: nil,
+            tailscaleRelay: "unavailable",
+            tailscaleRelayRegion: "",
+            transport: "lan",
+            mockMode: true,
+            displays: [],
+            windows: [],
+            activeTarget: ActiveTarget(type: .display, id: 1),
+            qualityMode: .auto,
+            permissions: PermissionsSnapshot(screenRecording: true, accessibility: true)
+        )
+        let omittedData = try JSONEncoder().encode(helloOmitted)
+        let omittedDecoded = try JSONDecoder().decode(HelloPayload.self, from: omittedData)
+        XCTAssertNil(omittedDecoded.screenLocked)
+
+        // 3) Public CGSessionCopyCurrentDictionary() helper executes cleanly without crashing
+        _ = RemoteEngine.isScreenLocked()
+    }
+
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {
         var types: [UInt8] = []
         let bytes = Array(data)

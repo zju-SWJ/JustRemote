@@ -814,6 +814,8 @@ public final class RemoteEngine: ObservableObject {
     private var cursorSyncTask: Task<Void, Never>?
     private var clipboardWatcherTask: Task<Void, Never>?
     private var clipboardSyncEvaluator = ClipboardSyncEvaluator()
+    private var screenLockObservers: [NSObjectProtocol] = []
+    private var lastBroadcastScreenLocked: Bool? = nil
     /// Monotonic actor-reentrancy guards ensuring stale disconnect/resize tasks never stomp a live reconnect or stopped host.
     private var lifecycleGeneration: UInt64 = 0
     private var virtualDisplayGeneration: UInt64 = 0
@@ -1000,6 +1002,7 @@ public final class RemoteEngine: ObservableObject {
             await refreshTargets()
 
             startBackgroundLoops()
+            startScreenLockObservers()
         } catch {
             self.lastError = error.localizedDescription
             self.isRunning = false
@@ -1018,6 +1021,7 @@ public final class RemoteEngine: ObservableObject {
         cursorSyncTask?.cancel()
         cursorSyncTask = nil
         stopClipboardWatcher()
+        stopScreenLockObservers()
         fileDropReceiver.cancelAll()
 
         await disablePrivacyAndAudioSafely()
@@ -1582,6 +1586,64 @@ public final class RemoteEngine: ObservableObject {
         snapshotLock.withLock { $0 = snap }
     }
 
+    /// Reads live macOS screen lock state via public `CGSessionCopyCurrentDictionary()` (`CGSSessionScreenIsLocked`).
+    public nonisolated static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool {
+            return locked
+        }
+        if let num = dict["CGSSessionScreenIsLocked"] as? NSNumber {
+            return num.boolValue
+        }
+        return false
+    }
+
+    private func startScreenLockObservers() {
+        stopScreenLockObservers()
+        guard !isMockMode else { return }
+        lastBroadcastScreenLocked = Self.isScreenLocked()
+        let center = DistributedNotificationCenter.default()
+        let lockedObserver = center.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockStateChanged(locked: true)
+            }
+        }
+        let unlockedObserver = center.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleScreenLockStateChanged(locked: false)
+            }
+        }
+        screenLockObservers = [lockedObserver, unlockedObserver]
+    }
+
+    private func stopScreenLockObservers() {
+        guard !screenLockObservers.isEmpty else { return }
+        let center = DistributedNotificationCenter.default()
+        for observer in screenLockObservers {
+            center.removeObserver(observer)
+        }
+        screenLockObservers.removeAll()
+        lastBroadcastScreenLocked = nil
+    }
+
+    private func handleScreenLockStateChanged(locked: Bool) {
+        guard isRunning, lastBroadcastScreenLocked != locked else { return }
+        lastBroadcastScreenLocked = locked
+        if let text = encodeJSONString(ScreenLockStateMessage(locked: locked)) {
+            server.broadcastText(text)
+        }
+    }
+
     /// Reads live macOS global trackpad preferences (`com.apple.swipescrolldirection` & `TrackpadThreeFingerDrag`)
     /// so iPhone Duo automatically mirrors the Mac's exact scrolling & trackpad behavior with zero manual setup.
     public nonisolated static func readMacSystemTrackpadPreferences() -> (naturalScroll: Bool, threeFingerDrag: Bool) {
@@ -1648,7 +1710,8 @@ public final class RemoteEngine: ObservableObject {
             audioEnabled: snap.audioEnabled,
             privacyModeEnabled: snap.privacyModeEnabled,
             macNaturalScroll: sysPrefs.naturalScroll,
-            macThreeFingerDrag: sysPrefs.threeFingerDrag
+            macThreeFingerDrag: sysPrefs.threeFingerDrag,
+            screenLocked: snap.mockMode ? false : Self.isScreenLocked()
         )
         return (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
     }

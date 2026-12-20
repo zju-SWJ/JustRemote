@@ -157,6 +157,7 @@ public final class RemoteClient: ObservableObject {
     @Published public private(set) var isAudioMuted: Bool = true
     @Published public private(set) var privacyModeEnabled: Bool = false
     @Published public var privacyOverrideAlert: Bool = false
+    @Published public private(set) var isMacScreenLocked: Bool = false
     @Published public var isPiPActive: Bool = false
     @Published public private(set) var isAudioSessionReadyForPiP: Bool = false
     @Published public private(set) var isAdaptingDisplay: Bool = false
@@ -257,6 +258,9 @@ public final class RemoteClient: ObservableObject {
     private var displayAdaptationSettleTask: Task<Void, Never>?
     private var toastClearTask: Task<Void, Never>?
     private var badgeClearTask: Task<Void, Never>?
+    private var lockEpoch: Int = 0
+    private var autoUnlockEpochTriggered: Int = 0
+    private var autoUnlockTask: Task<Void, Never>?
 
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.sunwujie.justremote.ios.netpath", qos: .utility)
@@ -572,6 +576,9 @@ public final class RemoteClient: ObservableObject {
     ) {
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
+        autoUnlockTask?.cancel()
+        autoUnlockTask = nil
+        isMacScreenLocked = false
         adaptingDisplayReason = reason
         isAdaptingDisplay = true
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = true }
@@ -620,6 +627,9 @@ public final class RemoteClient: ObservableObject {
         displayAdaptationTimeoutTask = nil
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
+        autoUnlockTask?.cancel()
+        autoUnlockTask = nil
+        isMacScreenLocked = false
         isAdaptingDisplay = false
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = false }
         hasCompletedInitialDisplaySync = true
@@ -936,6 +946,10 @@ public final class RemoteClient: ObservableObject {
                   !isObserveOnly,
                   activeHost?.id == startHostID,
                   sessionNonce == startNonce else {
+                return
+            }
+            // Extra safety: auto-Return (`submit: true`) ONLY fires into a verified macOS Lock Screen.
+            if submit && !isMacScreenLocked {
                 return
             }
             sendControl(ClientMessageEncoder.TypePasswordMessage(password: password, submit: submit))
@@ -1556,6 +1570,7 @@ public final class RemoteClient: ObservableObject {
                     activeHost = refreshed
                 }
             }
+            applyScreenLockState(locked: payload.screenLocked ?? false, isFreshConnect: true)
             HapticFeedback.trigger(.success)
 
         case .targetsUpdate(let update):
@@ -1635,6 +1650,9 @@ public final class RemoteClient: ObservableObject {
 
         case .privacyState(let state):
             applyPrivacyState(state)
+
+        case .screenLockState(let state):
+            applyScreenLockState(locked: state.locked, isFreshConnect: false)
 
         case .fileDropResult(let res):
             fileTransferProgress = nil
@@ -2065,6 +2083,9 @@ public final class RemoteClient: ObservableObject {
         displayAdaptationTimeoutTask = nil
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
+        autoUnlockTask?.cancel()
+        autoUnlockTask = nil
+        isMacScreenLocked = false
 
         wsConnection?.stateUpdateHandler = nil
         wsConnection?.cancel()
@@ -2096,6 +2117,9 @@ public final class RemoteClient: ObservableObject {
             audioEnabled = false
             privacyModeEnabled = false
             privacyOverrideAlert = false
+            isMacScreenLocked = false
+            lockEpoch = 0
+            autoUnlockEpochTriggered = 0
             isPiPActive = false
             isAudioSessionReadyForPiP = false
             isAdaptingDisplay = false
@@ -2202,6 +2226,40 @@ public final class RemoteClient: ObservableObject {
             privacyOverrideAlert = true
         } else if state.enabled {
             privacyOverrideAlert = false
+        }
+    }
+
+    /// Updates live macOS lock-screen state and triggers at most one biometric auto-unlock prompt per lock epoch.
+    public func applyScreenLockState(locked: Bool, isFreshConnect: Bool = false) {
+        let wasLocked = isMacScreenLocked
+        isMacScreenLocked = locked
+
+        if locked {
+            if !wasLocked || isFreshConnect {
+                lockEpoch &+= 1
+                if hasBiometricPasswordForActiveHost && !isObserveOnly && autoUnlockEpochTriggered != lockEpoch {
+                    autoUnlockEpochTriggered = lockEpoch
+                    autoUnlockTask?.cancel()
+                    let expectedNonce = sessionNonce
+                    let expectedEpoch = lockEpoch
+                    autoUnlockTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !Task.isCancelled,
+                              let self,
+                              self.sessionNonce == expectedNonce,
+                              self.lockEpoch == expectedEpoch,
+                              self.connectionState.isConnected,
+                              self.isMacScreenLocked,
+                              !self.isObserveOnly else {
+                            return
+                        }
+                        await self.sendBiometricPassword(submit: true)
+                    }
+                }
+            }
+        } else {
+            autoUnlockTask?.cancel()
+            autoUnlockTask = nil
         }
     }
 
