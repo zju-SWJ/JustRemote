@@ -657,6 +657,43 @@ public struct FileDropResultMessage: Codable, Sendable, Equatable {
     public let message: String
 }
 
+public struct ClipboardFileOfferMessage: Codable, Sendable, Equatable, Identifiable {
+    public let type: String
+    public let id: String
+    public let fileName: String
+    public let totalBytes: Int
+    public let ts: Int64?
+
+    public init(
+        type: String = "clipboardFileOffer",
+        id: String,
+        fileName: String,
+        totalBytes: Int,
+        ts: Int64? = nil
+    ) {
+        self.type = type
+        self.id = id
+        self.fileName = fileName
+        self.totalBytes = totalBytes
+        self.ts = ts
+    }
+}
+
+public struct FileFetchChunkMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let index: Int
+    public let totalChunks: Int
+    public let dataBase64: String
+}
+
+public struct FileFetchResultMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let ok: Bool
+    public let message: String
+}
+
 public struct AuthChallengeMessage: Codable, Sendable, Equatable {
     public let type: String
     public let protocolVersion: Int
@@ -692,6 +729,9 @@ public enum ServerMessage: Sendable, Equatable {
     case privacyState(PrivacyStateMessage)
     case screenLockState(ScreenLockStateMessage)
     case fileDropResult(FileDropResultMessage)
+    case clipboardFileOffer(ClipboardFileOfferMessage)
+    case fileFetchChunk(FileFetchChunkMessage)
+    case fileFetchResult(FileFetchResultMessage)
     case error(ServerErrorMessage)
     case unknown(String)
 
@@ -739,6 +779,12 @@ public enum ServerMessage: Sendable, Equatable {
             return (try? decoder.decode(ScreenLockStateMessage.self, from: data)).map(ServerMessage.screenLockState)
         case "fileDropResult":
             return (try? decoder.decode(FileDropResultMessage.self, from: data)).map(ServerMessage.fileDropResult)
+        case "clipboardFileOffer":
+            return (try? decoder.decode(ClipboardFileOfferMessage.self, from: data)).map(ServerMessage.clipboardFileOffer)
+        case "fileFetchChunk":
+            return (try? decoder.decode(FileFetchChunkMessage.self, from: data)).map(ServerMessage.fileFetchChunk)
+        case "fileFetchResult":
+            return (try? decoder.decode(FileFetchResultMessage.self, from: data)).map(ServerMessage.fileFetchResult)
         case "error":
             return (try? decoder.decode(ServerErrorMessage.self, from: data)).map(ServerMessage.error)
         default:
@@ -989,6 +1035,15 @@ public enum ClientMessageEncoder {
         public init(id: String, revealInFinder: Bool = false) {
             self.id = id
             self.revealInFinder = revealInFinder
+        }
+    }
+
+    public struct FileFetchRequestMessage: Encodable, Sendable {
+        public let type = "fileFetchRequest"
+        public let id: String
+
+        public init(id: String) {
+            self.id = id
         }
     }
 

@@ -814,6 +814,15 @@ public final class RemoteEngine: ObservableObject {
     private var cursorSyncTask: Task<Void, Never>?
     private var clipboardWatcherTask: Task<Void, Never>?
     private var clipboardSyncEvaluator = ClipboardSyncEvaluator()
+    private struct OfferedClipboardFile: Sendable {
+        let id: String
+        let url: URL
+        let fileName: String
+        let totalBytes: Int
+    }
+    private var offeredClipboardFiles: [String: OfferedClipboardFile] = [:]
+    private var offeredClipboardFileOrder: [String] = []
+    private var activeFileFetchTasks: [UUID: Task<Void, Never>] = [:]
     private var screenLockObservers: [NSObjectProtocol] = []
     private var wakeObserver: NSObjectProtocol?
     private var listenerRecoveryTask: Task<Void, Never>?
@@ -1455,6 +1464,7 @@ public final class RemoteEngine: ObservableObject {
         let removed = trackersLock.withLock { $0.removeValue(forKey: clientID) }
         removed?.shutdown()
         fileDropReceiver.cancelTransfers(for: clientID)
+        activeFileFetchTasks.removeValue(forKey: clientID)?.cancel()
         // Always release any held mouse buttons / modifier keys on disconnect so macOS never gets stuck!
         inputHandler.releaseAllInputs()
         syncConnectedClientsList()
@@ -2349,6 +2359,11 @@ public final class RemoteEngine: ObservableObject {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: error.localizedDescription), to: session)
             }
 
+        case .fileFetchRequest(let id):
+            Task { @MainActor [weak self] in
+                self?.handleFileFetchRequest(id: id, session: session)
+            }
+
         case .action(let name, let params):
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2909,6 +2924,14 @@ public final class RemoteEngine: ObservableObject {
                 guard count != self.clipboardSyncEvaluator.lastObservedChangeCount else { continue }
                 let isInternal = self.inputHandler.isInternalClipboardChangeCount(count)
                 let types = (pb.types ?? []).map(\.rawValue)
+                if !isInternal, types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) {
+                    // Finder file copy (`⌘C`): inspect file URL BEFORE `.string` (Finder also writes plain filename into `.string`).
+                    self.clipboardSyncEvaluator.seed(changeCount: count)
+                    if let fileURL = Self.extractPasteboardFileURL(from: pb) {
+                        self.registerAndBroadcastFileOffer(url: fileURL)
+                    }
+                    continue
+                }
                 let text = isInternal ? nil : pb.string(forType: .string)
                 if let text, !text.isEmpty {
                     if let synced = self.clipboardSyncEvaluator.evaluate(
@@ -2972,6 +2995,130 @@ public final class RemoteEngine: ObservableObject {
         clipboardWatcherTask?.cancel()
         clipboardWatcherTask = nil
         clipboardSyncEvaluator.reset()
+        offeredClipboardFiles.removeAll()
+        offeredClipboardFileOrder.removeAll()
+        for task in activeFileFetchTasks.values {
+            task.cancel()
+        }
+        activeFileFetchTasks.removeAll()
+    }
+
+    private static let maxOfferedFileBytes: Int = 50 * 1024 * 1024
+    private static let fileFetchChunkBytes: Int = 512 * 1024
+
+    private static func extractPasteboardFileURL(from pb: NSPasteboard) -> URL? {
+        guard let urls = pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL],
+              urls.count == 1,
+              let url = urls.first,
+              url.isFileURL else {
+            return nil
+        }
+        return url
+    }
+
+    @discardableResult
+    public func offerClipboardFileForTesting(url: URL) -> ClipboardFileOfferMessage? {
+        registerAndBroadcastFileOffer(url: url)
+    }
+
+    @discardableResult
+    private func registerAndBroadcastFileOffer(url: URL) -> ClipboardFileOfferMessage? {
+        let resolvedURL = url.standardizedFileURL
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              values.isDirectory != true,
+              let fileSize = values.fileSize,
+              fileSize > 0,
+              fileSize <= Self.maxOfferedFileBytes,
+              FileManager.default.isReadableFile(atPath: resolvedURL.path) else {
+            return nil
+        }
+
+        let offerID = UUID().uuidString
+        let fileName = resolvedURL.lastPathComponent
+        let entry = OfferedClipboardFile(id: offerID, url: resolvedURL, fileName: fileName, totalBytes: fileSize)
+        offeredClipboardFiles[offerID] = entry
+        offeredClipboardFileOrder.append(offerID)
+        while offeredClipboardFileOrder.count > 4 {
+            let oldest = offeredClipboardFileOrder.removeFirst()
+            offeredClipboardFiles.removeValue(forKey: oldest)
+        }
+
+        let offer = ClipboardFileOfferMessage(id: offerID, fileName: fileName, totalBytes: fileSize)
+        if let payload = encodeJSONString(offer) {
+            server.broadcastText(payload)
+        }
+        return offer
+    }
+
+    private func handleFileFetchRequest(id: String, session: WebSocketClientSession) {
+        guard let offered = offeredClipboardFiles[id] else {
+            sendEncodable(
+                FileFetchResultMessage(id: id, ok: false, message: "文件已失效，请在 Mac 上重新复制"),
+                to: session
+            )
+            return
+        }
+
+        activeFileFetchTasks[session.id]?.cancel()
+        let sessionID = session.id
+        let chunkBytes = Self.fileFetchChunkBytes
+        let maxBytes = Self.maxOfferedFileBytes
+
+        activeFileFetchTasks[sessionID] = Task.detached(priority: .userInitiated) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.activeFileFetchTasks.removeValue(forKey: sessionID)
+                }
+            }
+            do {
+                let values = try offered.url.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+                guard values.isRegularFile == true,
+                      values.isDirectory != true,
+                      let size = values.fileSize,
+                      size > 0,
+                      size <= maxBytes else {
+                    self?.sendEncodable(
+                        FileFetchResultMessage(id: id, ok: false, message: "文件不可用或超过 50 MB 限制"),
+                        to: session
+                    )
+                    return
+                }
+
+                let handle = try FileHandle(forReadingFrom: offered.url)
+                defer { try? handle.close() }
+
+                let totalChunks = max(1, (size + chunkBytes - 1) / chunkBytes)
+                var index = 0
+                while index < totalChunks {
+                    guard !Task.isCancelled, let self else { return }
+                    let chunkData = try handle.read(upToCount: chunkBytes) ?? Data()
+                    if chunkData.isEmpty { break }
+                    let msg = FileFetchChunkMessage(
+                        id: id,
+                        index: index,
+                        totalChunks: totalChunks,
+                        dataBase64: chunkData.base64EncodedString()
+                    )
+                    self.sendEncodable(msg, to: session)
+                    index += 1
+                    if index < totalChunks {
+                        try? await Task.sleep(nanoseconds: 4_000_000)
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.sendEncodable(FileFetchResultMessage(id: id, ok: true, message: ""), to: session)
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.sendEncodable(
+                    FileFetchResultMessage(id: id, ok: false, message: error.localizedDescription),
+                    to: session
+                )
+            }
+        }
     }
 
     /// Evaluates a simulated Mac pasteboard change (used by unit tests without touching real `NSPasteboard.general`).

@@ -455,6 +455,7 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
             "clipboardImage",
             "typePassword",
             "fileDrop",
+            "fileFetch",
             "wolMacAddress",
             "promptInject",
             "hostActions",
@@ -740,6 +741,57 @@ public struct ClipboardAckMessage: Codable, Sendable {
     }
 }
 
+public struct ClipboardFileOfferMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let fileName: String
+    public let totalBytes: Int
+    public let ts: Int64
+
+    public init(
+        id: String,
+        fileName: String,
+        totalBytes: Int,
+        ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.type = "clipboardFileOffer"
+        self.id = id
+        self.fileName = fileName
+        self.totalBytes = totalBytes
+        self.ts = ts
+    }
+}
+
+public struct FileFetchChunkMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let index: Int
+    public let totalChunks: Int
+    public let dataBase64: String
+
+    public init(id: String, index: Int, totalChunks: Int, dataBase64: String) {
+        self.type = "fileFetchChunk"
+        self.id = id
+        self.index = index
+        self.totalChunks = totalChunks
+        self.dataBase64 = dataBase64
+    }
+}
+
+public struct FileFetchResultMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let id: String
+    public let ok: Bool
+    public let message: String
+
+    public init(id: String, ok: Bool, message: String) {
+        self.type = "fileFetchResult"
+        self.id = id
+        self.ok = ok
+        self.message = message
+    }
+}
+
 public struct ActionResultMessage: Codable, Sendable {
     public let type: String
     public let name: String
@@ -821,6 +873,7 @@ public enum ClientControlMessage: Sendable, Equatable {
     case fileDropStart(id: String, fileName: String, totalBytes: Int)
     case fileDropChunk(id: String, index: Int, dataBase64: String)
     case fileDropFinish(id: String, revealInFinder: Bool)
+    case fileFetchRequest(id: String)
     case action(name: String, params: [String: String])
 
     public static func parse(jsonText: String) -> ClientControlMessage? {
@@ -1005,6 +1058,10 @@ public enum ClientControlMessage: Sendable, Equatable {
             guard let id = dict["id"] as? String else { return nil }
             let reveal = (dict["revealInFinder"] as? Bool) ?? false
             return .fileDropFinish(id: id, revealInFinder: reveal)
+
+        case "fileFetchRequest":
+            guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
+            return .fileFetchRequest(id: id)
 
         case "action":
             guard let name = (dict["name"] as? String) ?? (dict["action"] as? String) else { return nil }

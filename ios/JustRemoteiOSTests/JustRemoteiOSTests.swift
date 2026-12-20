@@ -1764,6 +1764,54 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertFalse(client.isMacScreenLocked)
     }
 
+    @MainActor
+    func testMacToPhoneFileOfferDecodingSanitizationAndChunkAssembly() throws {
+        // 1. Decode S2C clipboardFileOffer, fileFetchChunk, fileFetchResult
+        let offerJSON = #"{"type":"clipboardFileOffer","id":"offer-42","fileName":"report.pdf","totalBytes":11,"ts":1700000000}"#
+        let decodedOffer = try XCTUnwrap(ServerMessage.decode(from: offerJSON))
+        guard case .clipboardFileOffer(let offer) = decodedOffer else {
+            XCTFail("Expected .clipboardFileOffer")
+            return
+        }
+        XCTAssertEqual(offer.id, "offer-42")
+        XCTAssertEqual(offer.fileName, "report.pdf")
+        XCTAssertEqual(offer.totalBytes, 11)
+
+        // 2. Filename sanitization strips path traversal & dangerous separators
+        XCTAssertEqual(RemoteClient.sanitizeIncomingFileName("../../etc/passwd"), "passwd")
+        XCTAssertEqual(RemoteClient.sanitizeIncomingFileName(".."), "JustRemoteFile")
+        XCTAssertEqual(RemoteClient.sanitizeIncomingFileName("   "), "JustRemoteFile")
+        XCTAssertEqual(RemoteClient.sanitizeIncomingFileName("Desktop/我的报告.pdf"), "我的报告.pdf")
+
+        // 3. Multi-chunk assembly writes exact file bytes and cleans up temp file on dismissal
+        let suiteName = "com.sunwujie.justremote.tests.filefetch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = HostStore(userDefaults: defaults, keychain: KeychainStore(service: suiteName), storageKeyPrefix: "ff")
+        let client = RemoteClient(hostStore: store, processArguments: [])
+
+        client.applyClipboardFileOffer(offer)
+        XCTAssertEqual(client.pendingMacFileOffer?.id, "offer-42")
+
+        client.beginIncomingFileTransfer(for: offer, sendRequest: false)
+        XCTAssertNotNil(client.incomingFileProgress)
+
+        let part1 = Data("Hello ".utf8).base64EncodedString()
+        let part2 = Data("World".utf8).base64EncodedString()
+        client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-42", index: 0, totalChunks: 2, dataBase64: part1))
+        client.handleIncomingFileChunk(FileFetchChunkMessage(type: "fileFetchChunk", id: "offer-42", index: 1, totalChunks: 2, dataBase64: part2))
+        client.handleIncomingFileResult(FileFetchResultMessage(type: "fileFetchResult", id: "offer-42", ok: true, message: ""))
+
+        XCTAssertNil(client.incomingFileProgress)
+        let savedURL = try XCTUnwrap(client.receivedMacFileURL)
+        XCTAssertEqual(savedURL.lastPathComponent, "report.pdf")
+        XCTAssertEqual(try Data(contentsOf: savedURL), Data("Hello World".utf8))
+
+        client.clearReceivedMacFile()
+        XCTAssertNil(client.receivedMacFileURL)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: savedURL.path))
+    }
+
     // MARK: - Helpers
 
     private func makeSolidPNG(

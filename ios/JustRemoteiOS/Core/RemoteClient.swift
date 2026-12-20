@@ -169,6 +169,9 @@ public final class RemoteClient: ObservableObject {
         }
     }
     @Published public private(set) var fileTransferProgress: Double?
+    @Published public private(set) var pendingMacFileOffer: ClipboardFileOfferMessage?
+    @Published public private(set) var incomingFileProgress: Double?
+    @Published public var receivedMacFileURL: URL?
 
     /// True if the currently active Mac host has a Face ID / Touch ID gated unlock password in Keychain.
     public var hasBiometricPasswordForActiveHost: Bool {
@@ -264,7 +267,39 @@ public final class RemoteClient: ObservableObject {
     private var displayAdaptationSettleTask: Task<Void, Never>?
     private var toastClearTask: Task<Void, Never>?
     private var badgeClearTask: Task<Void, Never>?
+    private var fileOfferDismissTask: Task<Void, Never>?
+    private var activeIncomingFile: IncomingFileTransfer?
     private var lockEpoch: Int = 0
+
+    private final class IncomingFileTransfer {
+        let id: String
+        let fileName: String
+        let expectedBytes: Int
+        let tempDirURL: URL
+        let fileURL: URL
+        var fileHandle: FileHandle?
+        var receivedBytes: Int = 0
+        var nextExpectedIndex: Int = 0
+
+        init(id: String, fileName: String, expectedBytes: Int, tempDirURL: URL, fileURL: URL, fileHandle: FileHandle) {
+            self.id = id
+            self.fileName = fileName
+            self.expectedBytes = expectedBytes
+            self.tempDirURL = tempDirURL
+            self.fileURL = fileURL
+            self.fileHandle = fileHandle
+        }
+
+        func closeHandle() {
+            try? fileHandle?.close()
+            fileHandle = nil
+        }
+
+        func cleanupFiles() {
+            closeHandle()
+            try? FileManager.default.removeItem(at: tempDirURL)
+        }
+    }
     private var autoUnlockEpochTriggered: Int = 0
     private var autoUnlockTask: Task<Void, Never>?
 
@@ -1672,6 +1707,15 @@ public final class RemoteClient: ObservableObject {
                 showToast(.warning, res.message.isEmpty ? L10n.tr("文件传输失败", "File transfer failed") : res.message)
             }
 
+        case .clipboardFileOffer(let offer):
+            applyClipboardFileOffer(offer)
+
+        case .fileFetchChunk(let chunk):
+            handleIncomingFileChunk(chunk)
+
+        case .fileFetchResult(let result):
+            handleIncomingFileResult(result)
+
         case .error(let err):
             showToast(.error, err.message)
             if err.code == "unauthorized" {
@@ -2091,6 +2135,12 @@ public final class RemoteClient: ObservableObject {
         displayAdaptationTimeoutTask = nil
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
+        fileOfferDismissTask?.cancel()
+        fileOfferDismissTask = nil
+        activeIncomingFile?.cleanupFiles()
+        activeIncomingFile = nil
+        incomingFileProgress = nil
+        pendingMacFileOffer = nil
         autoUnlockTask?.cancel()
         autoUnlockTask = nil
         isMacScreenLocked = false
@@ -2226,6 +2276,139 @@ public final class RemoteClient: ObservableObject {
         UIPasteboard.general.string = sync.text
     }
 
+    // MARK: - Mac -> iPhone On-Demand File Fetch (AirDrop-Style via Mac `⌘C`)
+
+    public nonisolated static func sanitizeIncomingFileName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "JustRemoteFile" }
+        let base = URL(fileURLWithPath: trimmed).lastPathComponent
+        let replaced = base
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if replaced.isEmpty || replaced == "." || replaced == ".." || replaced == "_" {
+            return "JustRemoteFile"
+        }
+        return String(replaced.prefix(180))
+    }
+
+    public func applyClipboardFileOffer(_ offer: ClipboardFileOfferMessage) {
+        guard !offer.id.isEmpty, offer.totalBytes > 0, offer.totalBytes <= 50 * 1024 * 1024 else { return }
+        // Don't interrupt an active download banner; otherwise show calm auto-dismissing offer pill.
+        guard activeIncomingFile == nil else { return }
+        pendingMacFileOffer = offer
+        fileOfferDismissTask?.cancel()
+        let offerID = offer.id
+        fileOfferDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8.5))
+            guard !Task.isCancelled, let self else { return }
+            if self.pendingMacFileOffer?.id == offerID {
+                self.pendingMacFileOffer = nil
+            }
+        }
+    }
+
+    public func dismissMacFileOffer() {
+        fileOfferDismissTask?.cancel()
+        fileOfferDismissTask = nil
+        pendingMacFileOffer = nil
+    }
+
+    public func fetchPendingMacFile() {
+        guard connectionState.isConnected, let offer = pendingMacFileOffer else { return }
+        dismissMacFileOffer()
+        beginIncomingFileTransfer(for: offer, sendRequest: true)
+    }
+
+    /// Starts local temp-file assembly for a Mac file offer (also callable directly by unit tests).
+    public func beginIncomingFileTransfer(for offer: ClipboardFileOfferMessage, sendRequest: Bool) {
+        let safeName = Self.sanitizeIncomingFileName(offer.fileName)
+        let dirURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JustRemoteInbox", isDirectory: true)
+            .appendingPathComponent(offer.id, isDirectory: true)
+        let fileURL = dirURL.appendingPathComponent(safeName, isDirectory: false)
+
+        do {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: fileURL)
+
+            activeIncomingFile?.cleanupFiles()
+            activeIncomingFile = IncomingFileTransfer(
+                id: offer.id,
+                fileName: safeName,
+                expectedBytes: offer.totalBytes,
+                tempDirURL: dirURL,
+                fileURL: fileURL,
+                fileHandle: handle
+            )
+            incomingFileProgress = 0.02
+            if sendRequest {
+                HapticFeedback.light()
+                sendControl(ClientMessageEncoder.FileFetchRequestMessage(id: offer.id))
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dirURL)
+            showToast(.warning, L10n.tr("无法准备本地文件缓存", "Could not prepare local file cache"))
+        }
+    }
+
+    public func clearReceivedMacFile() {
+        if let url = receivedMacFileURL {
+            receivedMacFileURL = nil
+            let parentDir = url.deletingLastPathComponent()
+            if parentDir.deletingLastPathComponent().lastPathComponent == "JustRemoteInbox" {
+                try? FileManager.default.removeItem(at: parentDir)
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    public func handleIncomingFileChunk(_ chunk: FileFetchChunkMessage) {
+        guard let transfer = activeIncomingFile, transfer.id == chunk.id else { return }
+        guard chunk.index == transfer.nextExpectedIndex,
+              let data = Data(base64Encoded: chunk.dataBase64),
+              transfer.receivedBytes + data.count <= 50 * 1024 * 1024 else {
+            transfer.cleanupFiles()
+            activeIncomingFile = nil
+            incomingFileProgress = nil
+            showToast(.warning, L10n.tr("文件接收异常，请重试", "File download interrupted"))
+            return
+        }
+
+        do {
+            try transfer.fileHandle?.write(contentsOf: data)
+            transfer.receivedBytes += data.count
+            transfer.nextExpectedIndex += 1
+            let denom = max(transfer.expectedBytes, 1)
+            incomingFileProgress = min(max(Double(transfer.receivedBytes) / Double(denom), 0.05), 0.99)
+        } catch {
+            transfer.cleanupFiles()
+            activeIncomingFile = nil
+            incomingFileProgress = nil
+            showToast(.warning, L10n.tr("写入临时文件失败", "Failed to write temporary file"))
+        }
+    }
+
+    public func handleIncomingFileResult(_ result: FileFetchResultMessage) {
+        guard let transfer = activeIncomingFile, transfer.id == result.id else { return }
+        activeIncomingFile = nil
+        incomingFileProgress = nil
+
+        guard result.ok, transfer.receivedBytes > 0 else {
+            transfer.cleanupFiles()
+            HapticFeedback.trigger(.warning)
+            showToast(.warning, result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : result.message)
+            return
+        }
+
+        transfer.closeHandle()
+        HapticFeedback.trigger(.success)
+        receivedMacFileURL = transfer.fileURL
+    }
+
     /// Processes a real-time S2C `privacyState` broadcast (also exposed internally for unit testing).
     public func applyPrivacyState(_ state: PrivacyStateMessage) {
         privacyModeEnabled = state.enabled
@@ -2248,7 +2431,13 @@ public final class RemoteClient: ObservableObject {
                 scheduleAutoUnlockIfNeeded()
             }
         } else {
-            autoUnlockTask?.cancel()
+            fileOfferDismissTask?.cancel()
+        fileOfferDismissTask = nil
+        activeIncomingFile?.cleanupFiles()
+        activeIncomingFile = nil
+        incomingFileProgress = nil
+        pendingMacFileOffer = nil
+        autoUnlockTask?.cancel()
             autoUnlockTask = nil
         }
     }
@@ -2263,6 +2452,12 @@ public final class RemoteClient: ObservableObject {
             return
         }
         autoUnlockEpochTriggered = lockEpoch
+        fileOfferDismissTask?.cancel()
+        fileOfferDismissTask = nil
+        activeIncomingFile?.cleanupFiles()
+        activeIncomingFile = nil
+        incomingFileProgress = nil
+        pendingMacFileOffer = nil
         autoUnlockTask?.cancel()
         let expectedNonce = sessionNonce
         let expectedEpoch = lockEpoch

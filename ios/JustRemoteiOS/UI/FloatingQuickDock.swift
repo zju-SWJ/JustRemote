@@ -9,6 +9,25 @@ enum PillEdgeAnchor: String, Codable {
     case top
 }
 
+/// 7 symmetric standard magnetic snap slots (left 3, right 3, top center — excludes bottom center to avoid Home Indicator).
+enum PillSnapSlot: String, Codable, CaseIterable {
+    case topLeading
+    case centerLeading
+    case bottomLeading
+    case topCenter
+    case topTrailing
+    case centerTrailing
+    case bottomTrailing
+
+    var edgeAnchor: PillEdgeAnchor {
+        switch self {
+        case .topLeading, .centerLeading, .bottomLeading: return .leading
+        case .topCenter: return .top
+        case .topTrailing, .centerTrailing, .bottomTrailing: return .trailing
+        }
+    }
+}
+
 struct UnifiedFloatingPill: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
@@ -21,8 +40,8 @@ struct UnifiedFloatingPill: View {
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
     private var anchorRaw: String = PillEdgeAnchor.trailing.rawValue
-    @AppStorage("com.sunwujie.justremote.ios.unifiedPill.ratio.v1")
-    private var normalizedRatio: Double = 0.5
+    @AppStorage("com.sunwujie.justremote.ios.unifiedPill.slot.v2")
+    private var slotRaw: String = PillSnapSlot.centerTrailing.rawValue
 
     @State private var isExpanded: Bool = false
     @GestureState private var dragOffset: CGSize = .zero
@@ -31,9 +50,16 @@ struct UnifiedFloatingPill: View {
     private var lang: AppLanguage { hostStore.preferences.language }
     private var layout: CapsuleLayoutConfig { hostStore.preferences.capsuleLayout }
 
+    private var snapSlot: PillSnapSlot {
+        get { PillSnapSlot(rawValue: slotRaw) ?? .centerTrailing }
+        nonmutating set {
+            slotRaw = newValue.rawValue
+            anchorRaw = newValue.edgeAnchor.rawValue
+        }
+    }
+
     private var anchor: PillEdgeAnchor {
-        get { PillEdgeAnchor(rawValue: anchorRaw) ?? .trailing }
-        nonmutating set { anchorRaw = newValue.rawValue }
+        snapSlot.edgeAnchor
     }
 
     private var hasExpandableItems: Bool {
@@ -69,12 +95,14 @@ struct UnifiedFloatingPill: View {
                         y: clampedY(pos.y + dragOffset.height, in: usableSize.height)
                     )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: geo.size.width, height: geo.size.height)
             .animation(.snappy(duration: 0.24), value: isExpanded)
-            .animation(.snappy(duration: 0.26), value: anchorRaw)
-            .animation(.snappy(duration: 0.24), value: normalizedRatio)
+            .animation(.snappy(duration: 0.26), value: slotRaw)
             .animation(isDragging ? nil : .snappy(duration: 0.22), value: dragOffset)
             .animation(.snappy(duration: 0.25), value: keyboardHeight)
+            .onAppear {
+                anchorRaw = snapSlot.edgeAnchor.rawValue
+            }
             .onChange(of: geo.size) { _, _ in
                 isDragging = false
             }
@@ -362,9 +390,10 @@ struct UnifiedFloatingPill: View {
         }
     }
 
-    // MARK: - Free Edge Drag (Left / Right / Top) + Short Inward Flick Expand
+    // MARK: - 7-Slot Magnetic Standard Edge Drag (Top-L / Mid-L / Bot-L / Top-Center / Top-R / Mid-R / Bot-R)
 
     private static let edgeInset: CGFloat = 6
+    private static let cornerInset: CGFloat = 24
 
     private func pillGesture(containerSize: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 10)
@@ -383,7 +412,6 @@ struct UnifiedFloatingPill: View {
                 let current = snappedCenter(in: containerSize)
                 let endX = current.x + value.translation.width
                 let endY = current.y + value.translation.height
-                let topThreshold: CGFloat = 64
 
                 if !isExpanded {
                     if hasExpandableItems {
@@ -418,58 +446,70 @@ struct UnifiedFloatingPill: View {
                     }
                 }
 
-                if endY < topThreshold {
-                    anchor = .top
-                    normalizedRatio = min(max(Double(endX / max(containerSize.width, 1)), 0.12), 0.88)
-                } else {
-                    let nextAnchor: PillEdgeAnchor = {
-                        switch anchor {
-                        case .trailing:
-                            return (endX < containerSize.width * 0.5 || value.translation.width < -65) ? .leading : .trailing
-                        case .leading:
-                            return (endX > containerSize.width * 0.5 || value.translation.width > 65) ? .trailing : .leading
-                        case .top:
-                            return endX >= containerSize.width * 0.5 ? .trailing : .leading
-                        }
-                    }()
-                    anchor = nextAnchor
-                    normalizedRatio = min(max(Double(endY / max(containerSize.height, 1)), 0.12), 0.88)
-                }
+                // Project lightly along drag momentum so quick flicks snap cleanly to the intended standard slot.
+                let targetPoint = CGPoint(
+                    x: min(max(endX + (predicted.width - value.translation.width) * 0.25, 0), containerSize.width),
+                    y: min(max(endY + (predicted.height - value.translation.height) * 0.25, 0), containerSize.height)
+                )
+                snapSlot = nearestSlot(to: targetPoint, in: containerSize)
                 HapticFeedback.selection()
             }
     }
 
-    private func snappedCenter(in size: CGSize) -> CGPoint {
+    private func center(for slot: PillSnapSlot, in size: CGSize) -> CGPoint {
         let pad = Self.edgeInset
-        let clampedRatio = CGFloat(min(max(normalizedRatio, 0.12), 0.88))
-
-        if isExpanded {
-            let halfThickness: CGFloat = 24
-            switch anchor {
-            case .trailing:
-                let y = clampedY(size.height * clampedRatio, in: size.height)
-                return CGPoint(x: max(size.width - pad - halfThickness, halfThickness), y: y)
-            case .leading:
-                let y = clampedY(size.height * clampedRatio, in: size.height)
-                return CGPoint(x: pad + halfThickness, y: y)
-            case .top:
-                let x = clampedX(size.width * clampedRatio, in: size.width)
-                return CGPoint(x: x, y: pad + halfThickness)
+        let cornerPad = Self.cornerInset
+        let halfThickness: CGFloat = isExpanded ? 24 : 19
+        let isSlotVertical = (slot.edgeAnchor != .top)
+        let mainLen: CGFloat = {
+            if isExpanded {
+                let maxLen = isSlotVertical
+                    ? max(min(size.height * 0.78, size.height - 20), 88)
+                    : max(min(size.width * 0.78, size.width - 20), 120)
+                return min(naturalExpandedLength, maxLen)
+            } else {
+                let maxLen = isSlotVertical
+                    ? max(size.height - 16, 44)
+                    : max(size.width - 16, 44)
+                return min(collapsedVisualLength, maxLen)
             }
-        } else {
-            let halfThickness: CGFloat = 19
-            switch anchor {
-            case .trailing:
-                let y = clampedY(size.height * clampedRatio, in: size.height)
-                return CGPoint(x: max(size.width - pad - halfThickness, halfThickness), y: y)
-            case .leading:
-                let y = clampedY(size.height * clampedRatio, in: size.height)
-                return CGPoint(x: pad + halfThickness, y: y)
-            case .top:
-                let x = clampedX(size.width * clampedRatio, in: size.width)
-                return CGPoint(x: x, y: pad + halfThickness)
+        }()
+        let halfMain = mainLen * 0.5
+        let topY = min(cornerPad + halfMain, size.height * 0.5)
+        let midY = size.height * 0.5
+        let bottomY = max(size.height - cornerPad - halfMain, size.height * 0.5)
+        let leadingX = min(pad + halfThickness, size.width * 0.5)
+        let trailingX = max(size.width - pad - halfThickness, size.width * 0.5)
+
+        switch slot {
+        case .topLeading:     return CGPoint(x: leadingX, y: topY)
+        case .centerLeading:  return CGPoint(x: leadingX, y: midY)
+        case .bottomLeading:  return CGPoint(x: leadingX, y: bottomY)
+        case .topCenter:      return CGPoint(x: size.width * 0.5, y: min(pad + halfThickness, size.height * 0.5))
+        case .topTrailing:    return CGPoint(x: trailingX, y: topY)
+        case .centerTrailing: return CGPoint(x: trailingX, y: midY)
+        case .bottomTrailing: return CGPoint(x: trailingX, y: bottomY)
+        }
+    }
+
+    private func nearestSlot(to point: CGPoint, in size: CGSize) -> PillSnapSlot {
+        var bestSlot = snapSlot
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for candidate in PillSnapSlot.allCases {
+            let c = center(for: candidate, in: size)
+            let dx = point.x - c.x
+            let dy = point.y - c.y
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestSlot = candidate
             }
         }
+        return bestSlot
+    }
+
+    private func snappedCenter(in size: CGSize) -> CGPoint {
+        center(for: snapSlot, in: size)
     }
 
     private func clampedX(_ x: CGFloat, in width: CGFloat) -> CGFloat {

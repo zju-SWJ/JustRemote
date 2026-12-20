@@ -110,6 +110,7 @@ struct SessionView: View {
                         transientOverlays
                             .allowsHitTesting(
                                 client.privacyOverrideAlert
+                                || client.pendingMacFileOffer != nil
                                 || voiceDictation.isListening
                                 || zoomController.isZoomed
                                 || client.isObserveOnly
@@ -294,6 +295,23 @@ struct SessionView: View {
                 .presentationDragIndicator(.visible)
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { client.receivedMacFileURL != nil },
+                set: { presented in
+                    if !presented {
+                        client.clearReceivedMacFile()
+                    }
+                }
+            )
+        ) {
+            if let fileURL = client.receivedMacFileURL {
+                MacFileShareSheet(fileURL: fileURL) {
+                    client.clearReceivedMacFile()
+                }
+                .ignoresSafeArea()
+            }
+        }
     }
 
     // MARK: - Transient Overlays (Privacy Alert Banner, Telemetry HUD, Permissions, Gesture Badge & Toast)
@@ -303,6 +321,12 @@ struct SessionView: View {
             // P0 Security Alert: Mac-local privacy curtain override (visible in BOTH Full-Screen & Half-Fold)
             if client.privacyOverrideAlert {
                 privacyOverrideBanner
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // AirDrop-style Mac -> iPhone on-demand file offer banner (appears only when user copies a file on Mac)
+            if let offer = client.pendingMacFileOffer, !client.isMacScreenLocked {
+                macFileOfferBanner(offer)
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
@@ -362,6 +386,20 @@ struct SessionView: View {
                         .foregroundStyle(toastColor(for: toast.kind))
                         .font(.caption.weight(.semibold))
                     Text(toast.message)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .adaptiveGlass(in: Capsule())
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let progress = client.incomingFileProgress {
+                HStack(spacing: 8) {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.circular)
+                        .controlSize(.mini)
+                    Text(L10n.tr("正在获取文件…", "Fetching File…", language: lang))
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.primary)
                 }
@@ -432,6 +470,8 @@ struct SessionView: View {
         .animation(.easeOut(duration: 0.2), value: client.lastToast)
         .animation(.easeOut(duration: 0.2), value: client.isObserveOnly)
         .animation(.easeOut(duration: 0.2), value: client.fileTransferProgress != nil)
+        .animation(.easeOut(duration: 0.2), value: client.incomingFileProgress != nil)
+        .animation(.snappy(duration: 0.24), value: client.pendingMacFileOffer?.id)
         .animation(.easeOut(duration: 0.2), value: zoomController.isZoomed)
         .animation(.snappy(duration: 0.22), value: voiceDictation.isListening)
         .animation(.easeOut(duration: 0.2), value: voiceErrorMessage)
@@ -709,6 +749,61 @@ struct SessionView: View {
         }
     }
 
+    private func macFileOfferBanner(_ offer: ClipboardFileOfferMessage) -> some View {
+        let sizeLabel = ByteCountFormatter.string(fromByteCount: Int64(offer.totalBytes), countStyle: .file)
+
+        return HStack(spacing: 10) {
+            Image(systemName: "doc.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(offer.fileName)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(sizeLabel)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: 170, alignment: .leading)
+
+            Button {
+                dismissActiveInputsForModal()
+                client.fetchPendingMacFile()
+            } label: {
+                Text(L10n.tr("获取", "Get", language: lang))
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .layoutPriority(1)
+
+            Button {
+                HapticFeedback.selection()
+                client.dismissMacFileOffer()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .accessibilityLabel(L10n.tr("忽略文件", "Dismiss File Offer", language: lang))
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .adaptiveGlass(in: Capsule(), interactive: true)
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+    }
+
     // MARK: - Responsive Mac Local-Override Privacy Alert Banner (1-Row Wide / 2-Row Portrait — Zero Truncation!)
 
     private var privacyOverrideBanner: some View {
@@ -968,4 +1063,21 @@ struct SessionView: View {
             showingControlSheet = true
         }
     }
+}
+
+// MARK: - Native iOS Share / Save Sheet for Files Fetched from Mac
+
+private struct MacFileShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
+    let onComplete: () -> Void
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onComplete()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

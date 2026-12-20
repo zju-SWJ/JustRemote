@@ -3354,6 +3354,88 @@ final class JustRemoteCoreTests: XCTestCase {
         _ = RemoteEngine.isScreenLocked()
     }
 
+    @MainActor
+    func testMacToPhoneClipboardFileOfferAndWhitelistedChunkFetch() async throws {
+        // 1) Prepare a 600 KB temp file to exercise multi-chunk (512 KB + 88 KB) streaming
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("jr-file-offer-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("demo-report.bin")
+        let payload = Data((0..<(600 * 1024)).map { UInt8($0 & 0xFF) })
+        try payload.write(to: fileURL)
+
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "file-fetch-tok",
+            captureSource: MockCaptureProvider(),
+            allowLegacyPlaintextAuth: true
+        )
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let ws = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=file-fetch-tok")!)
+        ws.maximumMessageSize = 8 * 1024 * 1024
+        ws.resume()
+
+        // Wait for initial hello
+        _ = try await ws.receive()
+
+        // 2) Offer the file -> verify broadcast `clipboardFileOffer`
+        let offer = try XCTUnwrap(engine.offerClipboardFileForTesting(url: fileURL))
+        XCTAssertEqual(offer.fileName, "demo-report.bin")
+        XCTAssertEqual(offer.totalBytes, payload.count)
+
+        // 3) Request an unwhitelisted ID -> must fail cleanly
+        try await ws.send(.string(#"{"type":"fileFetchRequest","id":"not-offered-id"}"#))
+        var rejectedOK: Bool?
+        for _ in 0..<25 {
+            let msg = try await ws.receive()
+            if case .string(let text) = msg,
+               let data = text.data(using: .utf8),
+               let res = try? JSONDecoder().decode(FileFetchResultMessage.self, from: data),
+               res.type == "fileFetchResult",
+               res.id == "not-offered-id" {
+                rejectedOK = res.ok
+                break
+            }
+        }
+        XCTAssertEqual(rejectedOK, false)
+
+        // 4) Request the real offered ID -> verify multi-chunk byte-for-byte reassembly
+        try await ws.send(.string(#"{"type":"fileFetchRequest","id":"\#(offer.id)"}"#))
+        var assembled = Data()
+        var chunkCount = 0
+        var fetchOK = false
+        for _ in 0..<40 {
+            let msg = try await ws.receive()
+            if case .string(let text) = msg, let data = text.data(using: .utf8) {
+                if let chunk = try? JSONDecoder().decode(FileFetchChunkMessage.self, from: data),
+                   chunk.type == "fileFetchChunk",
+                   chunk.id == offer.id,
+                   let chunkBytes = Data(base64Encoded: chunk.dataBase64) {
+                    XCTAssertEqual(chunk.index, chunkCount)
+                    XCTAssertEqual(chunk.totalChunks, 2)
+                    assembled.append(chunkBytes)
+                    chunkCount += 1
+                } else if let res = try? JSONDecoder().decode(FileFetchResultMessage.self, from: data),
+                          res.type == "fileFetchResult",
+                          res.id == offer.id {
+                    fetchOK = res.ok
+                    break
+                }
+            }
+        }
+
+        XCTAssertTrue(fetchOK)
+        XCTAssertEqual(chunkCount, 2)
+        XCTAssertEqual(assembled, payload)
+        ws.cancel(with: .goingAway, reason: nil)
+    }
+
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {
         var types: [UInt8] = []
         let bytes = Array(data)
