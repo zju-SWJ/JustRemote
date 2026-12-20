@@ -7,6 +7,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
     @ObservedObject var client: RemoteClient
     @Binding var isActive: Bool
     var hasBiometricPassword: Bool
+    var suppressAccessoryBar: Bool = false
     var resetShadowSignal: Int = 0
     var language: AppLanguage
 
@@ -41,7 +42,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         )
         accessory.updateBiometricKeyVisibility(isVisible: hasBiometricPassword)
         accessory.updateAccessibility(language: language)
-        tv.inputAccessoryView = accessory
+        tv.inputAccessoryView = suppressAccessoryBar ? nil : accessory
         context.coordinator.accessoryBar = accessory
         context.coordinator.textView = tv
         return tv
@@ -52,6 +53,13 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         context.coordinator.isActiveBinding = $isActive
         context.coordinator.accessoryBar?.updateBiometricKeyVisibility(isVisible: hasBiometricPassword)
         context.coordinator.accessoryBar?.updateAccessibility(language: language)
+        let desiredAccessory: UIView? = suppressAccessoryBar ? nil : context.coordinator.accessoryBar
+        if uiView.inputAccessoryView !== desiredAccessory {
+            uiView.inputAccessoryView = desiredAccessory
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
         context.coordinator.handleResetSignalIfNeeded(resetShadowSignal, textView: uiView)
 
         if isActive {

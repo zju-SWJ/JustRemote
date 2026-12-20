@@ -7,6 +7,7 @@ struct DiscoveryView: View {
 
     @State private var showingQRScanner = false
     @State private var showingManualSheet = false
+    @State private var showingSettingsSheet = false
     @State private var manualPrefillURL: String = ""
     @State private var manualPrefillName: String = ""
 
@@ -134,23 +135,13 @@ struct DiscoveryView: View {
             .navigationTitle(L10n.tr("轻远控", "JustRemote", language: lang))
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Menu {
-                        ForEach(AppLanguage.allCases) { option in
-                            Button {
-                                HapticFeedback.selection()
-                                hostStore.preferences.language = option
-                            } label: {
-                                if hostStore.preferences.language == option {
-                                    Label(option.displayName(in: lang), systemImage: "checkmark")
-                                } else {
-                                    Text(option.displayName(in: lang))
-                                }
-                            }
-                        }
+                    Button {
+                        HapticFeedback.light()
+                        showingSettingsSheet = true
                     } label: {
-                        Image(systemName: "globe")
+                        Image(systemName: "gearshape")
                     }
-                    .accessibilityLabel(L10n.tr("语言", "Language", language: lang))
+                    .accessibilityLabel(L10n.tr("设置", "Settings", language: lang))
                 }
 
                 if !isEmptyState {
@@ -204,6 +195,11 @@ struct DiscoveryView: View {
         }
         .onDisappear {
             browser.stop()
+        }
+        .sheet(isPresented: $showingSettingsSheet) {
+            AppSettingsSheet(hostStore: hostStore)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .fullScreenCover(isPresented: $showingQRScanner) {
             QRScannerSheetView(

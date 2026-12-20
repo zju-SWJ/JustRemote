@@ -383,6 +383,73 @@ struct BiometricPasswordSetupSheet: View {
     }
 }
 
+// MARK: - Home-Screen Global App Settings (`设置` — Accessible Without Connecting to a Mac)
+
+struct AppSettingsSheet: View {
+    @ObservedObject var hostStore: HostStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var lang: AppLanguage { hostStore.preferences.language }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section(L10n.tr("设置", "Settings", language: lang)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L10n.tr("触控灵敏度", "Tracking Speed", language: lang))
+                            Spacer()
+                            Text(verbatim: String(format: "%.2fx", hostStore.preferences.trackpadSensitivity))
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $hostStore.preferences.trackpadSensitivity, in: 0.4...2.5, step: 0.05)
+                    }
+
+                    NavigationLink {
+                        CustomizeCapsuleView(hostStore: hostStore)
+                    } label: {
+                        Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
+                            .foregroundStyle(.primary)
+                    }
+
+                    Picker(selection: $hostStore.preferences.language) {
+                        ForEach(AppLanguage.allCases) { option in
+                            Text(option.displayName(in: lang)).tag(option)
+                        }
+                    } label: {
+                        Label(L10n.tr("语言", "Language", language: lang), systemImage: "globe")
+                            .foregroundStyle(.primary)
+                    }
+                    .pickerStyle(.menu)
+                }
+
+                Section(L10n.tr("信息", "Info", language: lang)) {
+                    NavigationLink {
+                        GesturesReferenceView(language: lang)
+                    } label: {
+                        Label(L10n.tr("手势说明", "Gestures Guide", language: lang), systemImage: "hand.draw")
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(L10n.tr("设置", "Settings", language: lang))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("关闭", "Close", language: lang))
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Clean 1-Page Native SF Symbol Gestures Reference
 
 private struct GesturesReferenceView: View {

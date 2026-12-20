@@ -56,6 +56,7 @@ struct SessionView: View {
                     _ = hostStore.biometricPasswordRevision
                     return client.hasBiometricPasswordForActiveHost
                 }(),
+                suppressAccessoryBar: isHoverActive,
                 resetShadowSignal: canvasTouchSignal,
                 language: lang
             )
@@ -118,11 +119,16 @@ struct SessionView: View {
                             client: client,
                             hostStore: hostStore,
                             isVoiceListening: voiceDictation.isListening,
-                            onOpenNativeKeyboard: {
-                                if voiceDictation.isListening {
-                                    voiceDictation.cancel()
+                            isSystemKeyboardActive: isNativeKeyboardActive,
+                            onToggleNativeKeyboard: {
+                                if isNativeKeyboardActive {
+                                    isNativeKeyboardActive = false
+                                } else {
+                                    if voiceDictation.isListening {
+                                        voiceDictation.cancel()
+                                    }
+                                    isNativeKeyboardActive = true
                                 }
-                                isNativeKeyboardActive = true
                             },
                             onToggleVoiceDictation: {
                                 toggleVoiceDictation()

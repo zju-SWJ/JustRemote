@@ -794,6 +794,7 @@ private final class RemoteCanvasSurfaceView: UIView {
     private let client: RemoteClient
     private let zoomController: RemoteCanvasZoomController
     private let gestureEngine = MacGestureEngine()
+    private let holdDragRecognizer = UILongPressGestureRecognizer()
 
     // Layer hierarchy inside `contentLayer` (pixel-exact alignment at any zoom level)
     private let contentLayer = CALayer()
@@ -955,6 +956,17 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     private func setupGestureEngine() {
         syncPreferences(client.hostStore.preferences)
+        holdDragRecognizer.addTarget(self, action: #selector(handleHoldDrag(_:)))
+        holdDragRecognizer.minimumPressDuration = 0.25
+        holdDragRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        holdDragRecognizer.cancelsTouchesInView = false
+        holdDragRecognizer.delaysTouchesEnded = false
+        addGestureRecognizer(holdDragRecognizer)
+    }
+
+    @objc private func handleHoldDrag(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, client.connectionState.isConnected, !client.isObserveOnly else { return }
+        dispatch(gestureEngine.beginHoldDrag())
     }
 
     private func setupIndirectHoverFallback() {

@@ -8,7 +8,8 @@ struct HoverMacBookDeck: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
     var isVoiceListening: Bool = false
-    let onOpenNativeKeyboard: () -> Void
+    var isSystemKeyboardActive: Bool = false
+    let onToggleNativeKeyboard: () -> Void
     let onToggleVoiceDictation: () -> Void
     let onOpenControlSheet: () -> Void
 
@@ -88,7 +89,7 @@ struct HoverMacBookDeck: View {
                         // Left Touch Bar contextual actions: Native IME Text Input + Direct Voice-to-Text
                         Button {
                             HapticFeedback.light()
-                            onOpenNativeKeyboard()
+                            onToggleNativeKeyboard()
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: "character.cursor.ibeam")
@@ -96,10 +97,13 @@ struct HoverMacBookDeck: View {
                                 Text(L10n.tr("输入", "IME", language: lang))
                                     .font(.system(size: 11, weight: .medium))
                             }
-                            .foregroundStyle(.white.opacity(0.94))
+                            .foregroundStyle(.white.opacity(0.95))
                             .padding(.horizontal, 10)
                             .frame(maxHeight: .infinity)
-                            .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .background(
+                                isSystemKeyboardActive ? Color.accentColor : Color(white: 0.22),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(L10n.tr("系统输入法", "System Keyboard", language: lang))
@@ -230,6 +234,12 @@ struct HoverMacBookDeck: View {
 
                 Spacer().frame(height: touchBarGap)
 
+                if isSystemKeyboardActive {
+                    // System IME (Apple / WeChat / Sogou) occupies the lower half cleanly below the OLED Touch Bar —
+                    // hiding the virtual MacBook keyboard prevents double-keyboard overlap or peeking keys.
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
                 VStack(spacing: isKeyboardVisible ? spacing : 0) {
                     if isKeyboardVisible {
                         MacBookANSIKeyboard(
@@ -275,10 +285,12 @@ struct HoverMacBookDeck: View {
                     .frame(height: trackpadH)
                     .padding(.horizontal, 8)
                 }
+                }
             }
             .padding(.top, topPad)
             .padding(.bottom, bottomPad)
             .animation(.snappy(duration: 0.24), value: isKeyboardVisible)
+            .animation(.snappy(duration: 0.22), value: isSystemKeyboardActive)
         }
     }
 
