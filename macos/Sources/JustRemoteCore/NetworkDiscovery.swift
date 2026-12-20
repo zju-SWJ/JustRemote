@@ -235,7 +235,7 @@ public enum NetworkDiscovery {
         return nil
     }
 
-    /// Resolves this Mac's Bonjour `.local` hostname (e.g. `Wujie-MacBook-Pro.local`).
+    /// Resolves this Mac's Bonjour `.local` hostname (e.g. `My-MacBook-Pro.local`).
     public static func resolveBonjourHostName() -> String? {
         let raw = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }

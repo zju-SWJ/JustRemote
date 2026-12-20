@@ -461,6 +461,7 @@ final class JustRemoteCoreTests: XCTestCase {
         // 5) Authenticated WebSocket round-trip
         let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws?token=\(token)&transport=lan")!
         let ws = urlSession.webSocketTask(with: wsURL)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -697,6 +698,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // 1) Test live disconnectClient(id:) + stream interruption auto-fallback to primary display
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?token=reaper-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
 
         // Wait until client appears in engine.connectedClients
@@ -1015,6 +1017,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // Client A: WebCodecs H.264 + Decoupled 120Hz Cursor + Apple Host Actions
         let wsA = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?token=apple-v1-tok")!)
+        wsA.maximumMessageSize = 16 * 1024 * 1024
         wsA.resume()
 
         var sawH264IDR = false
@@ -1272,6 +1275,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // Connect with ZERO plaintext token in URL (`GET /ws?v=1.3`)
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?v=1.3&transport=lan")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -1418,6 +1422,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=vd-fallback-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
 
         var sentEnableVD = false
@@ -1637,6 +1642,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // Session 1: verify default OFF, toggle setAudio + setPrivacyMode ON, then disconnect
         let ws1 = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=v14-live-tok")!)
+        ws1.maximumMessageSize = 16 * 1024 * 1024
         ws1.resume()
 
         var sentV14Actions = false
@@ -1695,6 +1701,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // Session 2: reconnect and verify clean fresh hello + live frame
         let ws2 = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=v14-live-tok")!)
+        ws2.maximumMessageSize = 16 * 1024 * 1024
         ws2.resume()
         defer { ws2.cancel(with: .normalClosure, reason: nil) }
 
@@ -1805,6 +1812,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=zero-blur-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -1979,6 +1987,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=priv-sync-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -2109,6 +2118,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=uclip-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -2188,6 +2198,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
         let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=pip-mode-tok")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -2646,6 +2657,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // While /ws?v=1.3 E2EE handshake succeeds cleanly!
         let ws = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?v=1.3")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
         guard case let .string(challengeStr) = try await ws.receive() else {
@@ -2761,6 +2773,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
         let ws = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?v=1.3&transport=lan")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
         ws.resume()
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
@@ -2848,6 +2861,49 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertTrue(injector.recordedActions.contains(.typePassword(length: 10, submit: true)))
         let savedFileURL = tempDownloads.appendingPathComponent("demo.txt")
         XCTAssertEqual(try Data(contentsOf: savedFileURL), Data("Stage2 AirDrop!".utf8))
+    }
+
+    // MARK: - 36. Mock Mode Privacy Hostname, Bonjour Suppression & Responsive Light-Mode Desktop
+
+    @MainActor
+    func testMockModePrivacyHostNameBonjourSuppressionAndLightDesktopRendering() async throws {
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "mock-privacy-token")
+        XCTAssertEqual(engine.network.hostName, "MacBook Pro")
+        XCTAssertNil(engine.network.bonjourHostName)
+        XCTAssertNil(engine.network.bonjourURLString)
+
+        try await engine.start()
+        defer { Task { await engine.stop() } }
+        await engine.refreshNetwork()
+        XCTAssertEqual(engine.network.hostName, "MacBook Pro", "refreshNetwork must preserve generic MacBook Pro hostName in --mock mode")
+        XCTAssertNil(engine.network.bonjourHostName, "refreshNetwork must suppress personal Bonjour hostname in --mock mode")
+
+        // Verify responsive Light-Mode rendering across Portrait iPhone, Wide Duo Half-Fold, and Landscape iPad
+        let provider = MockCaptureProvider()
+        let geometries: [(Int, Int)] = [
+            (440, 956),   // Portrait iPhone
+            (1017, 490),  // Wide Duo Half-Fold
+            (1376, 1032)  // 4:3 iPad Pro 13"
+        ]
+        for (lw, lh) in geometries {
+            let vd = provider.setMockVirtualDisplay(enabled: true, logicalWidth: lw, logicalHeight: lh)
+            XCTAssertNotNil(vd)
+            _ = try await provider.start(target: ActiveTarget(type: .display, id: MockCaptureProvider.mockVirtualDisplayID))
+            let frame = try XCTUnwrap(provider.latestFrame())
+            XCTAssertEqual(frame.nativeWidth, vd!.width)
+            XCTAssertEqual(frame.nativeHeight, vd!.height)
+            // Verify bright light-mode top-left pixel (luminance > 0.75) instead of dark terminal
+            if let img = frame.image,
+               let data = img.dataProvider?.data as Data?,
+               data.count >= 4 {
+                let b = Double(data[0]) / 255.0
+                let g = Double(data[1]) / 255.0
+                let r = Double(data[2]) / 255.0
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                XCTAssertGreaterThan(luma, 0.75, "Mock desktop should render bright Light-Mode macOS surface")
+            }
+            await provider.stop()
+        }
     }
 
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {

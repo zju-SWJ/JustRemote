@@ -777,7 +777,9 @@ public final class RemoteEngine: ObservableObject {
         self.authStore = resolvedAuth
         self.pairingToken = resolvedAuth.currentToken
 
-        let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let hostName = mockMode
+            ? "MacBook Pro"
+            : (Host.current().localizedName ?? ProcessInfo.processInfo.hostName)
         let initialNetwork = NetworkSnapshot(hostName: hostName, port: port, lanIP: nil, tailscaleIP: nil)
         self.network = initialNetwork
 
@@ -792,6 +794,7 @@ public final class RemoteEngine: ObservableObject {
                 pingIntervalSeconds: pingIntervalSeconds,
                 idleTimeoutSeconds: idleTimeoutSeconds,
                 authTimeoutSeconds: authTimeoutSeconds,
+                advertiseBonjour: !mockMode,
                 allowLegacyPlaintextAuth: allowLegacyPlaintextAuth
             ),
             authStore: resolvedAuth,
@@ -820,7 +823,7 @@ public final class RemoteEngine: ObservableObject {
         self.snapshotLock = OSAllocatedUnfairLock(initialState: SharedEngineSnapshot(
             hostName: hostName,
             lanUrl: nil,
-            bonjourUrl: NetworkDiscovery.resolveBonjourHostName().map { "http://\($0):\(port)" },
+            bonjourUrl: mockMode ? nil : NetworkDiscovery.resolveBonjourHostName().map { "http://\($0):\(port)" },
             tsUrl: nil,
             macAddress: nil,
             tailscaleIP: nil,
@@ -1010,7 +1013,21 @@ public final class RemoteEngine: ObservableObject {
     public func refreshNetwork() async {
         let activePort = port > 0 ? port : JustRemoteProtocol.defaultPort
         let discovered = await NetworkDiscovery.discover(port: activePort, includeTailscaleCLI: !isMockMode)
-        self.network = discovered
+        if isMockMode {
+            // In --mock mode, never expose personal Mac hostnames or Bonjour .local domains.
+            self.network = NetworkSnapshot(
+                hostName: "MacBook Pro",
+                bonjourHostName: nil,
+                port: discovered.port,
+                lanIP: discovered.lanIP,
+                lanMACAddress: discovered.lanMACAddress,
+                allLANIPs: discovered.allLANIPs,
+                tailscaleIP: discovered.tailscaleIP,
+                tailscaleStatus: discovered.tailscaleStatus
+            )
+        } else {
+            self.network = discovered
+        }
         syncSharedSnapshot()
     }
 

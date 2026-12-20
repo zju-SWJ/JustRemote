@@ -6,8 +6,9 @@ import CoreVideo
 import Foundation
 import os
 
-/// Deterministic high-DPI Retina mock capture provider (renders directly into IOSurface-backed `CVPixelBuffer`
-/// via pure thread-safe `CoreText` on a single serial queue so `--headless --mock` exercises real `VideoToolbox` HEVC/H.264).
+/// Deterministic high-DPI Retina mock capture provider (renders a clean Apple Light-Mode macOS desktop
+/// directly into an IOSurface-backed `CVPixelBuffer` via pure thread-safe `CoreGraphics` + `CoreText`
+/// on a single serial queue so `--headless --mock` exercises real `VideoToolbox` HEVC/H.264).
 public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
     public let isMock: Bool = true
 
@@ -26,7 +27,7 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         ),
         DisplayInfo(
             id: 2,
-            name: "外接显示器 · Studio Display",
+            name: "Studio Display",
             width: 2560,
             height: 1440,
             logicalWidth: 1280,
@@ -52,9 +53,9 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         ),
         WindowInfo(
             id: 1002,
-            title: "Terminal — swift test",
-            appName: "Terminal",
-            bundleId: "com.apple.Terminal",
+            title: "备忘录 — 周末出行计划",
+            appName: "备忘录",
+            bundleId: "com.apple.Notes",
             displayId: 1,
             width: 860,
             height: 540,
@@ -63,7 +64,7 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         ),
         WindowInfo(
             id: 1003,
-            title: "Safari — JustRemote Protocol",
+            title: "Safari — 轻远控",
             appName: "Safari",
             bundleId: "com.apple.Safari",
             displayId: 2,
@@ -88,13 +89,10 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         var isRunning: Bool = false
         var latestFrame: CapturedFrame?
         var tick: UInt64 = 0
-        var cursorNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
-        var lastRenderedCursorNorm: CGPoint = CGPoint(x: 0.48, y: 0.52)
+        var cursorNorm: CGPoint = CGPoint(x: 0.62, y: 0.56)
+        var lastRenderedCursorNorm: CGPoint = CGPoint(x: 0.62, y: 0.56)
         var lastRenderedTarget: ActiveTarget? = nil
-        var recentPrompts: [String] = [
-            "帮我检查 RemoteEngine 的断网重连逻辑与背压策略",
-            "运行 swift test 验证 E2EE 加密与硬件 HEVC 编码"
-        ]
+        var recentPrompts: [String] = []
         var timer: DispatchSourceTimer?
     }
 
@@ -223,10 +221,12 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
     }
 
     public func recordMockPrompt(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         let running = lock.withLock { state -> Bool in
-            state.recentPrompts.append(text)
-            if state.recentPrompts.count > 6 {
-                state.recentPrompts.removeFirst(state.recentPrompts.count - 6)
+            state.recentPrompts.append(trimmed)
+            if state.recentPrompts.count > 3 {
+                state.recentPrompts.removeFirst(state.recentPrompts.count - 3)
             }
             return state.isRunning
         }
@@ -371,7 +371,7 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
 
         let vd = lock.withLock { $0.mockVirtualDisplay }
         let (nativeW, nativeH) = Self.nativeResolution(for: target, virtualDisplay: vd)
-        guard let (pixelBuffer, image) = Self.renderSyntheticSceneToPixelBuffer(
+        guard let (pixelBuffer, image, caretDirtyRect) = Self.renderSyntheticSceneToPixelBuffer(
             target: target,
             width: nativeW,
             height: nativeH,
@@ -385,22 +385,13 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
 
         var dirtyRects: [CGRect] = []
         if !forceFullDirty && prevTarget == target {
-            let isWindow = (target.type == .window)
-            let padX: CGFloat = isWindow ? 0 : 120
-            let padBottom: CGFloat = isWindow ? 0 : 110
-            let stripRect = CGRect(
-                x: padX,
-                y: CGFloat(nativeH) - padBottom - 70,
-                width: CGFloat(nativeW) - padX * 2,
-                height: 70
-            )
             if showsCursor && (cursor != prevCursor) {
                 let r1 = CGRect(x: prevCursor.x * CGFloat(nativeW) - 12, y: prevCursor.y * CGFloat(nativeH) - 12, width: 64, height: 72)
                 let r2 = CGRect(x: cursor.x * CGFloat(nativeW) - 12, y: cursor.y * CGFloat(nativeH) - 12, width: 64, height: 72)
                 dirtyRects.append(r1)
                 dirtyRects.append(r2)
             } else {
-                dirtyRects.append(stripRect)
+                dirtyRects.append(caretDirtyRect)
             }
         }
 
@@ -455,6 +446,8 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         }
     }
 
+    // MARK: - Clean Apple Keynote Light-Mode macOS Desktop Renderer
+
     private static func renderSyntheticSceneToPixelBuffer(
         target: ActiveTarget,
         width: Int,
@@ -463,7 +456,7 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
         cursorNorm: CGPoint,
         drawCursor: Bool,
         prompts: [String]
-    ) -> (CVPixelBuffer, CGImage)? {
+    ) -> (CVPixelBuffer, CGImage, CGRect)? {
         let attrs: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey: true,
@@ -502,192 +495,660 @@ public final class MockCaptureProvider: CaptureSource, @unchecked Sendable {
 
         ctx.translateBy(x: 0, y: CGFloat(height))
         ctx.scaleBy(x: 1, y: -1)
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setShouldSmoothFonts(true)
 
         let w = CGFloat(width)
         let h = CGFloat(height)
-
-        let bgColors: [CGColor]
-        switch (target.type, target.id) {
-        case (.display, 2):
-            bgColors = [
-                CGColor(red: 0.06, green: 0.08, blue: 0.12, alpha: 1),
-                CGColor(red: 0.09, green: 0.12, blue: 0.18, alpha: 1)
-            ]
-        case (.window, _):
-            bgColors = [
-                CGColor(red: 0.09, green: 0.10, blue: 0.12, alpha: 1),
-                CGColor(red: 0.09, green: 0.10, blue: 0.12, alpha: 1)
-            ]
-        default:
-            bgColors = [
-                CGColor(red: 0.07, green: 0.08, blue: 0.10, alpha: 1),
-                CGColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1)
-            ]
-        }
-
-        if let grad = CGGradient(colorsSpace: colorSpace, colors: bgColors as CFArray, locations: [0, 1]) {
-            ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: w, y: h), options: [])
-        }
-
+        let aspect = w / max(h, 1)
+        let isPortrait = aspect < 0.92
+        let isWideShort = aspect >= 1.65
         let isWindow = (target.type == .window)
-        let menubarH: CGFloat = isWindow ? 0 : 56
 
+        let s: CGFloat
+        if isPortrait {
+            s = max(0.75, min(1.55, w / 920.0))
+        } else if isWideShort {
+            s = max(0.72, min(1.35, min(w / 1880.0, h / 900.0)))
+        } else {
+            s = max(0.80, min(1.45, min(w / 2060.0, h / 1380.0)))
+        }
+
+        // 1) Soft airy Apple Light-Mode macOS wallpaper (luminous sky-silver abstract waves)
+        drawLightMacWallpaper(in: ctx, colorSpace: colorSpace, w: w, h: h, isSecondaryDisplay: target.type == .display && target.id == 2)
+
+        // 2) Translucent white macOS Menu Bar
+        let menubarH: CGFloat = isWindow ? 0 : round(48 * s)
         if !isWindow {
-            ctx.setFillColor(CGColor(red: 0.05, green: 0.06, blue: 0.08, alpha: 0.88))
-            ctx.fill(CGRect(x: 0, y: 0, width: w, height: menubarH))
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.08))
-            ctx.fill(CGRect(x: 0, y: menubarH - 2, width: w, height: 2))
-
-            let displayLabel = target.id == 2 ? "外接显示器 · Studio Display (2560×1440)" : "内建显示器 · Retina (2400×1500)"
-            drawCoreText("   JustRemote   Codex   Terminal   Window", in: ctx, at: CGPoint(x: 34, y: 14), size: 24, weight: .medium, color: CGColor(gray: 0.93, alpha: 1))
-            drawCoreText(displayLabel, in: ctx, at: CGPoint(x: w - 620, y: 15), size: 22, weight: .regular, mono: true, color: CGColor(gray: 0.72, alpha: 1))
+            drawMacMenuBar(in: ctx, w: w, menubarH: menubarH, s: s, isPortrait: isPortrait)
         }
 
-        let padX: CGFloat = isWindow ? 0 : 120
-        let padTop: CGFloat = isWindow ? 0 : menubarH + 64
-        let padBottom: CGFloat = isWindow ? 0 : 110
-        let winRect = CGRect(x: padX, y: padTop, width: w - padX * 2, height: h - padTop - padBottom)
-
-        let winPath = CGPath(roundedRect: winRect, cornerWidth: isWindow ? 0 : 24, cornerHeight: isWindow ? 0 : 24, transform: nil)
-        ctx.setFillColor(CGColor(red: 0.10, green: 0.11, blue: 0.13, alpha: 0.98))
-        ctx.addPath(winPath)
-        ctx.fillPath()
-        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.14))
-        ctx.setLineWidth(2)
-        ctx.addPath(winPath)
-        ctx.strokePath()
-
-        let titleH: CGFloat = 72
-        ctx.setFillColor(CGColor(red: 0.13, green: 0.14, blue: 0.17, alpha: 1))
-        ctx.fill(CGRect(x: winRect.minX, y: winRect.minY, width: winRect.width, height: titleH))
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.08))
-        ctx.fill(CGRect(x: winRect.minX, y: winRect.minY + titleH - 2, width: winRect.width, height: 2))
-
-        let lightColors: [CGColor] = [
-            CGColor(red: 0.98, green: 0.36, blue: 0.33, alpha: 1),
-            CGColor(red: 0.98, green: 0.74, blue: 0.24, alpha: 1),
-            CGColor(red: 0.24, green: 0.80, blue: 0.36, alpha: 1)
-        ]
-        for (i, c) in lightColors.enumerated() {
-            ctx.setFillColor(c)
-            ctx.fillEllipse(in: CGRect(x: winRect.minX + 30 + CGFloat(i) * 34, y: winRect.minY + 25, width: 22, height: 22))
+        // 3) Clean floating Light-Mode macOS Dock
+        let dockH: CGFloat = isWindow ? 0 : round((isWideShort ? 74 : 86) * s)
+        let dockBottomGap: CGFloat = isWindow ? 0 : round((isWideShort ? 14 : 20) * s)
+        if !isWindow {
+            drawMacDock(in: ctx, w: w, h: h, dockH: dockH, bottomGap: dockBottomGap, s: s, isPortrait: isPortrait)
         }
 
-        let windowTitle: String
-        let accent: CGColor
-        let lines: [String]
-        switch (target.type, target.id) {
-        case (.display, 2), (.window, 1003):
-            windowTitle = target.type == .window ? "Safari — JustRemote Protocol" : "Studio Display — Architecture & Protocol"
-            accent = CGColor(red: 0.38, green: 0.72, blue: 0.98, alpha: 1)
-            lines = [
-                "// JustRemote Wire Protocol v1.3 — Zero-Cert E2EE + Hardware HEVC",
-                "GET  /api/ping    ->  200 OK  (Fast LAN/Bonjour probe)",
-                "GET  /ws?v=1.3    ->  Curve25519 ECDH + HKDF-SHA256 + AES-256-GCM",
-                "",
-                "Binary Header (32B Big-Endian): magic=\"JR\" | v1 | type=3(HEVC/H.264)/2(Crisp)",
-                "  • Hardware Video     : VideoToolbox HEVC/H.264 (<=4ms, zero-copy CVPixelBuffer)",
-                "  • Viewport Crisp Tile: Retina Native Crop -> Lossless PNG (dedicated crispQueue)",
-                "",
-                "多显示器坐标映射：CGDisplayBounds 全局坐标系 + 单窗口自动前置聚焦（AXRaise）",
-                "原生 iPhone Duo 适配：零边距全屏 · 3/4 指 Mac 触控板手势 · 悬停迷你 MacBook"
-            ]
-        case (.window, 1002):
-            windowTitle = "Terminal — swift test (JustRemoteCoreTests)"
-            accent = CGColor(red: 0.34, green: 0.84, blue: 0.56, alpha: 1)
-            lines = [
-                "$ swift test --package-path macos",
-                "Building for debugging... Linking JustRemoteCorePackageTests",
-                "Test Suite 'JustRemoteCoreTests' started",
-                "  ✓ testE2EEHandshakeAESGCMTamperAndReplayRejection (0.002s)",
-                "  ✓ testHardwareVideoToolboxHEVCAndH264Benchmarks   (0.145s)",
-                "  ✓ testFrameCodecRetinaViewportPNGCrispCrop        (0.014s)",
-                "  ✓ testNetworkDiscoveryLANAndTailscaleParsing      (0.001s)",
-                "  ✓ testLiveLoopbackE2EEAndHEVCStreamingRoundTrip   (0.185s)",
-                "",
-                "Executed all tests, with 0 failures (0 unexpected)"
-            ]
-        default:
-            windowTitle = "Codex — JustRemote (轻远控) · Retina 清晰度测试"
-            accent = CGColor(red: 0.45, green: 0.78, blue: 0.96, alpha: 1)
-            lines = [
-                "● Codex Session · macOS 27.2.1 (arm64) · Swift 6.4.4 · AES-256-GCM",
-                "  目标：零模糊 Retina 清晰度 + 硬件 HEVC 60fps + 原生 iPhone Duo 三四指触控手势",
-                "",
-                "func encodeViewportCrisp(frame: CapturedFrame, viewport: ViewportRect) -> Data? {",
-                "    let tile = FrameCodec.computeTilePixelRect(viewport: viewport, ...)",
-                "    guard let cropped = frame.image?.cropping(to: cropRect) else { return nil }",
-                "    return encodePNG(cropped) // 无损 PNG 局部锐化，小字 11pt 清晰如本地",
-                "}",
-                "",
-                "最近注入指令（剪贴板无损保护）："
-            ]
+        // 4) ONE clean, calm, spacious Light-Mode macOS Notes / Workspace Window
+        let winRect: CGRect
+        if isWindow {
+            winRect = CGRect(x: 0, y: 0, width: w, height: h)
+        } else if isPortrait {
+            let sideMargin = round(w * 0.055)
+            let topLimit = menubarH + round(h * 0.045)
+            let bottomLimit = h - dockH - dockBottomGap - round(h * 0.045)
+            let availH = max(320, bottomLimit - topLimit)
+            let desiredH = min(availH, round(w * 1.24))
+            let winY = topLimit + round((availH - desiredH) * 0.42)
+            winRect = CGRect(x: sideMargin, y: winY, width: w - sideMargin * 2, height: desiredH)
+        } else if isWideShort {
+            let sideMargin = round(w * 0.085)
+            let topY = menubarH + round(22 * s)
+            let bottomY = h - dockH - dockBottomGap - round(22 * s)
+            winRect = CGRect(x: sideMargin, y: topY, width: w - sideMargin * 2, height: max(260, bottomY - topY))
+        } else {
+            let sideMargin = round(w * 0.095)
+            let topGap = round(max(44 * s, (h - menubarH - dockH - dockBottomGap) * 0.075))
+            let bottomGap = round(max(44 * s, (h - menubarH - dockH - dockBottomGap) * 0.08))
+            let topY = menubarH + topGap
+            let bottomY = h - dockH - dockBottomGap - bottomGap
+            winRect = CGRect(x: sideMargin, y: topY, width: w - sideMargin * 2, height: max(320, bottomY - topY))
         }
 
-        drawCoreText(windowTitle, in: ctx, at: CGPoint(x: winRect.minX + 150, y: winRect.minY + 20), size: 24, weight: .semibold, color: CGColor(gray: 0.92, alpha: 1))
-
-        var y = winRect.minY + titleH + 42
-        for line in lines {
-            let color: CGColor
-            if line.hasPrefix("●") || line.hasPrefix("func ") || line.hasPrefix("//") || line.hasPrefix("$") {
-                color = accent
-            } else if line.contains("✓") {
-                color = CGColor(red: 0.35, green: 0.85, blue: 0.55, alpha: 1)
-            } else {
-                color = CGColor(gray: 0.86, alpha: 1)
-            }
-            drawCoreText(line, in: ctx, at: CGPoint(x: winRect.minX + 44, y: y), size: 25, weight: .regular, mono: true, color: color)
-            y += 44
-        }
-
-        if target.id == 1 || target.id == 1001 {
-            for prompt in prompts.suffix(3) {
-                let chipRect = CGRect(x: winRect.minX + 44, y: y, width: winRect.width - 88, height: 50)
-                ctx.setFillColor(CGColor(red: 0.16, green: 0.19, blue: 0.24, alpha: 1))
-                ctx.addPath(CGPath(roundedRect: chipRect, cornerWidth: 10, cornerHeight: 10, transform: nil))
-                ctx.fillPath()
-                drawCoreText("› \(prompt)", in: ctx, at: CGPoint(x: chipRect.minX + 18, y: chipRect.minY + 11), size: 23, weight: .medium, color: CGColor(gray: 0.95, alpha: 1))
-                y += 62
-            }
-        }
-
-        let stripY = winRect.maxY - 64
-        ctx.setFillColor(CGColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 1))
-        ctx.fill(CGRect(x: winRect.minX + 2, y: stripY, width: winRect.width - 4, height: 62))
-        drawCoreText(
-            "RETINA 1:1 CHECK  ·  0123456789  ·  恰如所需，不添纷扰  ·  tick=\(tick)  ·  cursor=(\(String(format: "%.2f", cursorNorm.x)), \(String(format: "%.2f", cursorNorm.y)))",
+        let caretDirtyRect = drawCleanNotesWindow(
             in: ctx,
-            at: CGPoint(x: winRect.minX + 36, y: stripY + 18),
-            size: 20,
-            weight: .regular,
-            mono: true,
-            color: CGColor(gray: 0.66, alpha: 1)
+            winRect: winRect,
+            s: s,
+            isWindow: isWindow,
+            isPortrait: isPortrait,
+            isWideShort: isWideShort,
+            tick: tick,
+            prompts: prompts
         )
 
+        // 5) Crisp macOS pointer (only when showsCursor is enabled)
         if drawCursor {
-            let cx = cursorNorm.x * w
-            let cy = cursorNorm.y * h
-            let pointer = CGMutablePath()
-            pointer.move(to: CGPoint(x: cx, y: cy))
-            pointer.addLine(to: CGPoint(x: cx, y: cy + 36))
-            pointer.addLine(to: CGPoint(x: cx + 10, y: cy + 27))
-            pointer.addLine(to: CGPoint(x: cx + 18, y: cy + 41))
-            pointer.addLine(to: CGPoint(x: cx + 24, y: cy + 38))
-            pointer.addLine(to: CGPoint(x: cx + 16, y: cy + 24))
-            pointer.addLine(to: CGPoint(x: cx + 28, y: cy + 24))
-            pointer.closeSubpath()
-
-            ctx.setFillColor(CGColor(red: 0.04, green: 0.04, blue: 0.05, alpha: 1))
-            ctx.addPath(pointer)
-            ctx.fillPath()
-            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.96))
-            ctx.setLineWidth(3)
-            ctx.addPath(pointer)
-            ctx.strokePath()
+            drawMacPointer(in: ctx, x: cursorNorm.x * w, y: cursorNorm.y * h, s: s)
         }
 
         guard let image = ctx.makeImage() else { return nil }
-        return (pixelBuffer, image)
+        return (pixelBuffer, image, caretDirtyRect)
+    }
+
+    private static func drawLightMacWallpaper(
+        in ctx: CGContext,
+        colorSpace: CGColorSpace,
+        w: CGFloat,
+        h: CGFloat,
+        isSecondaryDisplay: Bool
+    ) {
+        let baseColors: [CGColor] = isSecondaryDisplay
+            ? [
+                CGColor(red: 0.87, green: 0.94, blue: 0.96, alpha: 1),
+                CGColor(red: 0.92, green: 0.96, blue: 0.98, alpha: 1),
+                CGColor(red: 0.95, green: 0.94, blue: 0.98, alpha: 1)
+            ]
+            : [
+                CGColor(red: 0.84, green: 0.92, blue: 0.99, alpha: 1),
+                CGColor(red: 0.92, green: 0.96, blue: 1.00, alpha: 1),
+                CGColor(red: 0.95, green: 0.93, blue: 0.99, alpha: 1)
+            ]
+
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: baseColors as CFArray, locations: [0, 0.52, 1]) {
+            ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: w, y: h), options: [])
+        }
+
+        // Soft luminous abstract atmospheric blooms (pure smooth radial gradients, zero clutter)
+        let blooms: [(center: CGPoint, radius: CGFloat, color: CGColor)] = [
+            (
+                CGPoint(x: w * 0.16, y: h * 0.22),
+                max(w, h) * 0.55,
+                CGColor(red: 0.62, green: 0.82, blue: 1.00, alpha: 0.42)
+            ),
+            (
+                CGPoint(x: w * 0.86, y: h * 0.28),
+                max(w, h) * 0.52,
+                CGColor(red: 0.72, green: 0.93, blue: 0.88, alpha: 0.34)
+            ),
+            (
+                CGPoint(x: w * 0.54, y: h * 0.86),
+                max(w, h) * 0.58,
+                CGColor(red: 0.86, green: 0.84, blue: 1.00, alpha: 0.36)
+            )
+        ]
+
+        for bloom in blooms {
+            let transparent = bloom.color.copy(alpha: 0.0) ?? CGColor(red: 1, green: 1, blue: 1, alpha: 0)
+            if let radial = CGGradient(colorsSpace: colorSpace, colors: [bloom.color, transparent] as CFArray, locations: [0, 1]) {
+                ctx.drawRadialGradient(
+                    radial,
+                    startCenter: bloom.center,
+                    startRadius: 0,
+                    endCenter: bloom.center,
+                    endRadius: bloom.radius,
+                    options: []
+                )
+            }
+        }
+    }
+
+    private static var isEnglishMock: Bool {
+        let lang = ProcessInfo.processInfo.environment["JR_MOCK_LANG"]?.lowercased() ?? ""
+        return lang.hasPrefix("en")
+    }
+
+    private static func drawMacMenuBar(
+        in ctx: CGContext,
+        w: CGFloat,
+        menubarH: CGFloat,
+        s: CGFloat,
+        isPortrait: Bool
+    ) {
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.78))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: menubarH))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.06))
+        ctx.fill(CGRect(x: 0, y: menubarH - 1, width: w, height: 1))
+
+        let en = isEnglishMock
+        let inkPrimary = CGColor(red: 0.11, green: 0.12, blue: 0.14, alpha: 0.92)
+        let inkSecondary = CGColor(red: 0.16, green: 0.18, blue: 0.21, alpha: 0.78)
+        let fontSize = round(21 * s)
+        let textY = round((menubarH - fontSize * 1.18) * 0.5)
+
+        let leftX = round(26 * s)
+        drawCoreText("", in: ctx, at: CGPoint(x: leftX, y: textY - round(1 * s)), size: round(23 * s), weight: .semibold, color: inkPrimary)
+        drawCoreText(en ? "Notes" : "备忘录", in: ctx, at: CGPoint(x: leftX + round(38 * s), y: textY), size: fontSize, weight: .semibold, color: inkPrimary)
+
+        if !isPortrait {
+            let items = en ? ["File", "Edit", "Format", "View"] : ["文件", "编辑", "格式", "显示"]
+            var x = leftX + round((en ? 124 : 128) * s)
+            for item in items {
+                drawCoreText(item, in: ctx, at: CGPoint(x: x, y: textY), size: fontSize, weight: .regular, color: inkSecondary)
+                x += round((en ? 76 : 74) * s)
+            }
+        }
+
+        // Right-side clean time + battery + Wi-Fi (upright vector icons, zero personal/debug labels)
+        let timeStr = "10:09"
+        let timeWidth = measureCoreTextWidth(timeStr, size: fontSize, weight: .medium)
+        let rightPad = round(26 * s)
+        let timeX = w - rightPad - timeWidth
+        drawCoreText(timeStr, in: ctx, at: CGPoint(x: timeX, y: textY), size: fontSize, weight: .medium, color: inkPrimary)
+
+        // Battery capsule
+        let batW = round(34 * s)
+        let batH = round(17 * s)
+        let batX = timeX - round(22 * s) - batW
+        let batY = round((menubarH - batH) * 0.5)
+        let batRect = CGRect(x: batX, y: batY, width: batW, height: batH)
+        ctx.setStrokeColor(CGColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 0.72))
+        ctx.setLineWidth(max(1.5, 1.8 * s))
+        ctx.addPath(CGPath(roundedRect: batRect, cornerWidth: 4 * s, cornerHeight: 4 * s, transform: nil))
+        ctx.strokePath()
+        ctx.setFillColor(CGColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 0.85))
+        let fillRect = batRect.insetBy(dx: 3 * s, dy: 3 * s)
+        ctx.addPath(CGPath(roundedRect: CGRect(x: fillRect.minX, y: fillRect.minY, width: fillRect.width * 0.82, height: fillRect.height), cornerWidth: 2 * s, cornerHeight: 2 * s, transform: nil))
+        ctx.fillPath()
+        ctx.fill(CGRect(x: batRect.maxX + 2 * s, y: batRect.midY - 3 * s, width: 2.5 * s, height: 6 * s))
+
+        // Wi-Fi arcs
+        let wifiCenterX = batX - round(26 * s)
+        let wifiCenterY = menubarH * 0.64
+        ctx.saveGState()
+        ctx.setStrokeColor(CGColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 0.82))
+        ctx.setLineWidth(max(1.8, 2.2 * s))
+        ctx.setLineCap(.round)
+        for radius in [5.5 * s, 10.5 * s, 15.5 * s] {
+            ctx.beginPath()
+            ctx.addArc(
+                center: CGPoint(x: wifiCenterX, y: wifiCenterY),
+                radius: radius,
+                startAngle: .pi * 1.24,
+                endAngle: .pi * 1.76,
+                clockwise: false
+            )
+            ctx.strokePath()
+        }
+        ctx.setFillColor(CGColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 0.88))
+        ctx.fillEllipse(in: CGRect(x: wifiCenterX - 2 * s, y: wifiCenterY - 2 * s, width: 4 * s, height: 4 * s))
+        ctx.restoreGState()
+    }
+
+    private static func drawCleanNotesWindow(
+        in ctx: CGContext,
+        winRect: CGRect,
+        s: CGFloat,
+        isWindow: Bool,
+        isPortrait: Bool,
+        isWideShort: Bool,
+        tick: UInt64,
+        prompts: [String]
+    ) -> CGRect {
+        let cornerR: CGFloat = isWindow ? 0 : round(24 * s)
+        let winPath = CGPath(roundedRect: winRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+
+        // Subtle soft elevation shadow
+        if !isWindow {
+            ctx.saveGState()
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: -18 * s),
+                blur: 48 * s,
+                color: CGColor(red: 0.08, green: 0.14, blue: 0.26, alpha: 0.14)
+            )
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.98))
+            ctx.addPath(winPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Clip interior of rounded window cleanly
+        ctx.saveGState()
+        ctx.addPath(winPath)
+        ctx.clip()
+
+        // Main pure white canvas background
+        ctx.setFillColor(CGColor(red: 0.995, green: 0.997, blue: 1.0, alpha: 0.99))
+        ctx.fill(winRect)
+
+        let showSidebar = !isPortrait && winRect.width >= 960 * s
+        let sidebarW: CGFloat = showSidebar ? round(min(360 * s, winRect.width * 0.265)) : 0
+
+        if showSidebar {
+            let sidebarRect = CGRect(x: winRect.minX, y: winRect.minY, width: sidebarW, height: winRect.height)
+            ctx.setFillColor(CGColor(red: 0.96, green: 0.97, blue: 0.985, alpha: 1))
+            ctx.fill(sidebarRect)
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.06))
+            ctx.fill(CGRect(x: sidebarRect.maxX - 1, y: winRect.minY, width: 1, height: winRect.height))
+        }
+
+        // Authentic macOS traffic light buttons
+        let lightSize = round(16 * s)
+        let lightGap = round(28 * s)
+        let lightY = winRect.minY + round(24 * s)
+        let lightX0 = winRect.minX + round(26 * s)
+        let trafficColors: [CGColor] = [
+            CGColor(red: 1.00, green: 0.37, blue: 0.34, alpha: 1),
+            CGColor(red: 1.00, green: 0.74, blue: 0.18, alpha: 1),
+            CGColor(red: 0.16, green: 0.78, blue: 0.25, alpha: 1)
+        ]
+        for (i, c) in trafficColors.enumerated() {
+            ctx.setFillColor(c)
+            ctx.fillEllipse(in: CGRect(x: lightX0 + CGFloat(i) * lightGap, y: lightY, width: lightSize, height: lightSize))
+        }
+
+        // Clean sidebar note list (minimal, calm, zero noise)
+        let en = isEnglishMock
+        if showSidebar {
+            let sideItems: [(title: String, sub: String, active: Bool)] = en
+                ? [
+                    ("Weekend Trip", "3 items", true),
+                    ("Design Notes", "Light & minimal", false),
+                    ("Weekly Sync", "Mon 2:00 PM", false)
+                ]
+                : [
+                    ("周末出行计划", "3 项待办", true),
+                    ("产品视觉灵感", "浅色留白与呼吸感", false),
+                    ("下周会议纪要", "周一下午 2:00", false)
+                ]
+            var itemY = winRect.minY + round(76 * s)
+            let itemH = round((isWideShort ? 78 : 88) * s)
+            let itemPadX = round(18 * s)
+            let itemW = sidebarW - itemPadX * 2
+
+            for item in sideItems {
+                if itemY + itemH > winRect.maxY - round(24 * s) { break }
+                let rowRect = CGRect(x: winRect.minX + itemPadX, y: itemY, width: itemW, height: itemH)
+                if item.active {
+                    ctx.setFillColor(CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 0.11))
+                    ctx.addPath(CGPath(roundedRect: rowRect, cornerWidth: 14 * s, cornerHeight: 14 * s, transform: nil))
+                    ctx.fillPath()
+                }
+                let titleColor = item.active
+                    ? CGColor(red: 0.04, green: 0.36, blue: 0.84, alpha: 1)
+                    : CGColor(red: 0.16, green: 0.17, blue: 0.20, alpha: 0.92)
+                let subColor = CGColor(red: 0.45, green: 0.48, blue: 0.53, alpha: 0.92)
+                drawCoreText(item.title, in: ctx, at: CGPoint(x: rowRect.minX + round(18 * s), y: rowRect.minY + round(15 * s)), size: round(22 * s), weight: .semibold, color: titleColor)
+                drawCoreText(item.sub, in: ctx, at: CGPoint(x: rowRect.minX + round(18 * s), y: rowRect.minY + round(48 * s)), size: round(17 * s), weight: .regular, color: subColor)
+                itemY += itemH + round(10 * s)
+            }
+        }
+
+        // Main spacious note canvas
+        let contentX = winRect.minX + sidebarW + round((isPortrait ? 44 : 66) * s)
+        let contentRight = winRect.maxX - round((isPortrait ? 44 : 66) * s)
+        let contentW = max(200, contentRight - contentX)
+
+        let titleSize = round((isPortrait ? 38 : (isWideShort ? 36 : 42)) * s)
+        let metaSize = round((isPortrait ? 20 : 20) * s)
+        let bodySize = round((isPortrait ? 25 : (isWideShort ? 23 : 26)) * s)
+
+        let titleY = winRect.minY + round((isPortrait ? 78 : (isWideShort ? 52 : 76)) * s)
+        drawCoreText(
+            en ? "Weekend Trip" : "周末出行计划",
+            in: ctx,
+            at: CGPoint(x: contentX, y: titleY),
+            size: titleSize,
+            weight: .semibold,
+            color: CGColor(red: 0.10, green: 0.11, blue: 0.13, alpha: 1)
+        )
+
+        let metaY = titleY + round(titleSize * 1.38)
+        drawCoreText(
+            en ? "Today · 10:09" : "今天 · 10:09",
+            in: ctx,
+            at: CGPoint(x: contentX, y: metaY),
+            size: metaSize,
+            weight: .regular,
+            color: CGColor(red: 0.52, green: 0.55, blue: 0.59, alpha: 1)
+        )
+
+        // Subtle divider hairline
+        let divY = metaY + round(metaSize * 1.7)
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.06))
+        ctx.fill(CGRect(x: contentX, y: divY, width: contentW, height: 1))
+
+        // Clean airy checklist rows
+        let checklist: [(done: Bool, text: String)] = en
+            ? [
+                (true, "Book Saturday morning train & hotel"),
+                (true, "Pack camera lens and travel charger"),
+                (false, "Sync favorite photos to Mac")
+            ]
+            : [
+                (true, "预订周六上午高铁票与酒店"),
+                (true, "整理相机镜头与便携充电器"),
+                (false, "出发前同步精选相册到 Mac")
+            ]
+
+        var rowY = divY + round((isWideShort ? 26 : 36) * s)
+        let rowStep = round((isPortrait ? 76 : (isWideShort ? 58 : 72)) * s)
+        let checkR = round((isWideShort ? 13 : 15) * s)
+
+        for item in checklist {
+            if rowY + rowStep > winRect.maxY - round(96 * s) { break }
+            let circleRect = CGRect(x: contentX, y: rowY + round(3 * s), width: checkR * 2, height: checkR * 2)
+            if item.done {
+                ctx.setFillColor(CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 1))
+                ctx.fillEllipse(in: circleRect)
+                ctx.saveGState()
+                ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                ctx.setLineWidth(max(2.2, 2.8 * s))
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: circleRect.minX + checkR * 0.56, y: circleRect.midY + checkR * 0.04))
+                ctx.addLine(to: CGPoint(x: circleRect.minX + checkR * 0.90, y: circleRect.midY + checkR * 0.38))
+                ctx.addLine(to: CGPoint(x: circleRect.minX + checkR * 1.48, y: circleRect.midY - checkR * 0.34))
+                ctx.strokePath()
+                ctx.restoreGState()
+            } else {
+                ctx.setStrokeColor(CGColor(red: 0.72, green: 0.75, blue: 0.80, alpha: 1))
+                ctx.setLineWidth(max(2.0, 2.4 * s))
+                ctx.strokeEllipse(in: circleRect)
+            }
+
+            let textColor = item.done
+                ? CGColor(red: 0.24, green: 0.26, blue: 0.30, alpha: 0.82)
+                : CGColor(red: 0.11, green: 0.12, blue: 0.15, alpha: 1)
+            drawCoreText(
+                item.text,
+                in: ctx,
+                at: CGPoint(x: contentX + checkR * 2 + round(20 * s), y: rowY),
+                size: bodySize,
+                weight: item.done ? .regular : .medium,
+                color: textColor
+            )
+            rowY += rowStep
+        }
+
+        // Calm soft-tinted note summary card at bottom (with subtle blinking insertion caret for live delta/dirty-rect tests)
+        let latestLine = prompts.last ?? (en ? "Check the forecast before heading out." : "出发前确认天气预报，资料已整理在桌面。")
+        let cardH = round((isWideShort ? 78 : 96) * s)
+        let cardY = min(rowY + round((isWideShort ? 12 : 24) * s), winRect.maxY - cardH - round(26 * s))
+        var caretDirtyRect = CGRect(x: contentX, y: max(winRect.minY, cardY), width: round(32 * s), height: round(48 * s))
+
+        if cardY > divY + round(60 * s) && cardY + cardH <= winRect.maxY - round(16 * s) {
+            let cardRect = CGRect(x: contentX, y: cardY, width: contentW, height: cardH)
+            let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 16 * s, cornerHeight: 16 * s, transform: nil)
+            ctx.setFillColor(CGColor(red: 0.945, green: 0.968, blue: 1.0, alpha: 1))
+            ctx.addPath(cardPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 0.14))
+            ctx.setLineWidth(max(1, 1.5 * s))
+            ctx.addPath(cardPath)
+            ctx.strokePath()
+
+            let cardTextSize = round((isWideShort ? 21 : 23) * s)
+            let textX = cardRect.minX + round(24 * s)
+            let textY = cardRect.minY + round((cardH - cardTextSize * 1.25) * 0.5)
+            drawCoreText(
+                latestLine,
+                in: ctx,
+                at: CGPoint(x: textX, y: textY),
+                size: cardTextSize,
+                weight: .regular,
+                color: CGColor(red: 0.16, green: 0.24, blue: 0.38, alpha: 0.92)
+            )
+
+            let lineW = min(contentW - round(56 * s), measureCoreTextWidth(latestLine, size: cardTextSize, weight: .regular))
+            let caretX = textX + lineW + round(6 * s)
+            let caretH = round(cardTextSize * 1.18)
+            let caretY = cardRect.minY + round((cardH - caretH) * 0.5)
+            caretDirtyRect = CGRect(x: caretX - round(6 * s), y: caretY - round(6 * s), width: round(16 * s), height: caretH + round(12 * s))
+
+            if tick % 2 == 1 {
+                ctx.setFillColor(CGColor(red: 0.0, green: 0.48, blue: 1.0, alpha: 0.92))
+                ctx.addPath(CGPath(roundedRect: CGRect(x: caretX, y: caretY, width: max(2.5, 3.2 * s), height: caretH), cornerWidth: 1.5 * s, cornerHeight: 1.5 * s, transform: nil))
+                ctx.fillPath()
+            }
+        }
+
+        ctx.restoreGState()
+
+        // Crisp subtle 1px window border
+        if !isWindow {
+            ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.08))
+            ctx.setLineWidth(max(1, 1.4 * s))
+            ctx.addPath(winPath)
+            ctx.strokePath()
+        }
+
+        return caretDirtyRect
+    }
+
+    private static func drawMacDock(
+        in ctx: CGContext,
+        w: CGFloat,
+        h: CGFloat,
+        dockH: CGFloat,
+        bottomGap: CGFloat,
+        s: CGFloat,
+        isPortrait: Bool
+    ) {
+        let iconCount = isPortrait ? 5 : 7
+        let iconSize = round(dockH * 0.68)
+        let iconGap = round(iconSize * 0.26)
+        let padX = round(iconSize * 0.34)
+        let dockW = CGFloat(iconCount) * iconSize + CGFloat(iconCount - 1) * iconGap + padX * 2
+        let dockRect = CGRect(x: round((w - dockW) * 0.5), y: h - bottomGap - dockH, width: dockW, height: dockH)
+        let dockRadius = round(dockH * 0.30)
+        let dockPath = CGPath(roundedRect: dockRect, cornerWidth: dockRadius, cornerHeight: dockRadius, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -8 * s),
+            blur: 24 * s,
+            color: CGColor(red: 0.08, green: 0.14, blue: 0.24, alpha: 0.12)
+        )
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.64))
+        ctx.addPath(dockPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.84))
+        ctx.setLineWidth(max(1.2, 1.5 * s))
+        ctx.addPath(dockPath)
+        ctx.strokePath()
+
+        let iconY = dockRect.minY + round((dockH - iconSize) * 0.44)
+        let iconKinds: [Int] = isPortrait ? [0, 1, 2, 3, 4] : [0, 1, 2, 3, 4, 5, 6]
+
+        for (idx, kind) in iconKinds.enumerated() {
+            let iconX = dockRect.minX + padX + CGFloat(idx) * (iconSize + iconGap)
+            let rect = CGRect(x: iconX, y: iconY, width: iconSize, height: iconSize)
+            drawDockIcon(kind: kind, in: ctx, rect: rect, s: s)
+
+            // Active indicator dot under Notes (kind == 2)
+            if kind == 2 {
+                let dotR = max(2.2, 2.8 * s)
+                ctx.setFillColor(CGColor(red: 0.16, green: 0.18, blue: 0.22, alpha: 0.72))
+                ctx.fillEllipse(in: CGRect(x: rect.midX - dotR, y: dockRect.maxY - round(8 * s) - dotR, width: dotR * 2, height: dotR * 2))
+            }
+        }
+    }
+
+    private static func drawDockIcon(kind: Int, in ctx: CGContext, rect: CGRect, s: CGFloat) {
+        let r = round(rect.width * 0.23)
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.clip()
+
+        switch kind {
+        case 0: // Finder
+            ctx.setFillColor(CGColor(red: 0.22, green: 0.61, blue: 0.99, alpha: 1))
+            ctx.fill(rect)
+            ctx.setFillColor(CGColor(red: 0.44, green: 0.76, blue: 1.0, alpha: 1))
+            ctx.fill(CGRect(x: rect.midX, y: rect.minY, width: rect.width * 0.5, height: rect.height))
+            ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.94))
+            ctx.setLineWidth(max(1.8, 2.2 * s))
+            ctx.setLineCap(.round)
+            ctx.beginPath()
+            ctx.addArc(center: CGPoint(x: rect.midX, y: rect.midY - rect.height * 0.04), radius: rect.width * 0.26, startAngle: 0.22 * .pi, endAngle: 0.78 * .pi, clockwise: false)
+            ctx.strokePath()
+        case 1: // Safari
+            ctx.setFillColor(CGColor(red: 0.98, green: 0.99, blue: 1.0, alpha: 1))
+            ctx.fill(rect)
+            let dial = rect.insetBy(dx: rect.width * 0.12, dy: rect.height * 0.12)
+            ctx.setFillColor(CGColor(red: 0.11, green: 0.56, blue: 0.98, alpha: 1))
+            ctx.fillEllipse(in: dial)
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.34, blue: 0.30, alpha: 1))
+            let needle = CGMutablePath()
+            needle.move(to: CGPoint(x: rect.midX + rect.width * 0.18, y: rect.midY - rect.height * 0.18))
+            needle.addLine(to: CGPoint(x: rect.midX - rect.width * 0.05, y: rect.midY - rect.height * 0.05))
+            needle.addLine(to: CGPoint(x: rect.midX + rect.width * 0.05, y: rect.midY + rect.height * 0.05))
+            needle.closeSubpath()
+            ctx.addPath(needle)
+            ctx.fillPath()
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.96))
+            let needle2 = CGMutablePath()
+            needle2.move(to: CGPoint(x: rect.midX - rect.width * 0.18, y: rect.midY + rect.height * 0.18))
+            needle2.addLine(to: CGPoint(x: rect.midX - rect.width * 0.05, y: rect.midY - rect.height * 0.05))
+            needle2.addLine(to: CGPoint(x: rect.midX + rect.width * 0.05, y: rect.midY + rect.height * 0.05))
+            needle2.closeSubpath()
+            ctx.addPath(needle2)
+            ctx.fillPath()
+        case 2: // Notes
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(rect)
+            ctx.setFillColor(CGColor(red: 1.0, green: 0.79, blue: 0.18, alpha: 1))
+            ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * 0.30))
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.87, blue: 0.90, alpha: 1))
+            for row in 0..<3 {
+                let y = rect.minY + rect.height * (0.48 + CGFloat(row) * 0.16)
+                ctx.fill(CGRect(x: rect.minX + rect.width * 0.16, y: y, width: rect.width * 0.68, height: max(1.2, 1.5 * s)))
+            }
+        case 3: // Photos
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(rect)
+            let petalColors: [CGColor] = [
+                CGColor(red: 1.00, green: 0.38, blue: 0.35, alpha: 0.85),
+                CGColor(red: 1.00, green: 0.68, blue: 0.20, alpha: 0.85),
+                CGColor(red: 0.98, green: 0.86, blue: 0.22, alpha: 0.85),
+                CGColor(red: 0.26, green: 0.80, blue: 0.44, alpha: 0.85),
+                CGColor(red: 0.20, green: 0.62, blue: 0.98, alpha: 0.85),
+                CGColor(red: 0.62, green: 0.42, blue: 0.96, alpha: 0.85)
+            ]
+            let pr = rect.width * 0.155
+            let ringR = rect.width * 0.19
+            for (i, c) in petalColors.enumerated() {
+                let angle = CGFloat(i) * (.pi / 3.0) - .pi / 2.0
+                let px = rect.midX + cos(angle) * ringR
+                let py = rect.midY + sin(angle) * ringR
+                ctx.setFillColor(c)
+                ctx.fillEllipse(in: CGRect(x: px - pr, y: py - pr, width: pr * 2, height: pr * 2))
+            }
+        case 4: // Messages
+            ctx.setFillColor(CGColor(red: 0.20, green: 0.78, blue: 0.35, alpha: 1))
+            ctx.fill(rect)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.96))
+            let bubble = rect.insetBy(dx: rect.width * 0.20, dy: rect.height * 0.24)
+            ctx.fillEllipse(in: bubble)
+        case 5: // Calendar
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(rect)
+            ctx.setFillColor(CGColor(red: 0.98, green: 0.27, blue: 0.24, alpha: 1))
+            ctx.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height * 0.30))
+            let daySize = round(rect.height * 0.40)
+            let dayW = measureCoreTextWidth("20", size: daySize, weight: .semibold)
+            drawCoreText("20", in: ctx, at: CGPoint(x: rect.midX - dayW * 0.5, y: rect.minY + rect.height * 0.38), size: daySize, weight: .semibold, color: CGColor(red: 0.14, green: 0.15, blue: 0.18, alpha: 1))
+        default: // Settings
+            ctx.setFillColor(CGColor(red: 0.84, green: 0.86, blue: 0.89, alpha: 1))
+            ctx.fill(rect)
+            let gear = rect.insetBy(dx: rect.width * 0.22, dy: rect.height * 0.22)
+            ctx.setStrokeColor(CGColor(red: 0.34, green: 0.37, blue: 0.42, alpha: 1))
+            ctx.setLineWidth(max(3, rect.width * 0.11))
+            ctx.strokeEllipse(in: gear)
+        }
+
+        ctx.restoreGState()
+        ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.08))
+        ctx.setLineWidth(max(0.8, 1.0 * s))
+        ctx.addPath(path)
+        ctx.strokePath()
+    }
+
+    private static func drawMacPointer(in ctx: CGContext, x cx: CGFloat, y cy: CGFloat, s: CGFloat) {
+        let k = max(0.85, min(1.25, s))
+        let pointer = CGMutablePath()
+        pointer.move(to: CGPoint(x: cx, y: cy))
+        pointer.addLine(to: CGPoint(x: cx, y: cy + 32 * k))
+        pointer.addLine(to: CGPoint(x: cx + 9 * k, y: cy + 24 * k))
+        pointer.addLine(to: CGPoint(x: cx + 16 * k, y: cy + 36 * k))
+        pointer.addLine(to: CGPoint(x: cx + 21 * k, y: cy + 33 * k))
+        pointer.addLine(to: CGPoint(x: cx + 14 * k, y: cy + 21 * k))
+        pointer.addLine(to: CGPoint(x: cx + 24 * k, y: cy + 21 * k))
+        pointer.closeSubpath()
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -2 * k), blur: 5 * k, color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.22))
+        ctx.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 1))
+        ctx.addPath(pointer)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.96))
+        ctx.setLineWidth(2.6 * k)
+        ctx.addPath(pointer)
+        ctx.strokePath()
+    }
+
+    private static func measureCoreTextWidth(_ text: String, size: CGFloat, weight: NSFont.Weight, mono: Bool = false) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let ctFont: CTFont
+        if mono {
+            ctFont = CTFontCreateWithName("Menlo-Regular" as CFString, size, nil)
+        } else {
+            let uiType: CTFontUIFontType = (weight == .semibold || weight == .medium) ? .emphasizedSystem : .system
+            ctFont = CTFontCreateUIFontForLanguage(uiType, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+        }
+        let attrs: [CFString: Any] = [kCTFontAttributeName: ctFont]
+        let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
+        let line = CTLineCreateWithAttributedString(attrStr)
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
     }
 
     private static func drawCoreText(
