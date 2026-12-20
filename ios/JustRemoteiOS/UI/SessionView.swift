@@ -13,7 +13,6 @@ struct SessionView: View {
     @State private var canvasTouchSignal: Int = 0
     @State private var showingTelemetryHUD = false
     @State private var showingControlSheet = false
-    @State private var showingCapsuleCustomizer = false
     @State private var showingDirectFileImporter = false
     @State private var showingDirectBiometricSetup = false
     @State private var didApplyDebugLaunchFlags = false
@@ -77,7 +76,6 @@ struct SessionView: View {
                             keyboardOcclusionHeight: isHoverActive ? 0 : keyboardHeight,
                             allowHardwareKeyboardFocus: !isNativeKeyboardActive
                                 && !showingControlSheet
-                                && !showingCapsuleCustomizer
                                 && !showingDirectBiometricSetup,
                             onCanvasInteraction: {
                                 if showingTelemetryHUD {
@@ -143,10 +141,6 @@ struct SessionView: View {
                     isVoiceListening: voiceDictation.isListening,
                     onExecuteAction: { action in
                         handleCapsuleAction(action)
-                    },
-                    onOpenCapsuleCustomizer: {
-                        showingTelemetryHUD = false
-                        showingCapsuleCustomizer = true
                     }
                 )
             }
@@ -243,21 +237,6 @@ struct SessionView: View {
                 hostStore: hostStore
             )
             .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showingCapsuleCustomizer) {
-            NavigationStack {
-                CustomizeCapsuleView(hostStore: hostStore)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button(L10n.tr("完成", "Done", language: lang)) {
-                                showingCapsuleCustomizer = false
-                            }
-                            .fontWeight(.semibold)
-                        }
-                    }
-            }
-            .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
         .fileImporter(

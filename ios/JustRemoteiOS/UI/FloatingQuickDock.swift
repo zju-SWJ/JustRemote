@@ -18,7 +18,6 @@ struct UnifiedFloatingPill: View {
     var keyboardHeight: CGFloat = 0
     var isVoiceListening: Bool = false
     let onExecuteAction: (CapsuleActionID) -> Void
-    let onOpenCapsuleCustomizer: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
@@ -158,7 +157,6 @@ struct UnifiedFloatingPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.tr("展开控制条", "Show Controls", language: lang))
-        .contextMenu { capsuleContextMenu }
 
         return Group {
             if isVertical {
@@ -241,7 +239,7 @@ struct UnifiedFloatingPill: View {
             capsuleActionButton(action, compact: false, isVertical: anchor != .top)
         }
 
-        // Fixed collapse button (`×`) + long-press quick menu
+        // Fixed collapse button (`×`)
         Button {
             HapticFeedback.selection()
             showingTelemetryHUD = false
@@ -255,39 +253,6 @@ struct UnifiedFloatingPill: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.tr("收起控制条", "Hide Controls", language: lang))
-        .contextMenu { capsuleContextMenu }
-    }
-
-    @ViewBuilder
-    private var capsuleContextMenu: some View {
-        Button {
-            HapticFeedback.selection()
-            showingTelemetryHUD.toggle()
-        } label: {
-            Label(
-                showingTelemetryHUD
-                    ? L10n.tr("隐藏性能详情", "Hide Performance Details", language: lang)
-                    : L10n.tr("连接状态与性能详情", "Connection & Performance", language: lang),
-                systemImage: "waveform.path.ecg"
-            )
-        }
-
-        Button {
-            HapticFeedback.light()
-            showingTelemetryHUD = false
-            isExpanded = false
-            onOpenCapsuleCustomizer()
-        } label: {
-            Label(L10n.tr("自定义边缘胶囊", "Customize Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
-        }
-
-        Button {
-            HapticFeedback.selection()
-            anchor = .trailing
-            normalizedRatio = 0.5
-        } label: {
-            Label(L10n.tr("重置边缘位置", "Reset Edge Position", language: lang), systemImage: "arrow.counterclockwise")
-        }
     }
 
     // MARK: - Dynamic Capsule Action Button Rendering

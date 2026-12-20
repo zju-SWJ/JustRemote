@@ -281,6 +281,20 @@ struct ControlCenterSheet: View {
                     .foregroundStyle(.primary)
             }
 
+            NavigationLink {
+                ConnectionStatusView(client: client, language: lang)
+            } label: {
+                LabeledContent {
+                    Text(verbatim: connectionSummaryText)
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                } label: {
+                    Label(L10n.tr("连接状态", "Connection", language: lang), systemImage: "waveform.path.ecg")
+                        .foregroundStyle(.primary)
+                }
+            }
+
             Picker(L10n.tr("语言", "Language", language: lang), selection: $hostStore.preferences.language) {
                 ForEach(AppLanguage.allCases) { option in
                     Text(option.displayName(in: lang)).tag(option)
@@ -288,6 +302,24 @@ struct ControlCenterSheet: View {
             }
             .pickerStyle(.menu)
         }
+    }
+
+    private var connectionSummaryText: String {
+        let path: String = {
+            if let st = client.stats {
+                if st.transport == "tailscale" {
+                    return st.tailscaleRelay == "derp"
+                        ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: lang)
+                        : L10n.tr("Tailscale", "Tailscale", language: lang)
+                }
+                return L10n.tr("局域网", "LAN", language: lang)
+            }
+            return client.activeTransport?.displayName ?? L10n.tr("已连接", "Connected", language: lang)
+        }()
+        if let rtt = client.rttMs {
+            return "\(path) · \(rtt) ms"
+        }
+        return path
     }
 
     // MARK: - Disconnect
@@ -307,6 +339,86 @@ struct ControlCenterSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Apple-Native Connection Status Detail View (`连接状态`)
+
+private struct ConnectionStatusView: View {
+    @ObservedObject var client: RemoteClient
+    let language: AppLanguage
+
+    private var transportText: String {
+        if let st = client.stats {
+            if st.transport == "tailscale" {
+                return st.tailscaleRelay == "derp"
+                    ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: language)
+                    : L10n.tr("Tailscale 直连", "Tailscale Direct", language: language)
+            }
+            return L10n.tr("局域网直连", "LAN Direct", language: language)
+        }
+        return client.activeTransport?.displayName ?? "—"
+    }
+
+    private var codecText: String {
+        if let codec = client.stats?.codec {
+            switch codec {
+            case "videotoolbox-hevc": return "HEVC"
+            case "videotoolbox-h264": return "H.264"
+            case "dirty-rect-jpeg": return "JPEG"
+            default: return codec
+            }
+        }
+        return "—"
+    }
+
+    private var fpsText: String {
+        guard let fps = client.stats?.fps ?? client.clientFps else { return "—" }
+        return String(format: "%.1f fps", fps)
+    }
+
+    private var rttText: String {
+        guard let rtt = client.rttMs else { return "—" }
+        return "\(rtt) ms"
+    }
+
+    private var bitrateText: String {
+        guard let kbps = client.stats?.bitrateKbps else { return "—" }
+        if kbps >= 1000 {
+            return String(format: "%.1f Mbps", Double(kbps) / 1000.0)
+        }
+        return "\(kbps) Kbps"
+    }
+
+    private func msText(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return String(format: "%.1f ms", value)
+    }
+
+    var body: some View {
+        List {
+            Section {
+                LabeledContent(L10n.tr("连接方式", "Transport", language: language), value: transportText)
+                LabeledContent(
+                    L10n.tr("加密", "Encryption", language: language),
+                    value: client.isEncrypted ? "AES-256-GCM" : "—"
+                )
+                LabeledContent(L10n.tr("编码", "Codec", language: language), value: codecText)
+            }
+
+            Section {
+                LabeledContent(L10n.tr("帧率", "Frame Rate", language: language), value: fpsText)
+                LabeledContent(L10n.tr("延迟", "Latency", language: language), value: rttText)
+                LabeledContent(L10n.tr("码率", "Bitrate", language: language), value: bitrateText)
+                LabeledContent(L10n.tr("Mac 编码", "Mac Encode", language: language), value: msText(client.stats?.encodeMs))
+                LabeledContent(L10n.tr("iOS 解码", "iOS Decode", language: language), value: msText(client.clientDecodeMs))
+                LabeledContent(L10n.tr("补清耗时", "Crisp Patch", language: language), value: msText(client.stats?.crispMs))
+            }
+            .monospacedDigit()
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(L10n.tr("连接状态", "Connection", language: language))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
