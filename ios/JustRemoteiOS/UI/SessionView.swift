@@ -65,9 +65,7 @@ struct SessionView: View {
 
             // Main layout: SINGLE persistent RemoteCanvasContainer (never torn down across iPhone Duo fold/unfold!)
             GeometryReader { geo in
-                let topHeight = isHoverActive
-                    ? geo.size.height * 0.5
-                    : max(geo.size.height - keyboardHeight, 120)
+                let topHeight = isHoverActive ? geo.size.height * 0.5 : geo.size.height
 
                 VStack(spacing: 0) {
                     ZStack {
@@ -76,6 +74,7 @@ struct SessionView: View {
                             hostStore: hostStore,
                             zoomController: zoomController,
                             isHoverMode: isHoverActive,
+                            keyboardOcclusionHeight: isHoverActive ? 0 : keyboardHeight,
                             allowHardwareKeyboardFocus: !isNativeKeyboardActive
                                 && !showingControlSheet
                                 && !showingCapsuleCustomizer
@@ -127,12 +126,8 @@ struct SessionView: View {
                             }
                         )
                         .frame(width: geo.size.width, height: geo.size.height - topHeight)
-                    } else if keyboardHeight > 0 {
-                        Color.black
-                            .frame(width: geo.size.width, height: keyboardHeight)
                     }
                 }
-                .animation(.snappy(duration: 0.25), value: keyboardHeight)
             }
             .ignoresSafeArea(.all)
 

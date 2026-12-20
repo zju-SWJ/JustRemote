@@ -56,6 +56,7 @@ struct RemoteCanvasContainer: UIViewControllerRepresentable {
     @ObservedObject var hostStore: HostStore
     @ObservedObject var zoomController: RemoteCanvasZoomController
     var isHoverMode: Bool
+    var keyboardOcclusionHeight: CGFloat = 0
     var allowHardwareKeyboardFocus: Bool = true
     var onCanvasInteraction: (() -> Void)? = nil
     var onToggleKeyboard: (() -> Void)? = nil
@@ -67,6 +68,7 @@ struct RemoteCanvasContainer: UIViewControllerRepresentable {
         vc.onCanvasInteraction = onCanvasInteraction
         vc.onToggleKeyboard = onToggleKeyboard
         vc.syncPreferences(hostStore.preferences)
+        vc.syncKeyboardOcclusionHeight(keyboardOcclusionHeight)
         return vc
     }
 
@@ -76,6 +78,7 @@ struct RemoteCanvasContainer: UIViewControllerRepresentable {
         uiViewController.onCanvasInteraction = onCanvasInteraction
         uiViewController.onToggleKeyboard = onToggleKeyboard
         uiViewController.syncPreferences(hostStore.preferences)
+        uiViewController.syncKeyboardOcclusionHeight(keyboardOcclusionHeight)
         uiViewController.updateVideoDimensions(client.videoDimensions)
         uiViewController.syncImageLayers()
         uiViewController.syncPictureInPictureState(isConnected: client.connectionState.isConnected)
@@ -205,6 +208,10 @@ final class RemoteCanvasViewController: UIViewController {
 
     func syncPreferences(_ prefs: UserPreferences) {
         surfaceView.syncPreferences(prefs)
+    }
+
+    func syncKeyboardOcclusionHeight(_ height: CGFloat) {
+        surfaceView.setKeyboardOcclusionHeight(height)
     }
 
     func updateVideoDimensions(_ dims: CGSize) {
@@ -808,6 +815,8 @@ private final class RemoteCanvasSurfaceView: UIView {
     private var videoDimensions: CGSize = CGSize(width: 1920, height: 1200)
     private var zoomScale: CGFloat = 1.0
     private var panOffset: CGPoint = .zero
+    private var keyboardOcclusionHeight: CGFloat = 0
+    private var preKeyboardPanOffset: CGPoint?
     private var lastLayoutBoundsSize: CGSize = .zero
     private var lastLayoutVideoDimensions: CGSize = .zero
     private var currentCursorShape: CursorShape = .arrow
@@ -1350,7 +1359,58 @@ private final class RemoteCanvasSurfaceView: UIView {
         let base = fittedBaseRect()
         let scaledW = base.width * zoomScale
         let scaledH = base.height * zoomScale
-        return (scaledW > bounds.width + 1.0) || (scaledH > bounds.height + 1.0)
+        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
+        let naturalBottom = (bounds.height + scaledH) * 0.5
+        return (scaledW > bounds.width + 1.0)
+            || (scaledH > visibleHeight + 1.0)
+            || (naturalBottom > visibleHeight + 1.0)
+    }
+
+    func setKeyboardOcclusionHeight(_ rawHeight: CGFloat) {
+        let nextHeight = max(0, rawHeight)
+        guard abs(nextHeight - keyboardOcclusionHeight) > 0.5 else { return }
+
+        let wasOpen = keyboardOcclusionHeight > 1.0
+        let isNowOpen = nextHeight > 1.0
+        keyboardOcclusionHeight = nextHeight
+
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        if !wasOpen && isNowOpen {
+            preKeyboardPanOffset = panOffset
+            nudgePanToRevealCursorAboveKeyboard(animated: true)
+        } else if wasOpen && isNowOpen {
+            nudgePanToRevealCursorAboveKeyboard(animated: true)
+        } else if wasOpen && !isNowOpen {
+            let targetPan = preKeyboardPanOffset ?? panOffset
+            preKeyboardPanOffset = nil
+            panOffset = clampedPan(targetPan, forScale: zoomScale)
+            layoutContentLayer(animated: true)
+            scheduleViewportReport(immediate: false)
+        }
+    }
+
+    private func nudgePanToRevealCursorAboveKeyboard(animated: Bool) {
+        let base = fittedBaseRect()
+        let scaledH = base.height * zoomScale
+        guard scaledH > 0 else { return }
+
+        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
+        let bottomPadding: CGFloat = min(64, max(visibleHeight * 0.35, 24))
+        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
+        let cursorScreenY = originY + CGFloat(lastCursorState.y) * scaledH
+
+        var nextPan = panOffset
+        if cursorScreenY > visibleHeight - bottomPadding {
+            nextPan.y += (visibleHeight - bottomPadding) - cursorScreenY
+        }
+
+        let clamped = clampedPan(nextPan, forScale: zoomScale)
+        if abs(clamped.x - panOffset.x) > 0.25 || abs(clamped.y - panOffset.y) > 0.25 {
+            panOffset = clamped
+            layoutContentLayer(animated: animated)
+        }
+        scheduleViewportReport(immediate: false)
     }
 
     private func spawnClickRipple(nx: Double, ny: Double, isRightClick: Bool) {
@@ -1429,10 +1489,14 @@ private final class RemoteCanvasSurfaceView: UIView {
         let scaledW = base.width * scale
         let scaledH = base.height * scale
         let maxX = max(0, (scaledW - bounds.width) * 0.5)
-        let maxY = max(0, (scaledH - bounds.height) * 0.5)
+        let naturalBottom = (bounds.height + scaledH) * 0.5
+        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
+        let maxUpwardShift = max(0, naturalBottom - visibleHeight)
+        let maxYPositive = max(0, (scaledH - bounds.height) * 0.5)
+        let minYNegative = -max(maxYPositive, maxUpwardShift)
         return CGPoint(
             x: min(max(proposed.x, -maxX), maxX),
-            y: min(max(proposed.y, -maxY), maxY)
+            y: min(max(proposed.y, minYNegative), maxYPositive)
         )
     }
 
@@ -1540,10 +1604,15 @@ private final class RemoteCanvasSurfaceView: UIView {
         let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
         let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
 
+        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
+        let naturalBottom = (bounds.height + scaledH) * 0.5
         let cursorInViewX = originX + normalizedCursor.x * scaledW
         let cursorInViewY = originY + normalizedCursor.y * scaledH
         let marginX = min(max(bounds.width * 0.12, 36), 92)
-        let marginY = min(max(bounds.height * 0.12, 32), 84)
+        let topMarginY = min(max(visibleHeight * 0.12, 24), 84)
+        let bottomMarginY: CGFloat = keyboardOcclusionHeight > 1.0
+            ? min(64, max(visibleHeight * 0.35, 24))
+            : topMarginY
 
         var nextPan = panOffset
         if scaledW > bounds.width + 1.0 {
@@ -1553,11 +1622,11 @@ private final class RemoteCanvasSurfaceView: UIView {
                 nextPan.x -= (cursorInViewX - (bounds.width - marginX))
             }
         }
-        if scaledH > bounds.height + 1.0 {
-            if cursorInViewY < marginY {
-                nextPan.y += (marginY - cursorInViewY)
-            } else if cursorInViewY > bounds.height - marginY {
-                nextPan.y -= (cursorInViewY - (bounds.height - marginY))
+        if scaledH > visibleHeight + 1.0 || naturalBottom > visibleHeight + 1.0 {
+            if cursorInViewY < topMarginY {
+                nextPan.y += (topMarginY - cursorInViewY)
+            } else if cursorInViewY > visibleHeight - bottomMarginY {
+                nextPan.y -= (cursorInViewY - (visibleHeight - bottomMarginY))
             }
         }
 
@@ -1575,13 +1644,14 @@ private final class RemoteCanvasSurfaceView: UIView {
         let scaledH = base.height * zoomScale
         guard scaledW > 0, scaledH > 0 else { return .full }
 
+        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
         let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
         let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
 
         let visLeft = max(0.0, Double((0 - originX) / scaledW))
         let visTop = max(0.0, Double((0 - originY) / scaledH))
         let visRight = min(1.0, Double((bounds.width - originX) / scaledW))
-        let visBottom = min(1.0, Double((bounds.height - originY) / scaledH))
+        let visBottom = min(1.0, Double((visibleHeight - originY) / scaledH))
 
         let dpr = Double(window?.screen.scale ?? 3.0)
         return ViewportRect(
@@ -1590,7 +1660,7 @@ private final class RemoteCanvasSurfaceView: UIView {
             w: max(0.05, visRight - visLeft),
             h: max(0.05, visBottom - visTop),
             cssW: Double(bounds.width),
-            cssH: Double(bounds.height),
+            cssH: Double(visibleHeight),
             dpr: dpr,
             zoom: Double(zoomScale)
         ).clamped()
