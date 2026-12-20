@@ -161,7 +161,12 @@ public final class RemoteClient: ObservableObject {
     @Published public private(set) var isAudioSessionReadyForPiP: Bool = false
     @Published public private(set) var isAdaptingDisplay: Bool = false
     @Published public private(set) var adaptingDisplayReason: DisplayAdaptationReason = .initialConnect
-    @Published public var isObserveOnly: Bool = false
+    @Published public var isObserveOnly: Bool = false {
+        willSet {
+            // Release a locked drag before the observe-only input guard takes effect.
+            if newValue != isObserveOnly { cancelTrackpadInput?() }
+        }
+    }
     @Published public private(set) var fileTransferProgress: Double?
 
     /// True if the currently active Mac host has a Face ID / Touch ID gated unlock password in Keychain.
@@ -191,8 +196,9 @@ public final class RemoteClient: ObservableObject {
     public var onRequiresDisplayLayerFlush: (() -> Void)?
     /// Visual click ripple callback `(normalizedX, normalizedY, isRightClick)`.
     public var onVisualRipple: ((Double, Double, Bool) -> Void)?
-    /// Local canvas pinch callback `(scaleDelta, centerInView)`.
-    public var onCanvasPinch: ((Double, CGPoint) -> Void)?
+    /// Local canvas pinch. A nil center uses the Mac cursor for indirect input.
+    public var onCanvasPinch: ((Double, CGPoint?) -> Void)?
+    var cancelTrackpadInput: (() -> Void)?
     /// Invoked on a clean 3-finger tap anywhere on canvas to toggle the native keyboard.
     public var onToggleKeyboard: (() -> Void)?
     /// Delivered on MainActor strictly after `AVAudioSession` `.playback` (`.moviePlayback`, no `.mixWithOthers`)
@@ -754,6 +760,7 @@ public final class RemoteClient: ObservableObject {
     // MARK: - Protocol Control Actions
 
     public func selectTarget(_ target: ActiveTarget) {
+        cancelTrackpadInput?()
         activeTarget = target
         hasConfirmedVideoFrame = false
         latestCrispTile = nil
@@ -1056,15 +1063,11 @@ public final class RemoteClient: ObservableObject {
 
     /// Convenience bridge: dispatches any `GestureAction` emitted by `MacGestureEngine`.
     public func dispatchGestureAction(_ action: GestureAction) {
-        if isObserveOnly {
-            // In Observe-Only mode, still allow local canvas pinch-to-zoom for reading,
-            // while blocking all remote cursor/click/scroll/action inputs.
-            if case .canvasPinch(let scaleDelta, let center) = action {
-                onCanvasPinch?(scaleDelta, center)
-            }
-            return
-        }
         switch action {
+        case .canvasPinch(let scaleDelta, let center):
+            onCanvasPinch?(scaleDelta, center)
+        case _ where isObserveOnly:
+            return
         case .mouseMove(let nx, let ny):
             sendMouseMove(nx: nx, ny: ny)
         case .mouseDown(let nx, let ny, let button):
@@ -1079,8 +1082,6 @@ public final class RemoteClient: ObservableObject {
             sendScroll(nx: nx, ny: ny, dx: dx, dy: dy, phase: phase, momentumPhase: momentumPhase)
         case .hostAction(let hostAction):
             sendAction(hostAction)
-        case .canvasPinch(let scaleDelta, let center):
-            onCanvasPinch?(scaleDelta, center)
         case .toggleKeyboard:
             onToggleKeyboard?()
         case .haptic(let style):
@@ -2047,6 +2048,7 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func tearDownSocket(clearState: Bool) {
+        cancelTrackpadInput?()
         connectTask?.cancel()
         connectTask = nil
         wsConnectTimeoutTask?.cancel()

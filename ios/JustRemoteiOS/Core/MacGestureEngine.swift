@@ -127,6 +127,7 @@ public final class MacGestureEngine {
         case singleFingerPending
         case singleFingerMoving
         case singleFingerDragging
+        case heldDrag(anchor: Int)
         case twoFingerPending
         case twoFingerScrolling
         case twoFingerPinching
@@ -166,11 +167,25 @@ public final class MacGestureEngine {
 
     // Two-finger inertial momentum state
     private var scrollVelocity: CGPoint = .zero
+    private var lastScrollTime: TimeInterval = 0
+    private static let scrollPause: TimeInterval = 0.10
     private var momentumActive: Bool = false
     private var momentumBegun: Bool = false
 
     public var isMomentumActive: Bool { momentumActive }
-    public var isDragging: Bool { mode == .singleFingerDragging || mode == .threeFingerDragging }
+    public var isDragging: Bool {
+        switch mode {
+        case .singleFingerDragging, .heldDrag, .threeFingerDragging: return true
+        default: return false
+        }
+    }
+
+    /// Starts a MacBook-style hold-to-drag gesture (hold one finger down, then slide with the same or a second finger).
+    public func beginHoldDrag() -> [GestureAction] {
+        guard mode == .singleFingerPending, let anchor = touches.keys.first else { return [] }
+        mode = .heldDrag(anchor: anchor)
+        return [.mouseDown(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.medium)]
+    }
 
     public init() {}
 
@@ -216,6 +231,12 @@ public final class MacGestureEngine {
         let count = touches.count
         peakTouchCount = max(peakTouchCount, count)
         let now = incoming.first?.timestamp ?? 0
+
+        if case .heldDrag = mode {
+            // Keep anchor drag active while user adds/lifts a second dragging finger.
+            lastCentroid = currentCentroid()
+            return actions
+        }
 
         if wasEmpty {
             gestureStartTime = now
@@ -334,6 +355,23 @@ public final class MacGestureEngine {
         case .singleFingerMoving, .singleFingerDragging:
             movePointer(delta: delta, location: centroid, dt: dt, actions: &actions)
 
+        case .heldDrag(let anchor):
+            // Drive the drag with the secondary finger when present (thumb-hold + index-slide), or the anchor itself.
+            let driver: TrackedTouch? = incoming
+                .compactMap { touches[$0.id] }
+                .first(where: { $0.id != anchor })
+                ?? touches.values.first(where: { $0.id != anchor })
+                ?? touches[anchor]
+            if let driver {
+                let d = CGPoint(
+                    x: driver.currentLocation.x - driver.previousLocation.x,
+                    y: driver.currentLocation.y - driver.previousLocation.y
+                )
+                if abs(d.x) > 0.01 || abs(d.y) > 0.01 {
+                    movePointer(delta: d, location: driver.currentLocation, dt: dt, actions: &actions)
+                }
+            }
+
         case .twoFingerPending:
             let span = currentTwoFingerSpan()
             let spanTotalDelta = abs(span - gestureStartSpan)
@@ -343,6 +381,7 @@ public final class MacGestureEngine {
             } else if totalDist > 10.0 && spanTotalDelta < totalDist * 0.65 {
                 mode = .twoFingerScrolling
                 let (sdx, sdy) = computeScrollDelta(delta)
+                lastScrollTime = latestTime
                 updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
                 actions.append(.scroll(
                     nx: cursor.x, ny: cursor.y,
@@ -371,8 +410,9 @@ public final class MacGestureEngine {
             }
             lastSpan = span
             let (sdx, sdy) = computeScrollDelta(delta)
-            updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
             if abs(sdx) > 0.01 || abs(sdy) > 0.01 {
+                lastScrollTime = latestTime
+                updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
                 actions.append(.scroll(
                     nx: cursor.x, ny: cursor.y,
                     dx: sdx, dy: sdy,
@@ -462,6 +502,23 @@ public final class MacGestureEngine {
             touches.removeValue(forKey: sample.id)
         }
 
+        if case .heldDrag(let anchor) = mode {
+            if touches[anchor] == nil || touches.isEmpty {
+                actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
+                actions.append(.haptic(.soft))
+                consecutiveTapCount = 0
+                if touches.isEmpty {
+                    resetGestureState()
+                } else {
+                    mode = .idle
+                    lastCentroid = currentCentroid()
+                }
+            } else {
+                lastCentroid = currentCentroid()
+            }
+            return actions
+        }
+
         // Wait until all fingers have lifted to finalize single-gesture state cleanly.
         guard touches.isEmpty else {
             lastCentroid = currentCentroid()
@@ -513,7 +570,7 @@ public final class MacGestureEngine {
                 phase: .ended, momentumPhase: .none
             ))
             let speed = hypot(scrollVelocity.x, scrollVelocity.y)
-            if speed >= 45.0 {
+            if speed >= 45.0 && (now - lastScrollTime) <= Self.scrollPause {
                 momentumActive = true
                 momentumBegun = false
             } else {
@@ -535,7 +592,7 @@ public final class MacGestureEngine {
                 actions.append(.haptic(.selection))
             }
 
-        case .threeFingerDragging:
+        case .threeFingerDragging, .heldDrag:
             actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
             actions.append(.haptic(.soft))
 
@@ -549,7 +606,7 @@ public final class MacGestureEngine {
 
     public func touchesCancelled(_ cancelled: [TouchSample]) -> [GestureAction] {
         var actions: [GestureAction] = []
-        if mode == .singleFingerDragging || mode == .threeFingerDragging {
+        if isDragging {
             actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
         } else if mode == .twoFingerScrolling {
             actions.append(.scroll(

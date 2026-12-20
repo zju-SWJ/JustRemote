@@ -9,12 +9,6 @@ struct DiscoveryView: View {
     @State private var showingManualSheet = false
     @State private var manualPrefillURL: String = ""
     @State private var manualPrefillName: String = ""
-    @State private var foldState = HingeFoldState()
-    @State private var showingManualDeskStage = false
-
-    private var isHolographicDeskActive: Bool {
-        foldState.isPartiallyOpen || showingManualDeskStage
-    }
 
     private var lang: AppLanguage { hostStore.preferences.language }
 
@@ -36,35 +30,7 @@ struct DiscoveryView: View {
     }
 
     var body: some View {
-        ZStack {
-            if isHolographicDeskActive {
-                HolographicDeskCompanionView(
-                    client: client,
-                    hostStore: hostStore,
-                    browser: browser,
-                    hardwareFoldState: foldState,
-                    isManualPresentation: showingManualDeskStage && !foldState.isPartiallyOpen,
-                    onTapSavedHost: { host, nearby in
-                        handleTapSavedHost(host, nearby: nearby)
-                    },
-                    onOpenQRScanner: {
-                        showingQRScanner = true
-                    },
-                    onOpenManualEntry: {
-                        manualPrefillURL = ""
-                        manualPrefillName = ""
-                        showingManualSheet = true
-                    },
-                    onDismissManual: {
-                        HapticFeedback.selection()
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                            showingManualDeskStage = false
-                        }
-                    }
-                )
-                .transition(.opacity)
-            } else {
-                NavigationStack {
+        NavigationStack {
             Group {
                 if isEmptyState {
                     ContentUnavailableView {
@@ -187,18 +153,8 @@ struct DiscoveryView: View {
                     .accessibilityLabel(L10n.tr("语言", "Language", language: lang))
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        HapticFeedback.selection()
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                            showingManualDeskStage = true
-                        }
-                    } label: {
-                        Image(systemName: "cube.transparent")
-                    }
-                    .accessibilityLabel(L10n.tr("桌面全息摆件", "3D Desk Companion", language: lang))
-
-                    if !isEmptyState {
+                if !isEmptyState {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button {
                                 HapticFeedback.light()
@@ -222,21 +178,6 @@ struct DiscoveryView: View {
                 }
             }
         }
-        .transition(.opacity)
-            }
-        }
-        .animation(.spring(response: 0.36, dampingFraction: 0.88), value: isHolographicDeskActive)
-        .background(
-            HingeFoldObserver { next in
-                if next != foldState {
-                    foldState = next
-                    if next.isPartiallyOpen {
-                        showingManualDeskStage = false
-                    }
-                }
-            }
-            .allowsHitTesting(false)
-        )
         .overlay(alignment: .bottom) {
             if let toast = client.lastToast {
                 HStack(spacing: 8) {

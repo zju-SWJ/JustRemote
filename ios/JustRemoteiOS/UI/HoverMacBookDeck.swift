@@ -2,7 +2,7 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
-// MARK: - Pure Apple MacBook Hover Deck (Bottom Half of Half-Folded iPhone Duo)
+// MARK: - Pure Apple MacBook Pro Hover Deck (Matte-Black OLED Touch Bar + Real 5-Row ANSI Keyboard + Force Touch Trackpad)
 
 struct HoverMacBookDeck: View {
     @ObservedObject var client: RemoteClient
@@ -10,7 +10,6 @@ struct HoverMacBookDeck: View {
     var isVoiceListening: Bool = false
     let onOpenNativeKeyboard: () -> Void
     let onToggleVoiceDictation: () -> Void
-    let onToggleTelemetryHUD: () -> Void
     let onOpenControlSheet: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -22,260 +21,260 @@ struct HoverMacBookDeck: View {
     private var lang: AppLanguage { hostStore.preferences.language }
     private var isKeyboardVisible: Bool { !hostStore.preferences.hoverKeyboardCollapsed }
 
-    private var deckBackground: Color {
-        isDark
-            ? Color(red: 0.067, green: 0.071, blue: 0.086)
-            : Color(red: 0.902, green: 0.910, blue: 0.929)
-    }
-
-    private var hingeColor: Color {
-        isDark
-            ? Color(red: 0.035, green: 0.038, blue: 0.048)
-            : Color(red: 0.855, green: 0.864, blue: 0.886)
-    }
-
-    private var trackpadStrokeColor: Color {
-        isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
+    private var deckBackground: LinearGradient {
+        let tones: [Double] = isDark ? [0.18, 0.28, 0.21, 0.16] : [0.70, 0.90, 0.81, 0.73]
+        return LinearGradient(
+            colors: tones.map { Color(red: $0, green: $0 + 0.01, blue: $0 + 0.025) },
+            startPoint: .topLeading, endPoint: .bottomTrailing
+        )
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            hingeStrip
+            // Subtle MacBook hinge crease shadow along the top edge
+            Rectangle()
+                .fill(.black.opacity(0.85))
+                .frame(height: 0.5)
+                .shadow(color: .black, radius: 1.5, y: 1)
+
             macBookBottomDeck
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(deckBackground)
     }
 
-    private var statusDotColor: Color {
-        switch client.connectionState {
-        case .connected: return .green
-        case .connecting, .reconnecting: return .orange
-        case .disconnected, .failed: return .red
-        }
-    }
+    // MARK: - Authentic MacBook Pro Matte-Black OLED Touch Bar (Physical `esc` + OLED Strip + Control Strip; `fn` -> F1–F12)
 
-    private var compactStatusLabel: String {
-        if !client.connectionState.isConnected {
-            return client.connectionState.statusLabel
-        }
-        if let rtt = client.rttMs {
-            return "\(rtt) ms"
-        }
-        return L10n.tr("已连接", "Connected", language: lang)
-    }
-
-    // MARK: - Whisper-Quiet Hinge Strip (Zero Floating Clutter on Top Mac Display!)
-
-    private var hingeStrip: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.08))
-                .frame(height: 0.5)
-
-            HStack(spacing: 8) {
-                // Status dot + RTT -> toggles quiet Telemetry HUD
-                Button {
-                    HapticFeedback.selection()
-                    onToggleTelemetryHUD()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(statusDotColor)
-                            .frame(width: 7, height: 7)
-                        Text(verbatim: compactStatusLabel)
-                            .font(.caption.weight(.medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(
-                        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                        in: Capsule()
-                    )
-                    .frame(minHeight: 36)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.tr("连接状态与性能详情", "Connection & Performance", language: lang))
-
-                // Native iOS keyboard / IME trigger
-                Button {
-                    HapticFeedback.light()
-                    onOpenNativeKeyboard()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "character.cursor.ibeam")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(L10n.tr("输入", "Text", language: lang))
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(
-                        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                        in: Capsule()
-                    )
-                    .frame(minHeight: 36)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                // Keyboard-free direct Voice-to-Text trigger
-                Button {
-                    onToggleVoiceDictation()
-                } label: {
-                    Image(systemName: "mic.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isVoiceListening ? Color.red : Color.secondary)
-                        .symbolEffect(.pulse, isActive: isVoiceListening)
-                        .frame(width: 34, height: 24)
-                        .background(
-                            isVoiceListening
-                                ? Color.red.opacity(0.16)
-                                : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
-                            in: Capsule()
-                        )
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isVoiceListening
-                                    ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
-                                    : L10n.tr("语音转文字", "Voice to Text", language: lang))
-
-                Spacer()
-
-                // 1-tap instant audio mute toggle (neutral when default-muted; accent when active)
-                Button {
-                    HapticFeedback.selection()
-                    client.toggleAudioMute()
-                } label: {
-                    Image(systemName: client.isAudioMuted ? "speaker.slash" : "speaker.wave.2.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(client.isAudioMuted ? Color.secondary : Color.accentColor)
-                        .frame(width: 34, height: 24)
-                        .background(
-                            isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                            in: Capsule()
-                        )
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(client.isAudioMuted
-                                    ? L10n.tr("取消静音", "Unmute Audio", language: lang)
-                                    : L10n.tr("静音", "Mute Audio", language: lang))
-
-                // MacBook Deck keyboard show/hide toggle (distinct from `输入` system IME trigger; persisted across folds & reconnects)
-                Button {
-                    HapticFeedback.selection()
-                    withAnimation(.snappy(duration: 0.24)) {
-                        hostStore.preferences.hoverKeyboardCollapsed.toggle()
-                    }
-                } label: {
-                    Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "rectangle.bottomhalf.inset.filled")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 24)
-                        .background(
-                            isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                            in: Capsule()
-                        )
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isKeyboardVisible
-                                    ? L10n.tr("隐藏键盘", "Hide Keyboard", language: lang)
-                                    : L10n.tr("显示键盘", "Show Keyboard", language: lang))
-
-                // More (`···` Control Center)
-                Button {
-                    HapticFeedback.light()
-                    onOpenControlSheet()
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 24)
-                        .background(
-                            isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),
-                            in: Capsule()
-                        )
-                        .frame(minWidth: 36, minHeight: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.tr("更多控制", "More Controls", language: lang))
+    private var touchBarStrip: some View {
+        HStack(spacing: 6) {
+            // Separated physical `esc` key aligned above Row 1's backtick (`~`), matching MacBook Pro Touch Bar geometry
+            MacKeycapButton(
+                title: "esc",
+                secondaryTopLabel: nil,
+                isActive: false,
+                isFunctionKey: true,
+                isSpaceKey: false,
+                compactFont: true
+            ) { _ in
+                HapticFeedback.light()
+                sendKeyWithSticky(key: "Escape", code: "Escape", extraModifiers: [])
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 1)
-            .background(hingeColor)
+            .frame(width: 44, height: 26)
+            .accessibilityLabel("Escape")
 
-            Rectangle()
-                .fill(isDark ? Color.black.opacity(0.75) : Color.black.opacity(0.10))
-                .frame(height: 0.75)
+            // Recessed matte-black OLED Touch Bar strip
+            Group {
+                if fnLayerActive {
+                    HStack(spacing: 2) {
+                        ForEach(1...12, id: \.self) { index in
+                            let keyName = "F\(index)"
+                            Button {
+                                HapticFeedback.light()
+                                sendKeyWithSticky(key: keyName, code: keyName, extraModifiers: [])
+                                fnLayerActive = false
+                            } label: {
+                                Text(verbatim: keyName)
+                                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .background(Color(white: 0.21), in: RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(3)
+                } else {
+                    HStack(spacing: 5) {
+                        // Left Touch Bar contextual actions: Native IME Text Input + Direct Voice-to-Text
+                        Button {
+                            HapticFeedback.light()
+                            onOpenNativeKeyboard()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "character.cursor.ibeam")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(L10n.tr("输入", "IME", language: lang))
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.94))
+                            .padding(.horizontal, 10)
+                            .frame(maxHeight: .infinity)
+                            .background(Color(white: 0.22), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("系统输入法", "System Keyboard", language: lang))
+
+                        Button {
+                            onToggleVoiceDictation()
+                        } label: {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(isVoiceListening ? Color.white : Color.white.opacity(0.92))
+                                .symbolEffect(.pulse, isActive: isVoiceListening)
+                                .frame(width: 34)
+                                .frame(maxHeight: .infinity)
+                                .background(
+                                    isVoiceListening ? Color.red.opacity(0.88) : Color(white: 0.22),
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isVoiceListening
+                                            ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
+                                            : L10n.tr("语音转文字", "Voice to Text", language: lang))
+
+                        Spacer(minLength: 4)
+
+                        // Right Control Strip divider (authentic macOS Touch Bar Control Strip)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(width: 0.5, height: 14)
+
+                        Button {
+                            HapticFeedback.selection()
+                            client.toggleAudioMute()
+                        } label: {
+                            Image(systemName: client.isAudioMuted ? "speaker.slash" : "speaker.wave.2.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(client.isAudioMuted ? Color.white.opacity(0.82) : Color.accentColor)
+                                .frame(width: 32)
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(client.isAudioMuted
+                                            ? L10n.tr("取消静音", "Unmute Audio", language: lang)
+                                            : L10n.tr("静音", "Mute Audio", language: lang))
+
+                        Button {
+                            HapticFeedback.selection()
+                            withAnimation(.snappy(duration: 0.24)) {
+                                hostStore.preferences.hoverKeyboardCollapsed.toggle()
+                            }
+                        } label: {
+                            Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "rectangle.bottomhalf.inset.filled")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .frame(width: 32)
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isKeyboardVisible
+                                            ? L10n.tr("隐藏键盘", "Hide Keyboard", language: lang)
+                                            : L10n.tr("显示键盘", "Show Keyboard", language: lang))
+
+                        Button {
+                            HapticFeedback.light()
+                            onOpenControlSheet()
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.86))
+                                .frame(width: 32)
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("设置", "Settings", language: lang))
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background {
+                let bar = RoundedRectangle(cornerRadius: 6, style: .continuous)
+                bar.fill(Color(white: 0.055).shadow(.inner(color: .black, radius: 1.5, y: 1)))
+                    .overlay(bar.strokeBorder(.black.opacity(0.88), lineWidth: 0.75))
+                    .shadow(color: .white.opacity(isDark ? 0.14 : 0.45), radius: 0.5, y: 0.7)
+            }
         }
+        .padding(.horizontal, 4.5)
+        .padding(.vertical, 3)
+        .background {
+            let recess = RoundedRectangle(cornerRadius: 9, style: .continuous)
+            recess.fill(Color(white: 0.065).shadow(.inner(color: .black, radius: 2, y: 1)))
+                .overlay(recess.strokeBorder(.black.opacity(0.85), lineWidth: 0.75))
+                .shadow(color: .white.opacity(isDark ? 0.16 : 0.48), radius: 0.5, y: 0.8)
+        }
+        .animation(.snappy(duration: 0.18), value: fnLayerActive)
     }
 
-    // MARK: - Authentic MacBook Bottom Deck (Natural-Proportion 5-Row ANSI Keyboard + Centered Force Touch Trackpad)
+    // MARK: - Authentic MacBook Bottom Deck (OLED Touch Bar + Natural-Proportion 5-Row ANSI Keyboard + Force Touch Trackpad)
 
     private var macBookBottomDeck: some View {
         GeometryReader { geo in
             let topPad: CGFloat = 7
-            let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 16)
+            let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 14)
+            let touchBarH: CGFloat = 32
+            let touchBarGap: CGFloat = 5
             let spacing: CGFloat = 8
-            let availH = max(geo.size.height - topPad - bottomPad, 120)
+            let availBelowBar = max(geo.size.height - topPad - bottomPad - touchBarH - touchBarGap, 110)
 
-            // Clamp 5-row keyboard height so keycaps ALWAYS stay in natural MacBook proportions (30...38pt/row, never stretched!).
+            // Clamp 5-row keyboard height so keycaps ALWAYS stay in natural MacBook proportions (28...38pt/row, never stretched!).
             let maxNaturalKeyboardH: CGFloat = 5 * 38.0 + 4 * 3.5 + 9.0
             let minNaturalKeyboardH: CGFloat = 5 * 28.0 + 4 * 3.5 + 9.0
-            let idealKeyboardH = min(max((availH - spacing) * 0.58, minNaturalKeyboardH), maxNaturalKeyboardH)
-            let keyboardH = min(idealKeyboardH, max(availH - spacing - 76, 120))
-            let trackpadH = isKeyboardVisible ? max(availH - spacing - keyboardH, 68) : availH
+            let idealKeyboardH = min(max((availBelowBar - spacing) * 0.58, minNaturalKeyboardH), maxNaturalKeyboardH)
+            let keyboardH = min(idealKeyboardH, max(availBelowBar - spacing - 76, 120))
+            let trackpadH = isKeyboardVisible ? max(availBelowBar - spacing - keyboardH, 68) : availBelowBar
             let trackpadW = isKeyboardVisible
                 ? min(geo.size.width * 0.58, 340)
                 : max(geo.size.width - 16, 120)
 
-            VStack(spacing: isKeyboardVisible ? spacing : 0) {
-                if isKeyboardVisible {
-                    MacBookANSIKeyboard(
-                        stickyModifiers: $stickyModifiers,
-                        fnLayerActive: $fnLayerActive,
-                        capsLockActive: $capsLockActive,
-                        onSendKeyCombo: { key, code, extra in
-                            sendKeyWithSticky(key: key, code: code, extraModifiers: extra)
-                        },
-                        onToggleCapsLock: {
-                            // Pure local Shift-Lock so letter case never cancels macOS CapsLock or leaves Mac stuck in CapsLock after disconnect.
-                            capsLockActive.toggle()
-                        }
-                    )
-                    .frame(height: keyboardH)
+            VStack(spacing: 0) {
+                touchBarStrip
+                    .frame(height: touchBarH)
                     .padding(.horizontal, 7)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
 
-                HStack(spacing: 0) {
+                Spacer().frame(height: touchBarGap)
+
+                VStack(spacing: isKeyboardVisible ? spacing : 0) {
                     if isKeyboardVisible {
-                        Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    ForceTouchTrackpadView(client: client, hostStore: hostStore, isDark: isDark)
-                        .frame(width: trackpadW, height: trackpadH)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(trackpadStrokeColor, lineWidth: 0.75)
+                        MacBookANSIKeyboard(
+                            stickyModifiers: $stickyModifiers,
+                            fnLayerActive: $fnLayerActive,
+                            capsLockActive: $capsLockActive,
+                            onSendKeyCombo: { key, code, extra in
+                                sendKeyWithSticky(key: key, code: code, extraModifiers: extra)
+                            },
+                            onToggleCapsLock: {
+                                // Pure local Shift-Lock so letter case never cancels macOS CapsLock or leaves Mac stuck in CapsLock after disconnect.
+                                capsLockActive.toggle()
+                            }
                         )
-                        .shadow(color: .black.opacity(isDark ? 0.45 : 0.08), radius: 4, y: 1)
-                    if isKeyboardVisible {
-                        Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(height: keyboardH)
+                        .padding(.horizontal, 7)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
+
+                    HStack(spacing: 0) {
+                        if isKeyboardVisible {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        let glass = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        ForceTouchTrackpadView(client: client, hostStore: hostStore, isDark: isDark)
+                            .frame(width: trackpadW, height: trackpadH)
+                            .clipShape(glass)
+                            .overlay {
+                                glass.fill(.linearGradient(
+                                    colors: [.white.opacity(0.09), .clear, .black.opacity(0.05)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing
+                                ))
+                                .overlay {
+                                    glass.strokeBorder(.black.opacity(isDark ? 0.82 : 0.48), lineWidth: 0.85)
+                                        .shadow(color: .white.opacity(isDark ? 0.3 : 0.8), radius: 0.4, y: 0.8)
+                                }
+                                .allowsHitTesting(false)
+                            }
+                        if isKeyboardVisible {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                    .frame(height: trackpadH)
+                    .padding(.horizontal, 8)
                 }
-                .frame(height: trackpadH)
-                .padding(.horizontal, 8)
             }
             .padding(.top, topPad)
             .padding(.bottom, bottomPad)
@@ -286,7 +285,7 @@ struct HoverMacBookDeck: View {
     // MARK: - Helpers
 
     private func sendKeyWithSticky(key: String, code: String, extraModifiers: [String]) {
-        let merged = Array(stickyModifiers.union(extraModifiers))
+        let merged = Array(stickyModifiers.symmetricDifference(extraModifiers))
         client.sendKeyCombo(key: key, code: code, modifiers: merged)
         if !stickyModifiers.isEmpty {
             stickyModifiers.removeAll()
@@ -355,27 +354,23 @@ private struct MacBookANSIKeyboard: View {
     let onSendKeyCombo: (String, String, [String]) -> Void
     let onToggleCapsLock: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-    private var isDark: Bool { colorScheme == .dark }
-
     private static let rows: [[MacKeySpec]] = [
-        // Row 1 (15 keys — Authentic MacBook Number Row + esc, flips to F1–F12 + ⌦ when fn active)
+        // Row 1 (14 keys — Exact MacBook Pro ANSI Number Row, now that `esc` lives on the Touch Bar above!)
         [
-            MacKeySpec(label: "esc", key: "Escape", code: "Escape", kind: .action, weight: 1.15, accessibilityLabel: "Escape"),
-            MacKeySpec(label: "`", shiftLabel: "~", fnLabel: "F1", key: "`", code: "Backquote", fnKey: "F1", fnCode: "F1", kind: .symbol),
-            MacKeySpec(label: "1", shiftLabel: "!", fnLabel: "F2", key: "1", code: "Digit1", fnKey: "F2", fnCode: "F2", kind: .symbol),
-            MacKeySpec(label: "2", shiftLabel: "@", fnLabel: "F3", key: "2", code: "Digit2", fnKey: "F3", fnCode: "F3", kind: .symbol),
-            MacKeySpec(label: "3", shiftLabel: "#", fnLabel: "F4", key: "3", code: "Digit3", fnKey: "F4", fnCode: "F4", kind: .symbol),
-            MacKeySpec(label: "4", shiftLabel: "$", fnLabel: "F5", key: "4", code: "Digit4", fnKey: "F5", fnCode: "F5", kind: .symbol),
-            MacKeySpec(label: "5", shiftLabel: "%", fnLabel: "F6", key: "5", code: "Digit5", fnKey: "F6", fnCode: "F6", kind: .symbol),
-            MacKeySpec(label: "6", shiftLabel: "^", fnLabel: "F7", key: "6", code: "Digit6", fnKey: "F7", fnCode: "F7", kind: .symbol),
-            MacKeySpec(label: "7", shiftLabel: "&", fnLabel: "F8", key: "7", code: "Digit7", fnKey: "F8", fnCode: "F8", kind: .symbol),
-            MacKeySpec(label: "8", shiftLabel: "*", fnLabel: "F9", key: "8", code: "Digit8", fnKey: "F9", fnCode: "F9", kind: .symbol),
-            MacKeySpec(label: "9", shiftLabel: "(", fnLabel: "F10", key: "9", code: "Digit9", fnKey: "F10", fnCode: "F10", kind: .symbol),
-            MacKeySpec(label: "0", shiftLabel: ")", fnLabel: "F11", key: "0", code: "Digit0", fnKey: "F11", fnCode: "F11", kind: .symbol),
-            MacKeySpec(label: "-", shiftLabel: "_", fnLabel: "F12", key: "-", code: "Minus", fnKey: "F12", fnCode: "F12", kind: .symbol),
+            MacKeySpec(label: "`", shiftLabel: "~", key: "`", code: "Backquote", kind: .symbol),
+            MacKeySpec(label: "1", shiftLabel: "!", key: "1", code: "Digit1", kind: .symbol),
+            MacKeySpec(label: "2", shiftLabel: "@", key: "2", code: "Digit2", kind: .symbol),
+            MacKeySpec(label: "3", shiftLabel: "#", key: "3", code: "Digit3", kind: .symbol),
+            MacKeySpec(label: "4", shiftLabel: "$", key: "4", code: "Digit4", kind: .symbol),
+            MacKeySpec(label: "5", shiftLabel: "%", key: "5", code: "Digit5", kind: .symbol),
+            MacKeySpec(label: "6", shiftLabel: "^", key: "6", code: "Digit6", kind: .symbol),
+            MacKeySpec(label: "7", shiftLabel: "&", key: "7", code: "Digit7", kind: .symbol),
+            MacKeySpec(label: "8", shiftLabel: "*", key: "8", code: "Digit8", kind: .symbol),
+            MacKeySpec(label: "9", shiftLabel: "(", key: "9", code: "Digit9", kind: .symbol),
+            MacKeySpec(label: "0", shiftLabel: ")", key: "0", code: "Digit0", kind: .symbol),
+            MacKeySpec(label: "-", shiftLabel: "_", key: "-", code: "Minus", kind: .symbol),
             MacKeySpec(label: "=", shiftLabel: "+", key: "=", code: "Equal", kind: .symbol),
-            MacKeySpec(label: "⌫", fnLabel: "⌦", key: "Backspace", code: "Backspace", fnKey: "Delete", fnCode: "Delete", kind: .action, weight: 1.55, accessibilityLabel: "Delete"),
+            MacKeySpec(label: "⌫", fnLabel: "⌦", key: "Backspace", code: "Backspace", fnKey: "Delete", fnCode: "Delete", kind: .action, weight: 1.65, accessibilityLabel: "Delete"),
         ],
         // Row 2 (14 keys — Exact MacBook QWERTY)
         [
@@ -464,14 +459,12 @@ private struct MacBookANSIKeyboard: View {
                 }
             }
             .padding(pad)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(isDark ? Color(red: 0.036, green: 0.039, blue: 0.048) : Color(red: 0.815, green: 0.825, blue: 0.852))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .stroke(isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.08), lineWidth: 0.75)
-                    )
-            )
+            .background {
+                let well = RoundedRectangle(cornerRadius: 11, style: .continuous)
+                well.fill(Color(white: 0.065).shadow(.inner(color: .black, radius: 2, y: 1)))
+                    .overlay(well.strokeBorder(.black.opacity(0.85), lineWidth: 0.75))
+                    .shadow(color: .white.opacity(0.48), radius: 0.5, y: 0.8)
+            }
         }
     }
 
@@ -485,7 +478,6 @@ private struct MacBookANSIKeyboard: View {
                 MacKeycapButton(
                     title: spec.label,
                     secondaryTopLabel: nil,
-                    hasLED: false,
                     isActive: false,
                     isFunctionKey: true,
                     isSpaceKey: false,
@@ -505,14 +497,15 @@ private struct MacBookANSIKeyboard: View {
                 MacKeycapButton(
                     title: "↑",
                     secondaryTopLabel: nil,
-                    hasLED: false,
                     isActive: false,
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
                     supportsRepeat: true
                 ) { isRepeat in
-                    if !isRepeat { HapticFeedback.light() }
+                    if !isRepeat {
+                        HapticFeedback.light()
+                    }
                     onSendKeyCombo("ArrowUp", "ArrowUp", [])
                 }
                 .frame(width: width, height: halfH)
@@ -521,14 +514,15 @@ private struct MacBookANSIKeyboard: View {
                 MacKeycapButton(
                     title: "↓",
                     secondaryTopLabel: nil,
-                    hasLED: false,
                     isActive: false,
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
                     supportsRepeat: true
                 ) { isRepeat in
-                    if !isRepeat { HapticFeedback.light() }
+                    if !isRepeat {
+                        HapticFeedback.light()
+                    }
                     onSendKeyCombo("ArrowDown", "ArrowDown", [])
                 }
                 .frame(width: width, height: halfH)
@@ -540,7 +534,6 @@ private struct MacBookANSIKeyboard: View {
             MacKeycapButton(
                 title: primaryTitle(for: spec),
                 secondaryTopLabel: secondaryLegend(for: spec),
-                hasLED: hasStatusLED(spec),
                 isActive: isKeyActive(spec),
                 isFunctionKey: isFunctionKey(spec),
                 isSpaceKey: isSpaceKey(spec),
@@ -550,7 +543,15 @@ private struct MacBookANSIKeyboard: View {
                 handleKeyTap(spec, haptic: !isRepeat)
             }
             .frame(width: width, height: rowHeight)
-            .accessibilityLabel(spec.accessibilityLabel)
+            .accessibilityLabel(spokenLabel(for: spec))
+        }
+    }
+
+    private func spokenLabel(for spec: MacKeySpec) -> String {
+        if fnLayerActive, let fnKey = spec.fnKey { return fnKey }
+        switch spec.kind {
+        case .symbol, .letter: return primaryTitle(for: spec)
+        default: return spec.accessibilityLabel
         }
     }
 
@@ -581,13 +582,6 @@ private struct MacBookANSIKeyboard: View {
             return nil
         }
         return spec.shiftLabel
-    }
-
-    private func hasStatusLED(_ spec: MacKeySpec) -> Bool {
-        switch spec.kind {
-        case .modifier, .capsLock, .fnToggle: return true
-        default: return false
-        }
     }
 
     private func isKeyActive(_ spec: MacKeySpec) -> Bool {
@@ -627,13 +621,19 @@ private struct MacBookANSIKeyboard: View {
                 stickyModifiers.insert(mod)
             }
         default:
-            if haptic { HapticFeedback.light() }
+            if haptic {
+                switch spec.code {
+                case "Space": HapticFeedback.soft()
+                case "Enter": HapticFeedback.medium()
+                default: HapticFeedback.light()
+                }
+            }
             if fnLayerActive, let fnKey = spec.fnKey, let fnCode = spec.fnCode {
                 onSendKeyCombo(fnKey, fnCode, [])
                 fnLayerActive = false
             } else {
                 var extra: [String] = []
-                if case .letter = spec.kind, capsLockActive, !stickyModifiers.contains("shift") {
+                if case .letter = spec.kind, capsLockActive {
                     extra.append("shift")
                 }
                 onSendKeyCombo(spec.key, spec.code, extra)
@@ -645,7 +645,6 @@ private struct MacBookANSIKeyboard: View {
 private struct MacKeycapButton: View {
     let title: String
     let secondaryTopLabel: String?
-    let hasLED: Bool
     let isActive: Bool
     let isFunctionKey: Bool
     let isSpaceKey: Bool
@@ -653,20 +652,15 @@ private struct MacKeycapButton: View {
     var supportsRepeat: Bool = false
     let action: (Bool) -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var isRepeatingPress: Bool = false
     @State private var repeatTask: Task<Void, Never>?
 
-    private var isDark: Bool { colorScheme == .dark }
-    private var cornerRadius: CGFloat { compactFont ? 4.0 : 5.0 }
+    private var cornerRadius: CGFloat { compactFont ? 4 : 5 }
 
     var body: some View {
         if supportsRepeat {
             keyLabel
-                .background(keycapBackground(isPressed: isRepeatingPress))
-                .scaleEffect(isRepeatingPress ? 0.96 : 1.0)
-                .animation(.easeOut(duration: 0.06), value: isRepeatingPress)
-                .contentShape(Rectangle())
+                .modifier(MacKeycapSurface(isPressed: isRepeatingPress, isActive: isActive, cornerRadius: cornerRadius))
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { _ in
@@ -688,6 +682,9 @@ private struct MacKeycapButton: View {
                             repeatTask = nil
                         }
                 )
+                .accessibilityElement(children: .ignore)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { action(false) }
                 .onDisappear {
                     isRepeatingPress = false
                     repeatTask?.cancel()
@@ -699,7 +696,20 @@ private struct MacKeycapButton: View {
             } label: {
                 keyLabel
             }
-            .buttonStyle(MacKeycapStyle(isActive: isActive, isFunctionKey: isFunctionKey, isDark: isDark, cornerRadius: cornerRadius))
+            .buttonStyle(MacKeycapStyle(isActive: isActive, cornerRadius: cornerRadius))
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+        }
+    }
+
+    private var symbolName: String? {
+        switch title {
+        case "⇥": "arrow.right.to.line"
+        case "↵": "return"
+        case "⌫": "delete.left"
+        case "⌦": "delete.right"
+        case "⇧": "shift"
+        case "⇪": "capslock"
+        default: nil
         }
     }
 
@@ -709,118 +719,89 @@ private struct MacKeycapButton: View {
                 if let secondaryTopLabel {
                     VStack(spacing: -1) {
                         Text(secondaryTopLabel)
-                            .font(.system(size: 7.5, weight: .regular, design: .rounded))
-                            .foregroundStyle(isDark ? Color.white.opacity(0.42) : Color.secondary.opacity(0.75))
-                            .lineLimit(1)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
                         Text(title)
-                            .font(.system(size: 12, weight: .regular, design: .rounded))
-                            .foregroundStyle(isDark ? Color.white.opacity(0.92) : Color.primary)
-                            .lineLimit(1)
+                            .font(.system(size: 12, weight: .medium))
                     }
+                } else if let symbolName {
+                    Image(systemName: symbolName)
+                        .font(.system(size: 13, weight: .medium))
                 } else {
                     Text(title)
-                        .font(.system(
-                            size: compactFont ? 9.5 : (isFunctionKey ? 10.5 : 13.5),
-                            weight: isFunctionKey ? .medium : .regular,
-                            design: .rounded
-                        ))
-                        .foregroundStyle(isDark ? (isActive ? Color.white : Color.white.opacity(0.92)) : Color.primary)
+                        .font(.system(size: compactFont ? 10 : (isFunctionKey ? 12 : 14), weight: isFunctionKey ? .medium : .regular))
                         .minimumScaleFactor(0.65)
-                        .lineLimit(1)
                 }
-            }
-
-            if hasLED {
-                VStack {
-                    HStack {
-                        Circle()
-                            .fill(isActive ? Color(red: 0.188, green: 0.82, blue: 0.345) : (isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)))
-                            .frame(width: 4, height: 4)
-                            .shadow(color: isActive ? Color(red: 0.188, green: 0.82, blue: 0.345).opacity(0.8) : .clear, radius: 3)
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .padding(3.5)
             }
         }
+        .lineLimit(1)
+        .foregroundStyle(.white.opacity(0.96))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func keycapBackground(isPressed: Bool) -> some View {
-        let baseFill: Color = {
-            if isDark {
-                return isActive
-                    ? Color(red: 0.17, green: 0.20, blue: 0.24)
-                    : (isFunctionKey ? Color(red: 0.115, green: 0.122, blue: 0.142) : Color(red: 0.145, green: 0.153, blue: 0.176))
-            } else {
-                return isActive
-                    ? Color(red: 0.88, green: 0.94, blue: 0.90)
-                    : (isFunctionKey ? Color(red: 0.945, green: 0.953, blue: 0.968) : Color.white)
+        .overlay(alignment: .bottom) {
+            if title == "f" || title == "F" || title == "j" || title == "J" {
+                Capsule()
+                    .fill(.white.opacity(0.24))
+                    .frame(width: 7, height: 1)
+                    .shadow(color: .black, radius: 0.5, y: 0.7)
+                    .padding(.bottom, 3)
             }
-        }()
-        let fill: Color = isPressed
-            ? (isDark ? Color(red: 0.25, green: 0.27, blue: 0.32) : Color(red: 0.84, green: 0.855, blue: 0.885))
-            : baseFill
-        return RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(fill)
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(
-                        isActive
-                            ? Color(red: 0.188, green: 0.82, blue: 0.345).opacity(0.55)
-                            : (isDark
-                               ? Color.white.opacity(isPressed ? 0.18 : 0.085)
-                               : Color.black.opacity(isPressed ? 0.14 : 0.08)),
-                        lineWidth: 0.6
-                    )
-            )
-            .shadow(color: .black.opacity(isPressed ? 0.06 : (isDark ? 0.48 : 0.14)), radius: 0.8, y: isPressed ? 0 : 1.0)
+        }
+        .overlay(alignment: .topLeading) {
+            if isActive {
+                Circle()
+                    .fill(Color.mint)
+                    .frame(width: 4, height: 4)
+                    .shadow(color: .mint, radius: 2)
+                    .padding(3.5)
+            }
+        }
     }
 }
 
 private struct MacKeycapStyle: ButtonStyle {
     let isActive: Bool
-    let isFunctionKey: Bool
-    let isDark: Bool
     let cornerRadius: CGFloat
 
-    private var baseFill: Color {
-        if isDark {
-            return isActive
-                ? Color(red: 0.17, green: 0.20, blue: 0.24)
-                : (isFunctionKey ? Color(red: 0.115, green: 0.122, blue: 0.142) : Color(red: 0.145, green: 0.153, blue: 0.176))
-        } else {
-            return isActive
-                ? Color(red: 0.88, green: 0.94, blue: 0.90)
-                : (isFunctionKey ? Color(red: 0.945, green: 0.953, blue: 0.968) : Color.white)
-        }
-    }
-
     func makeBody(configuration: Configuration) -> some View {
-        let fill: Color = configuration.isPressed
-            ? (isDark ? Color(red: 0.25, green: 0.27, blue: 0.32) : Color(red: 0.84, green: 0.855, blue: 0.885))
-            : baseFill
+        configuration.label.modifier(MacKeycapSurface(
+            isPressed: configuration.isPressed, isActive: isActive, cornerRadius: cornerRadius
+        ))
+    }
+}
 
-        configuration.label
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fill)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(
-                                isActive
-                                    ? Color(red: 0.188, green: 0.82, blue: 0.345).opacity(0.55)
-                                    : (isDark
-                                       ? Color.white.opacity(configuration.isPressed ? 0.18 : 0.085)
-                                       : Color.black.opacity(configuration.isPressed ? 0.14 : 0.08)),
-                                lineWidth: 0.6
-                            )
-                    )
-                    .shadow(color: .black.opacity(configuration.isPressed ? 0.06 : (isDark ? 0.48 : 0.14)), radius: 0.8, y: configuration.isPressed ? 0 : 1.0)
-            )
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.06), value: configuration.isPressed)
+// Ordinary and repeating keys share the same travel without moving the touch target.
+private struct MacKeycapSurface: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isPressed: Bool
+    let isActive: Bool
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let cap = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let travel: CGFloat = 1.5
+        let down = isPressed && !reduceMotion
+        let face: [Color] = isActive
+            ? [Color(red: 0.24, green: 0.38, blue: 0.35), Color(red: 0.14, green: 0.25, blue: 0.23)]
+            : [Color(white: 0.23), Color(white: 0.18), Color(white: 0.20)]
+        content
+            .background {
+                cap.fill(.linearGradient(colors: face, startPoint: .top, endPoint: .bottom))
+                    .overlay(cap.fill(.white.opacity(isPressed ? 0.17 : 0)))
+                    .overlay {
+                        cap.strokeBorder(.linearGradient(
+                            colors: [.white.opacity(0.36), .white.opacity(0.06), .black.opacity(0.32)],
+                            startPoint: .top, endPoint: .bottom
+                        ), lineWidth: 0.7)
+                    }
+            }
+            .padding(.bottom, travel)
+            .offset(y: down ? travel : 0)
+            .background {
+                cap.fill(Color(white: 0.105))
+                    .shadow(color: .black.opacity(0.85), radius: down ? 0 : 1, y: down ? 0 : 1)
+            }
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .easeOut(duration: isPressed ? 0.045 : 0.095), value: isPressed)
     }
 }
 
@@ -839,13 +820,16 @@ struct ForceTouchTrackpadView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: ForceTouchTrackpadViewController, context: Context) {
+        if !client.connectionState.isConnected {
+            uiViewController.trackpadView.cancelInput()
+        }
         uiViewController.trackpadView.syncPreferences(hostStore.preferences)
         uiViewController.trackpadView.syncCursor(client.cursorState)
         uiViewController.trackpadView.applyTheme(isDark: isDark)
     }
 
     static func dismantleUIViewController(_ uiViewController: ForceTouchTrackpadViewController, coordinator: ()) {
-        uiViewController.trackpadView.stopMomentumDisplayLink()
+        uiViewController.trackpadView.cancelInput()
     }
 }
 
@@ -872,7 +856,7 @@ final class ForceTouchTrackpadViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        trackpadView.stopMomentumDisplayLink()
+        trackpadView.cancelInput()
     }
 }
 
@@ -880,9 +864,11 @@ final class ForceTouchTrackpadViewController: UIViewController {
 final class ForceTouchTrackpadSurface: UIView {
     private let client: RemoteClient
     private let gestureEngine = MacGestureEngine()
+    private let hold = UILongPressGestureRecognizer()
+    private var keyboardCollapsed = false
 
     private let sheenLayer = CAGradientLayer()
-    private var momentumDisplayLink: CADisplayLink?
+    private var displayLink: CADisplayLink?
     private var lastDisplayLinkTimestamp: CFTimeInterval = 0
 
     init(client: RemoteClient) {
@@ -891,6 +877,15 @@ final class ForceTouchTrackpadSurface: UIView {
 
         isMultipleTouchEnabled = true
         clipsToBounds = true
+        client.cancelTrackpadInput = { [weak self] in self?.cancelInput() }
+        hold.addTarget(self, action: #selector(handleHold(_:)))
+        hold.minimumPressDuration = 0.25
+        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        hold.cancelsTouchesInView = false
+        hold.delaysTouchesEnded = false
+        addGestureRecognizer(hold)
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelInput),
+                                               name: UIApplication.willResignActiveNotification, object: nil)
         setupSheen()
         applyTheme(isDark: true)
         syncPreferences(client.hostStore.preferences)
@@ -920,8 +915,8 @@ final class ForceTouchTrackpadSurface: UIView {
 
     func applyTheme(isDark: Bool) {
         backgroundColor = isDark
-            ? UIColor(red: 0.095, green: 0.102, blue: 0.122, alpha: 1.0)
-            : UIColor(red: 0.955, green: 0.960, blue: 0.972, alpha: 1.0)
+            ? UIColor(red: 0.19, green: 0.20, blue: 0.215, alpha: 1.0)
+            : UIColor(red: 0.805, green: 0.815, blue: 0.83, alpha: 1.0)
         sheenLayer.colors = isDark
             ? [
                 UIColor.white.withAlphaComponent(0.14).cgColor,
@@ -936,45 +931,56 @@ final class ForceTouchTrackpadSurface: UIView {
     }
 
     func syncPreferences(_ prefs: UserPreferences) {
+        if keyboardCollapsed != prefs.hoverKeyboardCollapsed {
+            cancelInput()
+            keyboardCollapsed = prefs.hoverKeyboardCollapsed
+        }
         gestureEngine.applyPreferences(prefs)
         HapticFeedback.isEnabled = prefs.hapticsEnabled
     }
 
     func syncCursor(_ state: CursorState) {
+        guard !gestureEngine.isDragging else { return }
         gestureEngine.syncRemoteCursor(nx: state.x, ny: state.y)
+    }
+
+    @objc private func handleHold(_ hold: UILongPressGestureRecognizer) {
+        // UIKit handles timing. Raw touches own release so the moving finger can lift and return.
+        guard hold.state == .began, client.connectionState.isConnected, !client.isObserveOnly else { return }
+        dispatch(gestureEngine.beginHoldDrag())
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         syncPreferences(client.hostStore.preferences)
         HapticFeedback.prepare()
-        gestureEngine.syncRemoteCursor(nx: client.cursorState.x, ny: client.cursorState.y)
+        syncCursor(client.cursorState)
         let samples = makeSamples(from: touches)
-        updateSheen(at: centroid(of: event?.allTouches ?? touches), visible: true)
+        updateSheen(at: centroid(of: event?.touches(for: self) ?? touches))
         dispatch(gestureEngine.touchesBegan(samples))
-        updateMomentumDisplayLink()
+        updateDisplayLink()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         let samples = makeSamples(from: touches)
-        updateSheen(at: centroid(of: event?.allTouches ?? touches), visible: true)
+        updateSheen(at: centroid(of: event?.touches(for: self) ?? touches))
         dispatch(gestureEngine.touchesMoved(samples))
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         let samples = makeSamples(from: touches)
-        let remaining = (event?.allTouches ?? []).filter { $0.phase != .ended && $0.phase != .cancelled }
-        if remaining.isEmpty {
-            updateSheen(at: nil, visible: false)
-        }
+        updateSheen(at: centroid(of: event?.touches(for: self) ?? []))
         dispatch(gestureEngine.touchesEnded(samples))
-        updateMomentumDisplayLink()
+        updateDisplayLink()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let samples = makeSamples(from: touches)
-        updateSheen(at: nil, visible: false)
-        dispatch(gestureEngine.touchesCancelled(samples))
-        updateMomentumDisplayLink()
+        cancelInput()
+    }
+
+    @objc func cancelInput() {
+        updateSheen(at: nil)
+        dispatch(gestureEngine.touchesCancelled([]))
+        stopDisplayLink()
     }
 
     private func makeSamples(from touches: Set<UITouch>) -> [TouchSample] {
@@ -1000,7 +1006,8 @@ final class ForceTouchTrackpadSurface: UIView {
         return CGPoint(x: sx / CGFloat(active.count), y: sy / CGFloat(active.count))
     }
 
-    private func updateSheen(at point: CGPoint?, visible: Bool) {
+    private func updateSheen(at point: CGPoint?) {
+        let visible = point != nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if let point {
@@ -1016,35 +1023,40 @@ final class ForceTouchTrackpadSurface: UIView {
 
     private func dispatch(_ actions: [GestureAction]) {
         for action in actions {
-            client.dispatchGestureAction(action)
+            switch action {
+            case .toggleKeyboard:
+                client.hostStore.preferences.hoverKeyboardCollapsed.toggle()
+            case .canvasPinch(let scale, _):
+                // The trackpad has its own coordinate space. Zoom around the Mac pointer.
+                client.onCanvasPinch?(scale, nil)
+            default:
+                client.dispatchGestureAction(action)
+            }
         }
     }
 
-    func stopMomentumDisplayLink() {
-        momentumDisplayLink?.invalidate()
-        momentumDisplayLink = nil
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
     }
 
-    private func updateMomentumDisplayLink() {
+    private func updateDisplayLink() {
         if gestureEngine.isMomentumActive {
-            if momentumDisplayLink == nil {
+            if displayLink == nil {
                 lastDisplayLinkTimestamp = CACurrentMediaTime()
-                let link = CADisplayLink(target: self, selector: #selector(handleMomentumTick(_:)))
+                let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
                 link.add(to: .main, forMode: .common)
-                momentumDisplayLink = link
+                displayLink = link
             }
         } else {
-            stopMomentumDisplayLink()
+            stopDisplayLink()
         }
     }
 
-    @objc private func handleMomentumTick(_ link: CADisplayLink) {
+    @objc private func handleTick(_ link: CADisplayLink) {
         let dt = link.timestamp - lastDisplayLinkTimestamp
         lastDisplayLinkTimestamp = link.timestamp
-        let actions = gestureEngine.tickMomentum(dt: min(max(dt, 0.004), 0.05))
-        dispatch(actions)
-        if !gestureEngine.isMomentumActive {
-            stopMomentumDisplayLink()
-        }
+        dispatch(gestureEngine.tickMomentum(dt: min(max(dt, 0.004), 0.05)))
+        updateDisplayLink()
     }
 }

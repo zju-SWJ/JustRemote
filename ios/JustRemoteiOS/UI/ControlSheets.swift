@@ -439,6 +439,12 @@ private struct GesturesReferenceView: View {
                 action: L10n.tr("打开 / 收起键盘", "Toggle Keyboard", language: language)
             ),
             GestureRowItem(
+                id: "holdDrag",
+                symbol: "hand.point.up.left.and.text",
+                gesture: L10n.tr("一指按住，另一指滑动", "Hold One Finger & Slide Another", language: language),
+                action: L10n.tr("持续拖移", "Click and Drag", language: language)
+            ),
+            GestureRowItem(
                 id: "threeDrag",
                 symbol: "hand.draw",
                 gesture: L10n.tr("三指拖移", "3-Finger Drag", language: language),

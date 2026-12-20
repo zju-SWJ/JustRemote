@@ -84,8 +84,9 @@ struct SessionView: View {
                                 canvasTouchSignal &+= 1
                             },
                             onToggleKeyboard: {
-                                if !isHoverActive {
-                                    HapticFeedback.selection()
+                                if isHoverActive {
+                                    hostStore.preferences.hoverKeyboardCollapsed.toggle()
+                                } else {
                                     isNativeKeyboardActive.toggle()
                                 }
                             }
@@ -125,9 +126,6 @@ struct SessionView: View {
                             },
                             onToggleVoiceDictation: {
                                 toggleVoiceDictation()
-                            },
-                            onToggleTelemetryHUD: {
-                                showingTelemetryHUD.toggle()
                             },
                             onOpenControlSheet: {
                                 showingTelemetryHUD = false
@@ -187,9 +185,13 @@ struct SessionView: View {
             }
         }
         .onChange(of: isNativeKeyboardActive) { _, active in
+            if active { client.cancelTrackpadInput?() }
             if active && voiceDictation.isListening {
                 voiceDictation.cancel()
             }
+        }
+        .onChange(of: showingControlSheet) { _, showing in
+            if showing { client.cancelTrackpadInput?() }
         }
         .onChange(of: zoomController.viewportSize) { _, _ in
             scheduleAdaptiveVirtualDisplaySync(immediate: false)

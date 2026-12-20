@@ -561,6 +561,7 @@ final class RemoteCanvasViewController: UIViewController {
         let nx = client.cursorState.x
         let ny = client.cursorState.y
         if pressed {
+            client.cancelTrackpadInput?()
             onCanvasInteraction?()
             pressedMouseButtons.insert(button)
             client.sendMouseDown(nx: nx, ny: ny, button: button)
@@ -1073,7 +1074,9 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         client.onCanvasPinch = { [weak self] scaleDelta, center in
-            self?.applyPinch(scaleDelta: scaleDelta, center: center)
+            guard let self else { return }
+            let anchor = center ?? contentLayer.convert(cursorLayer.position, to: layer)
+            applyPinch(scaleDelta: scaleDelta, center: anchor)
         }
 
         syncImageLayers()
@@ -1562,7 +1565,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
     }
 
-    private func applyPinch(scaleDelta: Double, center: CGPoint) {
+    private func applyPinch(scaleDelta: Double, center: CGPoint, animated: Bool = false) {
         let oldScale = zoomScale
         let newScale = min(max(oldScale * CGFloat(scaleDelta), 1.0), 4.0)
         guard abs(newScale - oldScale) > 0.0005 else { return }
@@ -1582,7 +1585,7 @@ private final class RemoteCanvasSurfaceView: UIView {
             clearZoomedCrispLayer()
             client.requestCrisp(viewport: .full)
         }
-        layoutContentLayer(animated: false)
+        layoutContentLayer(animated: animated)
         scheduleViewportReport(immediate: false)
         scheduleZoomPersist()
     }
@@ -1720,6 +1723,7 @@ private final class RemoteCanvasSurfaceView: UIView {
     // MARK: - Direct Multi-Touch (Unified Mac Trackpad) + Non-Locked Indirect Pointer Fallback
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        client.cancelTrackpadInput?()
         onCanvasInteraction?()
 
         var directTouches = Set<UITouch>()
