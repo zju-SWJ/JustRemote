@@ -795,6 +795,25 @@ public final class RemoteClient: ObservableObject {
         sendControl(ClientMessageEncoder.PromptInjectMessage(text: text, submit: false))
     }
 
+    /// Atomically deletes `deleteCount` trailing characters on Mac and injects `insertText`
+    /// within a single serialized FIFO operation (zero duplication during streaming Voice ASR revisions).
+    public func sendTextDiff(deleteCount: Int, insertText: String) {
+        guard !isObserveOnly else { return }
+        let clampedDelete = max(0, deleteCount)
+        if clampedDelete == 0 && insertText.isEmpty {
+            return
+        }
+        if clampedDelete == 1 && insertText.isEmpty {
+            sendKeyCombo(key: "Backspace", code: "Backspace", modifiers: [])
+            return
+        }
+        sendControl(ClientMessageEncoder.PromptInjectMessage(
+            text: insertText,
+            submit: false,
+            deleteCount: clampedDelete > 0 ? clampedDelete : nil
+        ))
+    }
+
     public func setQuality(_ mode: QualityMode) {
         qualityMode = mode
         sendControl(ClientMessageEncoder.SetQualityMessage(mode: mode))

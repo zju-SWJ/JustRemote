@@ -41,7 +41,7 @@ struct SessionView: View {
             .ignoresSafeArea(.all)
             .allowsHitTesting(false)
 
-            // Hidden zero-interference native iOS keyboard host (Apple IME, WeChat/Sogou, Dictation + 42pt Mac accessory bar)
+            // Hidden zero-interference native iOS keyboard host (Apple IME, WeChat/Sogou streaming Voice ASR + 42pt Mac accessory bar)
             NativeKeyboardInputView(
                 client: client,
                 isActive: $isNativeKeyboardActive,
@@ -49,6 +49,7 @@ struct SessionView: View {
                     _ = hostStore.biometricPasswordRevision
                     return client.hasBiometricPasswordForActiveHost
                 }(),
+                resetShadowSignal: canvasTouchSignal,
                 language: lang
             )
             .frame(width: 1, height: 1)
@@ -72,9 +73,7 @@ struct SessionView: View {
                                 if showingTelemetryHUD {
                                     showingTelemetryHUD = false
                                 }
-                                if !isHoverActive {
-                                    canvasTouchSignal &+= 1
-                                }
+                                canvasTouchSignal &+= 1
                             },
                             onToggleKeyboard: {
                                 if !isHoverActive {

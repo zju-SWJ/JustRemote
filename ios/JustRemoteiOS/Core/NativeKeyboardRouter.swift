@@ -7,6 +7,20 @@ public enum RoutedKeyboardEvent: Equatable, Sendable {
     case text(String)
 }
 
+public struct TextDiff: Equatable, Sendable {
+    public let deleteCount: Int
+    public let insertText: String
+
+    public var isEmpty: Bool {
+        deleteCount == 0 && insertText.isEmpty
+    }
+
+    public init(deleteCount: Int, insertText: String) {
+        self.deleteCount = deleteCount
+        self.insertText = insertText
+    }
+}
+
 /// Pure, unit-testable router translating committed strings from the native iOS keyboard
 /// (Apple Pinyin, English, WeChat/Sogou third-party IMEs, and iOS Voice Dictation) plus
 /// sticky Mac accessory modifiers (`cmd`, `opt`, `ctrl`) into protocol events.
@@ -51,6 +65,26 @@ public enum NativeKeyboardRouter {
         }
 
         return ([.text(committed)], false)
+    }
+
+    /// Computes the exact common-prefix diff between the previous committed shadow buffer
+    /// and the current `UITextView` buffer, handling streaming third-party Voice ASR revisions
+    /// (WeChat Input, Sogou, iFlytek), partial rewrites, backspaces, and CJK/emoji grapheme clusters.
+    public static func diff(previous: String, current: String) -> TextDiff {
+        if previous == current {
+            return TextDiff(deleteCount: 0, insertText: "")
+        }
+        var pIdx = previous.startIndex
+        var cIdx = current.startIndex
+        var commonCount = 0
+        while pIdx < previous.endIndex && cIdx < current.endIndex && previous[pIdx] == current[cIdx] {
+            pIdx = previous.index(after: pIdx)
+            cIdx = current.index(after: cIdx)
+            commonCount += 1
+        }
+        let deleteCount = previous.count - commonCount
+        let insertText = String(current[cIdx...])
+        return TextDiff(deleteCount: deleteCount, insertText: insertText)
     }
 
     /// Computes only the newly appended finalized suffix during iOS Voice Dictation sessions,

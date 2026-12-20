@@ -23,7 +23,7 @@ struct UnifiedFloatingPill: View {
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.ratio.v1")
     private var normalizedRatio: Double = 0.5
 
-    @State private var isExpanded: Bool = true
+    @State private var isExpanded: Bool = false
     @GestureState private var dragOffset: CGSize = .zero
     @State private var isDragging: Bool = false
     @State private var autoHideTask: Task<Void, Never>?
@@ -76,12 +76,13 @@ struct UnifiedFloatingPill: View {
         }
         .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
         .onAppear {
-            scheduleAutoHide()
+            if isExpanded {
+                scheduleAutoHide()
+            }
         }
         .onChange(of: client.connectionState.isConnected) { _, connected in
             if connected {
-                isExpanded = true
-                scheduleAutoHide()
+                isExpanded = false
             }
         }
         .onChange(of: client.isAdaptingDisplay) { _, adapting in
@@ -215,7 +216,7 @@ struct UnifiedFloatingPill: View {
     }
 
     private var naturalExpandedLength: CGFloat {
-        let count = 4 + quickItems.count // Status dot + Keyboard + Audio Mute + QuickItems + More
+        let count = 3 + quickItems.count // Status dot + Audio Mute + QuickItems + More (keyboard lives exclusively on tucked edge tab)
         return CGFloat(count) * 44 + CGFloat(max(count - 1, 0)) * 4 + 12
     }
 
@@ -288,25 +289,7 @@ struct UnifiedFloatingPill: View {
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.tr("连接状态与性能详情", "Connection & Performance", language: lang))
 
-        // 2. Unique Native iOS System Keyboard trigger
-        Button {
-            HapticFeedback.light()
-            isNativeKeyboardActive.toggle()
-            scheduleAutoHide()
-        } label: {
-            Image(systemName: isNativeKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard")
-                .font(.system(size: 17.5, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(isNativeKeyboardActive ? Color.accentColor : Color.primary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(isNativeKeyboardActive
-                            ? L10n.tr("收起系统键盘", "Hide Keyboard", language: lang)
-                            : L10n.tr("打开系统键盘", "Show Keyboard", language: lang))
-
-        // 3. 1-tap instant iPhone Audio Mute toggle (keeps Mac speakers safely silent!)
+        // 2. 1-tap instant iPhone Audio Mute toggle (keeps Mac speakers safely silent!)
         Button {
             HapticFeedback.selection()
             client.toggleAudioMute()

@@ -378,6 +378,7 @@ public protocol InputHandler: AnyObject, Sendable {
     func keyUp(code: String, modifiers: KeyModifiers)
     func keyCombo(code: String, modifiers: KeyModifiers)
     func injectPrompt(text: String, submit: Bool)
+    func injectPrompt(text: String, submit: Bool, deleteCount: Int)
     func typePassword(_ password: String, submit: Bool)
     func releaseAllInputs()
     func readClipboard() async -> String?
@@ -388,6 +389,20 @@ public protocol InputHandler: AnyObject, Sendable {
 }
 
 public extension InputHandler {
+    func injectPrompt(text: String, submit: Bool, deleteCount: Int) {
+        let clamped = max(0, min(512, deleteCount))
+        if clamped > 0 {
+            for _ in 0..<clamped {
+                keyCombo(code: "Backspace", modifiers: [])
+            }
+        }
+        if !text.isEmpty {
+            injectPrompt(text: text, submit: submit)
+        } else if submit {
+            keyCombo(code: "Enter", modifiers: [])
+        }
+    }
+
     func typePassword(_ password: String, submit: Bool) {
         injectPrompt(text: password, submit: submit)
     }
@@ -778,7 +793,7 @@ public enum ClientControlMessage: Sendable, Equatable {
     case keyDown(key: String?, code: String?, modifiers: [String])
     case keyUp(key: String?, code: String?, modifiers: [String])
     case keyCombo(key: String?, code: String?, modifiers: [String])
-    case promptInject(text: String, submit: Bool)
+    case promptInject(text: String, submit: Bool, deleteCount: Int)
     case typePassword(password: String, submit: Bool)
     case selectTarget(ActiveTarget)
     case setQuality(QualityMode)
@@ -911,9 +926,11 @@ public enum ClientControlMessage: Sendable, Equatable {
             return .keyCombo(key: dict["key"] as? String, code: dict["code"] as? String, modifiers: mods)
 
         case "promptInject":
-            guard let text = dict["text"] as? String else { return nil }
+            let rawText = dict["text"] as? String
+            let deleteCount = max(0, min(512, intVal("deleteCount") ?? 0))
+            guard let text = rawText ?? (deleteCount > 0 ? "" : nil) else { return nil }
             let submit = (dict["submit"] as? Bool) ?? false
-            return .promptInject(text: text, submit: submit)
+            return .promptInject(text: text, submit: submit, deleteCount: deleteCount)
 
         case "typePassword":
             guard let password = dict["password"] as? String else { return nil }

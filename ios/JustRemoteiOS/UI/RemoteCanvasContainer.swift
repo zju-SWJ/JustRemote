@@ -179,6 +179,9 @@ final class RemoteCanvasViewController: UIViewController {
         surfaceView.attachClientCallbacks()
         startHardwareMousePassthrough()
         syncPictureInPictureState(isConnected: client.connectionState.isConnected)
+        if let pipController, pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -295,6 +298,9 @@ final class RemoteCanvasViewController: UIViewController {
     @objc private func handleAppDidBecomeActive() {
         restoreHardwareKeyboardFocusIfNeeded()
         updatePointerLockState()
+        if let pipController, pipController.isPictureInPictureActive {
+            pipController.stopPictureInPicture()
+        }
     }
 
     @objc private func handleSoftwareKeyboardDidHide() {

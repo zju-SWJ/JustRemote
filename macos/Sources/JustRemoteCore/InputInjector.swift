@@ -151,6 +151,7 @@ public enum RecordedInputAction: Sendable, Equatable {
     case keyUp(keyCode: UInt16, modifiers: KeyModifiers)
     case keyCombo(keyCode: UInt16, modifiers: KeyModifiers)
     case promptInject(text: String, submit: Bool)
+    case promptDiff(deleteCount: Int, text: String, submit: Bool)
     /// Records ONLY length & submit flag — raw password text is NEVER stored or logged!
     case typePassword(length: Int, submit: Bool)
 }
@@ -397,17 +398,20 @@ public enum KeyCodeMapper {
 @MainActor
 public final class ClipboardPasteCoordinator<Snapshot> {
     private struct Request {
+        let deleteCount: Int
         let text: String
         let submit: Bool
     }
 
     private let minBurstSpacingNs: UInt64
+    private let backspaceDelayNs: UInt64
     private let submitDelayNs: UInt64
     private let restoreDelayNs: UInt64
     private let readChangeCount: () -> Int
     private let captureSnapshot: () -> Snapshot
     private let writeString: (String) -> Int
     private let restoreSnapshot: (Snapshot) -> Void
+    private let performBackspace: () -> Void
     private let performPaste: () -> Void
     private let performReturn: () -> Void
 
@@ -421,32 +425,37 @@ public final class ClipboardPasteCoordinator<Snapshot> {
 
     public init(
         minBurstSpacingMs: UInt64 = 32,
+        backspaceDelayMs: UInt64 = 1,
         submitDelayMs: UInt64 = 90,
         restoreDelayMs: UInt64 = 450,
         readChangeCount: @escaping () -> Int,
         captureSnapshot: @escaping () -> Snapshot,
         writeString: @escaping (String) -> Int,
         restoreSnapshot: @escaping (Snapshot) -> Void,
+        performBackspace: @escaping () -> Void = {},
         performPaste: @escaping () -> Void,
         performReturn: @escaping () -> Void
     ) {
         self.minBurstSpacingNs = minBurstSpacingMs * 1_000_000
+        self.backspaceDelayNs = backspaceDelayMs * 1_000_000
         self.submitDelayNs = submitDelayMs * 1_000_000
         self.restoreDelayNs = restoreDelayMs * 1_000_000
         self.readChangeCount = readChangeCount
         self.captureSnapshot = captureSnapshot
         self.writeString = writeString
         self.restoreSnapshot = restoreSnapshot
+        self.performBackspace = performBackspace
         self.performPaste = performPaste
         self.performReturn = performReturn
     }
 
-    public func enqueue(text: String, submit: Bool) {
-        guard !text.isEmpty else { return }
+    public func enqueue(text: String, submit: Bool, deleteCount: Int = 0) {
+        let clampedDeletes = max(0, min(512, deleteCount))
+        guard clampedDeletes > 0 || !text.isEmpty || submit else { return }
         generation &+= 1
         restoreTask?.cancel()
         restoreTask = nil
-        queue.append(Request(text: text, submit: submit))
+        queue.append(Request(deleteCount: clampedDeletes, text: text, submit: submit))
         if !isDraining {
             isDraining = true
             Task { @MainActor [weak self] in
@@ -461,14 +470,8 @@ public final class ClipboardPasteCoordinator<Snapshot> {
         while !queue.isEmpty {
             let req = queue.removeFirst()
 
-            // Snapshot user's original pasteboard ONLY when entering from idle (or if user copied something externally on Mac).
-            let currentCount = readChangeCount()
-            let continuingOurBurst = (savedSnapshot != nil) && (lastWrittenChangeCount == currentCount)
-            if !continuingOurBurst {
-                savedSnapshot = captureSnapshot()
-            }
-
-            // Pace ONLY rapid back-to-back pastes so Electron/Codex/Safari finishes reading Cmd+V #1 before NSPasteboard changes for #2.
+            // Pace ONLY rapid back-to-back mutations so focused apps (Electron/Codex/WeChat/Safari)
+            // finish applying a prior Cmd+V BEFORE any queued backspaces or subsequent Cmd+V run!
             if let last = lastPasteDispatchedAt, minBurstSpacingNs > 0 {
                 let elapsedNs = UInt64(max(0.0, Date().timeIntervalSince(last) * 1_000_000_000.0))
                 if elapsedNs < minBurstSpacingNs {
@@ -476,10 +479,30 @@ public final class ClipboardPasteCoordinator<Snapshot> {
                 }
             }
 
-            let writtenCount = writeString(req.text)
-            lastWrittenChangeCount = writtenCount
-            lastPasteDispatchedAt = Date()
-            performPaste()
+            // 1) Execute serialized backspaces STRICTLY BEFORE writing/pasting replacement text.
+            if req.deleteCount > 0 {
+                for idx in 0..<req.deleteCount {
+                    performBackspace()
+                    if backspaceDelayNs > 0 && (idx + 1 < req.deleteCount || !req.text.isEmpty || req.submit) {
+                        try? await Task.sleep(nanoseconds: backspaceDelayNs)
+                    }
+                }
+            }
+
+            // 2) Write & paste replacement text ONLY when non-empty (delete-only diffs never touch NSPasteboard).
+            if !req.text.isEmpty {
+                // Snapshot user's original pasteboard ONLY when entering from idle (or if user copied something externally on Mac).
+                let currentCount = readChangeCount()
+                let continuingOurBurst = (savedSnapshot != nil) && (lastWrittenChangeCount == currentCount)
+                if !continuingOurBurst {
+                    savedSnapshot = captureSnapshot()
+                }
+
+                let writtenCount = writeString(req.text)
+                lastWrittenChangeCount = writtenCount
+                lastPasteDispatchedAt = Date()
+                performPaste()
+            }
 
             if req.submit {
                 if submitDelayNs > 0 {
@@ -489,8 +512,10 @@ public final class ClipboardPasteCoordinator<Snapshot> {
             }
         }
 
+        guard savedSnapshot != nil, let expectedChangeCount = lastWrittenChangeCount else {
+            return
+        }
         let expectedGen = generation
-        let expectedChangeCount = lastWrittenChangeCount
         let delay = restoreDelayNs
         restoreTask = Task { @MainActor [weak self] in
             if delay > 0 {
@@ -503,7 +528,7 @@ public final class ClipboardPasteCoordinator<Snapshot> {
                 self.lastWrittenChangeCount = nil
                 self.restoreTask = nil
             }
-            guard let expectedChangeCount, self.readChangeCount() == expectedChangeCount else {
+            guard self.readChangeCount() == expectedChangeCount else {
                 // User copied new content locally on Mac during the window — never clobber!
                 return
             }
@@ -991,15 +1016,21 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         return result
     }
 
-    /// Injects text with zero-race fast paths:
-    /// 1. Single printable US ANSI ASCII character (`submit == false`): direct native `CGEvent` keycode tap (~0.2ms, zero clipboard touch!).
-    /// 2. Chinese / IME / Dictation / multi-character / `submit == true`: generation-counted, FIFO-serialized clipboard transaction
-    ///    that snapshots once on idle, paces rapid back-to-back pastes (~32ms), and restores the user's clipboard 450ms after the last paste.
+    /// Injects text (with optional atomic leading `deleteCount` backspaces for streaming Voice ASR diffs) with zero-race fast paths:
+    /// 1. Single printable US ANSI ASCII character (`submit == false`, `deleteCount == 0`): direct native `CGEvent` keycode tap (~0.2ms, zero clipboard touch!).
+    /// 2. Chinese / IME / Dictation / streaming Voice ASR diff (`deleteCount > 0`) / multi-character / `submit == true`:
+    ///    generation-counted, FIFO-serialized transaction executing `deleteCount` × `kVK_Delete` (1ms pacing) strictly before `⌘V`,
+    ///    snapshotting once on idle, pacing rapid back-to-back bursts (~32ms), and restoring the user's clipboard 450ms after the last paste.
     public func injectPrompt(text: String, submit: Bool) {
-        guard !text.isEmpty else { return }
+        injectPrompt(text: text, submit: submit, deleteCount: 0)
+    }
 
-        // Fast path: single printable ASCII character without submit -> direct native CGEvent keycode tap (~0.2ms, zero clipboard mutation!)
-        if !submit, text.count == 1, let ch = text.first, let chord = KeyCodeMapper.asciiKeyChord(for: ch) {
+    public func injectPrompt(text: String, submit: Bool, deleteCount: Int) {
+        let clampedDeletes = max(0, min(512, deleteCount))
+        guard clampedDeletes > 0 || !text.isEmpty else { return }
+
+        // Fast path: single printable ASCII character without submit or deletes -> direct native CGEvent keycode tap (~0.2ms, zero clipboard mutation!)
+        if clampedDeletes == 0, !submit, text.count == 1, let ch = text.first, let chord = KeyCodeMapper.asciiKeyChord(for: ch) {
             if isDryRun {
                 lock.withLock { $0.recordedActions.append(.keyCombo(keyCode: chord.keyCode, modifiers: chord.modifiers)) }
                 return
@@ -1010,13 +1041,17 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         }
 
         if isDryRun {
-            lock.withLock { $0.recordedActions.append(.promptInject(text: text, submit: submit)) }
+            if clampedDeletes > 0 {
+                lock.withLock { $0.recordedActions.append(.promptDiff(deleteCount: clampedDeletes, text: text, submit: submit)) }
+            } else {
+                lock.withLock { $0.recordedActions.append(.promptInject(text: text, submit: submit)) }
+            }
             return
         }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.getOrCreatePasteCoordinator().enqueue(text: text, submit: submit)
+            self.getOrCreatePasteCoordinator().enqueue(text: text, submit: submit, deleteCount: clampedDeletes)
         }
     }
 
@@ -1056,6 +1091,7 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         }
         let coordinator = ClipboardPasteCoordinator<[[(NSPasteboard.PasteboardType, Data)]]>(
             minBurstSpacingMs: 32,
+            backspaceDelayMs: 1,
             submitDelayMs: 90,
             restoreDelayMs: 450,
             readChangeCount: { NSPasteboard.general.changeCount },
@@ -1091,6 +1127,10 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
                     }
                 }
                 self?.recordInternalClipboardChangeCount(pb.changeCount)
+            },
+            performBackspace: { [weak self] in
+                self?.postKeyEvent(keyCode: UInt16(kVK_Delete), keyDown: true, modifiers: [])
+                self?.postKeyEvent(keyCode: UInt16(kVK_Delete), keyDown: false, modifiers: [])
             },
             performPaste: { [weak self] in
                 self?.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: true, modifiers: .command)

@@ -1953,7 +1953,7 @@ public final class RemoteEngine: ObservableObject {
                 inputHandler.keyCombo(code: resolved, modifiers: KeyModifiers.from(names: modifiers))
             }
 
-        case .promptInject(let promptText, let submit):
+        case .promptInject(let promptText, let submit, let deleteCount):
             if !isMockMode && !AXIsProcessTrusted() {
                 sendEncodable(
                     ErrorMessage(code: "permission_denied", message: "需要开启辅助功能权限以注入键盘和文本"),
@@ -1962,8 +1962,8 @@ public final class RemoteEngine: ObservableObject {
                 sendEncodable(PromptAckMessage(ok: false, length: promptText.count, submitted: false), to: session)
                 return
             }
-            inputHandler.injectPrompt(text: promptText, submit: submit)
-            if let mock = captureSource as? MockCaptureProvider {
+            inputHandler.injectPrompt(text: promptText, submit: submit, deleteCount: deleteCount)
+            if !promptText.isEmpty, let mock = captureSource as? MockCaptureProvider {
                 mock.recordMockPrompt(promptText)
             }
             if submit {

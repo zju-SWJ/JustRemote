@@ -842,6 +842,60 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertNil(NativeKeyboardRouter.dictationDelta(previous: "你好世界", current: "你好世界"))
     }
 
+    func testStreamingVoiceASRShadowDiffZeroDuplication() throws {
+        // Simulate WeChat Input 3-pass streaming Voice ASR refinement into a remote Mac text buffer
+        var macBuffer = ""
+        var shadow = ""
+
+        func applyPass(_ nextUITextViewText: String) -> TextDiff {
+            let d = NativeKeyboardRouter.diff(previous: shadow, current: nextUITextViewText)
+            shadow = nextUITextViewText
+            if d.deleteCount > 0 {
+                macBuffer.removeLast(min(d.deleteCount, macBuffer.count))
+            }
+            macBuffer.append(d.insertText)
+            return d
+        }
+
+        // Pass 1: Rough initial recognition
+        let d1 = applyPass("不是你是，是怎么")
+        XCTAssertEqual(d1, TextDiff(deleteCount: 0, insertText: "不是你是，是怎么"))
+        XCTAssertEqual(macBuffer, "不是你是，是怎么")
+
+        // Pass 2: Full sentence rewrite (common prefix = 0 -> deletes all 8 chars, inserts revised sentence)
+        let d2 = applyPass("你是怎么区分这个的？")
+        XCTAssertEqual(d2, TextDiff(deleteCount: 8, insertText: "你是怎么区分这个的？"))
+        XCTAssertEqual(macBuffer, "你是怎么区分这个的？")
+
+        // Pass 3: Partial refinement preserving common prefix "你是怎么区分" (6 chars)
+        let d3 = applyPass("你是怎么区分到底要指纹解锁还是面部解锁的呢？")
+        XCTAssertEqual(d3, TextDiff(deleteCount: 4, insertText: "到底要指纹解锁还是面部解锁的呢？"))
+        XCTAssertEqual(macBuffer, "你是怎么区分到底要指纹解锁还是面部解锁的呢？")
+
+        // Pass 4: No-op identical update -> empty diff
+        let d4 = applyPass("你是怎么区分到底要指纹解锁还是面部解锁的呢？")
+        XCTAssertTrue(d4.isEmpty)
+
+        // Backspace-only & emoji grapheme cluster safety
+        let dEmoji = NativeKeyboardRouter.diff(previous: "你好👨‍👩‍👧‍👦", current: "你好")
+        XCTAssertEqual(dEmoji, TextDiff(deleteCount: 1, insertText: ""))
+
+        // Verify wire JSON includes optional `deleteCount` when non-nil and omits when nil
+        let withDeleteJSON = try XCTUnwrap(ClientMessageEncoder.encodeJSON(
+            ClientMessageEncoder.PromptInjectMessage(text: "到底", submit: false, deleteCount: 4)
+        ))
+        let withDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(withDeleteJSON.utf8)) as? [String: Any])
+        XCTAssertEqual(withDict["type"] as? String, "promptInject")
+        XCTAssertEqual(withDict["text"] as? String, "到底")
+        XCTAssertEqual(withDict["deleteCount"] as? Int, 4)
+
+        let noDeleteJSON = try XCTUnwrap(ClientMessageEncoder.encodeJSON(
+            ClientMessageEncoder.PromptInjectMessage(text: "hello", submit: false)
+        ))
+        let noDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(noDeleteJSON.utf8)) as? [String: Any])
+        XCTAssertNil(noDict["deleteCount"])
+    }
+
     @MainActor
     func testPrivacyStateLocalOverrideAlertAndLegacyQuickDockMigration() throws {
         // 1. Decode S2C privacyState with reason = localOverride -> sets privacyOverrideAlert = true

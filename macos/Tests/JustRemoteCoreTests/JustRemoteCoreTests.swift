@@ -2906,6 +2906,106 @@ final class JustRemoteCoreTests: XCTestCase {
         }
     }
 
+    // MARK: - 37. Streaming Voice ASR Atomic `deleteCount + text` FIFO Serialization
+
+    @MainActor
+    func testStreamingVoiceASRAtomicDeleteCountAndTextFIFOOrdering() async throws {
+        // 1) Protocol parsing: optional deleteCount, delete-only empty text, and 0...512 clamping
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"promptInject","text":"你是怎么区分这个的？","submit":false,"deleteCount":8}"#),
+            .promptInject(text: "你是怎么区分这个的？", submit: false, deleteCount: 8)
+        )
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"promptInject","text":"","submit":false,"deleteCount":3}"#),
+            .promptInject(text: "", submit: false, deleteCount: 3)
+        )
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"promptInject","text":"hi","deleteCount":9999}"#),
+            .promptInject(text: "hi", submit: false, deleteCount: 512)
+        )
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"promptInject","text":"hi","deleteCount":-4}"#),
+            .promptInject(text: "hi", submit: false, deleteCount: 0)
+        )
+
+        // 2) Dry-run InputInjector records atomic promptDiff for deleteCount > 0 (including delete-only)
+        let dryInjector = InputInjector(isDryRun: true)
+        dryInjector.injectPrompt(text: "", submit: false, deleteCount: 4)
+        dryInjector.injectPrompt(text: "替换文本", submit: false, deleteCount: 2)
+        XCTAssertEqual(dryInjector.recordedActions, [
+            .promptDiff(deleteCount: 4, text: "", submit: false),
+            .promptDiff(deleteCount: 2, text: "替换文本", submit: false)
+        ])
+
+        // 3) Simulated 3-pass WeChat Voice ASR rapid revision burst + delete-only pass inside ClipboardPasteCoordinator
+        var macTextBuffer = ""
+        var fakeClipboard = "user-original-clipboard"
+        var fakeChangeCount = 20
+        var snapshotCount = 0
+        var writeCount = 0
+        var eventLog: [String] = []
+
+        let coordinator = ClipboardPasteCoordinator<String>(
+            minBurstSpacingMs: 12,
+            backspaceDelayMs: 1,
+            submitDelayMs: 10,
+            restoreDelayMs: 70,
+            readChangeCount: { fakeChangeCount },
+            captureSnapshot: {
+                snapshotCount += 1
+                return fakeClipboard
+            },
+            writeString: { text in
+                writeCount += 1
+                fakeClipboard = text
+                fakeChangeCount += 1
+                return fakeChangeCount
+            },
+            restoreSnapshot: { saved in
+                fakeClipboard = saved
+                fakeChangeCount += 1
+            },
+            performBackspace: {
+                eventLog.append("BS")
+                if !macTextBuffer.isEmpty {
+                    macTextBuffer.removeLast()
+                }
+            },
+            performPaste: {
+                eventLog.append("PASTE:\(fakeClipboard)")
+                macTextBuffer.append(fakeClipboard)
+            },
+            performReturn: {
+                eventLog.append("RET")
+            }
+        )
+
+        // Rapid back-to-back streaming ASR revisions queued simultaneously:
+        // Pass 1: "不是你是，是怎么" (8 chars)
+        coordinator.enqueue(text: "不是你是，是怎么", submit: false, deleteCount: 0)
+        // Pass 2: replace all 8 chars -> "你是怎么区分这个的？" (10 chars)
+        coordinator.enqueue(text: "你是怎么区分这个的？", submit: false, deleteCount: 8)
+        // Pass 3: keep common prefix "你是怎么区分" (6 chars), delete 4 chars ("这个的？"), insert "到底要指纹解锁还是面部解锁的呢？"
+        coordinator.enqueue(text: "到底要指纹解锁还是面部解锁的呢？", submit: false, deleteCount: 4)
+        // Pass 4: delete-only trailing "？" (must NOT touch clipboard!)
+        coordinator.enqueue(text: "", submit: false, deleteCount: 1)
+
+        try await Task.sleep(nanoseconds: 250_000_000)
+
+        XCTAssertEqual(
+            macTextBuffer,
+            "你是怎么区分到底要指纹解锁还是面部解锁的呢",
+            "Reconstructed Mac text after 3-pass Voice ASR burst must have ZERO duplication"
+        )
+        XCTAssertEqual(snapshotCount, 1, "Whole Voice ASR burst must snapshot user clipboard once")
+        XCTAssertEqual(writeCount, 3, "Delete-only request must NOT mutate clipboard")
+        XCTAssertEqual(fakeClipboard, "user-original-clipboard", "User clipboard must be cleanly restored after burst")
+        // Verify exact serialized ordering: Pass 1 paste -> 8x BS -> Pass 2 paste -> 4x BS -> Pass 3 paste -> 1x BS
+        XCTAssertEqual(eventLog.first, "PASTE:不是你是，是怎么")
+        XCTAssertEqual(eventLog.last, "BS")
+        XCTAssertEqual(eventLog.filter { $0 == "BS" }.count, 13)
+    }
+
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {
         var types: [UInt8] = []
         let bytes = Array(data)

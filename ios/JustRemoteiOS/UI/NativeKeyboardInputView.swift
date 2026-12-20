@@ -7,6 +7,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
     @ObservedObject var client: RemoteClient
     @Binding var isActive: Bool
     var hasBiometricPassword: Bool
+    var resetShadowSignal: Int = 0
     var language: AppLanguage
 
     func makeCoordinator() -> Coordinator {
@@ -21,7 +22,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         }
         tv.onDictationFinished = { [weak coordinator = context.coordinator, weak tv] in
             guard let tv else { return }
-            coordinator?.flushDictationBufferIfNeeded(tv)
+            coordinator?.syncPendingTextIfNeeded(tv)
         }
 
         let accessory = MacKeyboardAccessoryBar(
@@ -51,6 +52,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         context.coordinator.isActiveBinding = $isActive
         context.coordinator.accessoryBar?.updateBiometricKeyVisibility(isVisible: hasBiometricPassword)
         context.coordinator.accessoryBar?.updateAccessibility(language: language)
+        context.coordinator.handleResetSignalIfNeeded(resetShadowSignal, textView: uiView)
 
         if isActive {
             if !uiView.isFirstResponder {
@@ -61,13 +63,13 @@ struct NativeKeyboardInputView: UIViewRepresentable {
             }
         } else {
             if uiView.isFirstResponder {
-                context.coordinator.flushDictationBufferIfNeeded(uiView)
+                context.coordinator.resetShadow(uiView)
                 uiView.resignFirstResponder()
             }
         }
     }
 
-    // MARK: - Coordinator (Apple IME, WeChat/Sogou Third-Party IME, Dictation & Sticky Modifier Routing)
+    // MARK: - Coordinator (Common-Prefix Shadow Diff for Apple IME, WeChat/Sogou Streaming Voice ASR & Sticky Modifiers)
 
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
@@ -77,14 +79,22 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         weak var accessoryBar: MacKeyboardAccessoryBar?
 
         private var stickyModifiers: Set<String> = []
+        private var committedShadow: String = ""
         private var isMutatingText: Bool = false
-        private var dictationActive: Bool = false
-        private var lastDictationText: String = ""
+        private var lastResetSignal: Int = 0
 
         init(client: RemoteClient, isActiveBinding: Binding<Bool>) {
             self.client = client
             self.isActiveBinding = isActiveBinding
             super.init()
+        }
+
+        func handleResetSignalIfNeeded(_ signal: Int, textView: UITextView) {
+            guard signal != lastResetSignal else { return }
+            lastResetSignal = signal
+            // User moved/clicked Mac cursor -> start a fresh shadow unless IME is mid-composition.
+            guard textView.markedTextRange == nil else { return }
+            resetShadow(textView)
         }
 
         func toggleModifier(_ mod: String) {
@@ -100,7 +110,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         func sendAccessoryKey(key: String, code: String) {
             HapticFeedback.light()
             if let tv = textView {
-                flushDictationBufferIfNeeded(tv)
+                resetShadow(tv)
             }
             let mods = Array(stickyModifiers)
             client.sendKeyCombo(key: key, code: code, modifiers: mods)
@@ -112,6 +122,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
 
         func handleEmptyBackspace() {
             HapticFeedback.light()
+            committedShadow = ""
             let mods = Array(stickyModifiers)
             client.sendKeyCombo(key: "Backspace", code: "Backspace", modifiers: mods)
             if !stickyModifiers.isEmpty {
@@ -123,7 +134,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         func dismissKeyboard() {
             HapticFeedback.selection()
             if let tv = textView {
-                flushDictationBufferIfNeeded(tv)
+                resetShadow(tv)
                 tv.resignFirstResponder()
             }
             if isActiveBinding.wrappedValue {
@@ -134,7 +145,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         func triggerBiometricUnlock() {
             HapticFeedback.light()
             if let tv = textView {
-                flushDictationBufferIfNeeded(tv)
+                resetShadow(tv)
             }
             let remoteClient = client
             Task { @MainActor in
@@ -143,12 +154,17 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            flushDictationBufferIfNeeded(textView)
+            resetShadow(textView)
             if isActiveBinding.wrappedValue {
                 DispatchQueue.main.async {
                     self.isActiveBinding.wrappedValue = false
                 }
             }
+        }
+
+        func syncPendingTextIfNeeded(_ textView: UITextView) {
+            guard !isMutatingText, textView.markedTextRange == nil else { return }
+            textViewDidChange(textView)
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -160,60 +176,67 @@ struct NativeKeyboardInputView: UIViewRepresentable {
             }
 
             let currentText = textView.text ?? ""
-            let isDictatingNow = (textView.textInputMode?.primaryLanguage == "dictation")
+            let diff = NativeKeyboardRouter.diff(previous: committedShadow, current: currentText)
+            guard !diff.isEmpty else { return }
 
-            if isDictatingNow {
-                dictationActive = true
-                lastDictationText = currentText
-                if currentText.contains("\n") {
-                    flushDictationBufferIfNeeded(textView)
+            // Sticky Mac modifiers (`⌘`/`⌥`/`⌃`) + single newly typed character -> send shortcut combo without polluting shadow.
+            if !stickyModifiers.isEmpty && diff.deleteCount == 0 && diff.insertText.count == 1 {
+                let result = NativeKeyboardRouter.route(
+                    committed: diff.insertText,
+                    stickyModifiers: Array(stickyModifiers)
+                )
+                for event in result.events {
+                    switch event {
+                    case .keyCombo(let key, let code, let modifiers):
+                        client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
+                    case .text(let text):
+                        client.sendText(text)
+                    }
                 }
+                if result.shouldClearStickyModifiers {
+                    stickyModifiers.removeAll()
+                    accessoryBar?.syncModifiers(stickyModifiers)
+                }
+                setTextViewText(textView, to: committedShadow)
                 return
             }
 
-            if dictationActive {
-                flushDictationBufferIfNeeded(textView)
+            // Newline commit (Return key or multi-line paste/dictation): send diff segments + Enter, then start a fresh shadow.
+            if diff.insertText.contains("\n") {
+                let segments = diff.insertText.split(separator: "\n", omittingEmptySubsequences: false)
+                for (index, segment) in segments.enumerated() {
+                    let piece = String(segment)
+                    if index == 0 {
+                        if diff.deleteCount > 0 || !piece.isEmpty {
+                            client.sendTextDiff(deleteCount: diff.deleteCount, insertText: piece)
+                        }
+                    } else {
+                        client.sendKeyCombo(key: "Enter", code: "Enter", modifiers: [])
+                        if !piece.isEmpty {
+                            client.sendTextDiff(deleteCount: 0, insertText: piece)
+                        }
+                    }
+                }
+                resetShadow(textView)
                 return
             }
 
-            guard !currentText.isEmpty else { return }
-            clearTextView(textView)
-            dispatchCommittedText(currentText)
+            // Standard typing & streaming third-party Voice ASR refinement (WeChat Input, Sogou, iFlytek, Apple Dictation):
+            // Keep `textView.text` intact so subsequent ASR passes can replace/refine in-place and diff cleanly!
+            committedShadow = currentText
+            client.sendTextDiff(deleteCount: diff.deleteCount, insertText: diff.insertText)
         }
 
-        func flushDictationBufferIfNeeded(_ textView: UITextView) {
-            guard dictationActive || !lastDictationText.isEmpty else { return }
-            let finalized = textView.text ?? lastDictationText
-            dictationActive = false
-            lastDictationText = ""
-            clearTextView(textView)
-            guard !finalized.isEmpty else { return }
-            dispatchCommittedText(finalized)
+        func resetShadow(_ textView: UITextView) {
+            committedShadow = ""
+            setTextViewText(textView, to: "")
         }
 
-        private func clearTextView(_ textView: UITextView) {
+        private func setTextViewText(_ textView: UITextView, to newText: String) {
+            guard (textView.text ?? "") != newText else { return }
             isMutatingText = true
-            textView.text = ""
+            textView.text = newText
             isMutatingText = false
-        }
-
-        private func dispatchCommittedText(_ committed: String) {
-            let result = NativeKeyboardRouter.route(
-                committed: committed,
-                stickyModifiers: Array(stickyModifiers)
-            )
-            for event in result.events {
-                switch event {
-                case .keyCombo(let key, let code, let modifiers):
-                    client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
-                case .text(let text):
-                    client.sendText(text)
-                }
-            }
-            if result.shouldClearStickyModifiers {
-                stickyModifiers.removeAll()
-                accessoryBar?.syncModifiers(stickyModifiers)
-            }
         }
     }
 }

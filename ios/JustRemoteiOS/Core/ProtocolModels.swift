@@ -883,6 +883,13 @@ public enum ClientMessageEncoder {
         public let type = "promptInject"
         public let text: String
         public let submit: Bool
+        public let deleteCount: Int?
+
+        public init(text: String, submit: Bool, deleteCount: Int? = nil) {
+            self.text = text
+            self.submit = submit
+            self.deleteCount = deleteCount
+        }
     }
 
     public struct TypePasswordMessage: Encodable, Sendable {
