@@ -4,6 +4,10 @@ import Foundation
 import os
 @preconcurrency import Speech
 
+public extension Notification.Name {
+    static let justRemoteSuspendAudioForDictation = Notification.Name("com.sunwujie.justremote.suspendAudioForDictation")
+}
+
 // MARK: - Apple-Native Keyboard-Free Voice-to-Text Engine (`SFSpeechRecognizer` + `AVAudioEngine`)
 
 /// Streams live microphone audio into Apple's native `SFSpeechRecognizer` without summoning
@@ -53,6 +57,7 @@ public final class VoiceDictationEngine: ObservableObject {
     }
 
     private var activeSession: ActiveRecognitionSession?
+    private var activeErrorHandler: ((String) -> Void)?
     private var sessionGeneration: UInt64 = 0
     private var startTask: Task<Void, Never>?
 
@@ -147,6 +152,10 @@ public final class VoiceDictationEngine: ObservableObject {
             return
         }
 
+        // Synchronously suspend Mac AudioPlayer engine BEFORE switching AVAudioSession to .playAndRecord
+        // so AudioPlayer's AVAudioEngineConfigurationChange observer never fights the microphone session!
+        NotificationCenter.default.post(name: .justRemoteSuspendAudioForDictation, object: nil)
+
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(
@@ -174,23 +183,19 @@ public final class VoiceDictationEngine: ObservableObject {
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
-        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
-            onAudioSessionNeedsRestore?()
-            onError(L10n.tr("未检测到可用的麦克风输入", "No active microphone input found", language: language))
-            return
-        }
+        let rawFormat = inputNode.outputFormat(forBus: 0)
+        let tapFormat: AVAudioFormat? = (rawFormat.sampleRate > 0 && rawFormat.channelCount > 0) ? rawFormat : nil
 
-        let tapBridge = AudioTapBridge(request: request) { [weak self] level in
+        let tapBridge = AudioTapBridge(request: request) { @Sendable [weak self] level in
             Task { @MainActor [weak self] in
                 guard let self, self.sessionGeneration == generation, self.isListening else { return }
                 self.audioLevel = level
             }
         }
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
-            tapBridge.handle(buffer)
-        }
+        // CRITICAL (Swift 6): installTap MUST be registered from a `nonisolated` function so the
+        // closure does NOT inherit `@MainActor` isolation and crash with `_dispatch_assert_queue_fail`
+        // on CoreAudio's realtime audio thread!
+        Self.installAudioTap(on: inputNode, format: tapFormat, bridge: tapBridge)
 
         engine.prepare()
         do {
@@ -204,14 +209,17 @@ public final class VoiceDictationEngine: ObservableObject {
 
         let sessionBox = ActiveRecognitionSession(audioEngine: engine, recognitionRequest: request)
         self.activeSession = sessionBox
+        self.activeErrorHandler = onError
         self.isListening = true
         self.liveTranscript = ""
         self.audioLevel = 0
 
-        sessionBox.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            let transcriptText = result?.bestTranscription.formattedString
-            let isFinal = result?.isFinal ?? false
-            let errorMessage = error?.localizedDescription
+        // CRITICAL (Swift 6): recognitionTask MUST also be registered from a `nonisolated` function so
+        // Speech's background XPC callback thread never hits a `@MainActor` runtime assertion!
+        sessionBox.recognitionTask = Self.startRecognitionTask(
+            recognizer: recognizer,
+            request: request
+        ) { @Sendable [weak self] transcriptText, isFinal, errorMessage in
             Task { @MainActor [weak self] in
                 guard let self, self.sessionGeneration == generation else { return }
                 if let transcriptText {
@@ -220,11 +228,41 @@ public final class VoiceDictationEngine: ObservableObject {
                 if let errorMessage, !isFinal {
                     // Only surface error if session wasn't intentionally stopped/cancelled and no transcript arrived.
                     if self.isListening && self.liveTranscript.isEmpty {
+                        let handler = self.activeErrorHandler
                         self.tearDownSession(clearTranscript: true)
-                        onError(errorMessage)
+                        handler?(errorMessage)
                     }
                 }
             }
+        }
+    }
+
+    /// Registers `AVAudioInputNode.installTap` strictly outside `@MainActor` isolation so CoreAudio's
+    /// realtime render thread never traps on Swift 6's MainActor executor check.
+    private nonisolated static func installAudioTap(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat?,
+        bridge: AudioTapBridge
+    ) {
+        inputNode.removeTap(onBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            bridge.handle(buffer)
+        }
+    }
+
+    /// Registers `SFSpeechRecognizer.recognitionTask` strictly outside `@MainActor` isolation so
+    /// Speech's XPC callback queue never traps on Swift 6's MainActor executor check.
+    private nonisolated static func startRecognitionTask(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onResult: @escaping @Sendable (String?, Bool, String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, error in
+            onResult(
+                result?.bestTranscription.formattedString,
+                result?.isFinal ?? false,
+                error?.localizedDescription
+            )
         }
     }
 
@@ -236,6 +274,7 @@ public final class VoiceDictationEngine: ObservableObject {
 
         activeSession?.invalidate()
         activeSession = nil
+        activeErrorHandler = nil
 
         isListening = false
         audioLevel = 0
@@ -291,6 +330,7 @@ private final class AudioTapBridge: @unchecked Sendable {
     }
 
     func handle(_ buffer: AVAudioPCMBuffer) {
+        guard buffer.frameLength > 0 else { return }
         request.append(buffer)
 
         let now = CFAbsoluteTimeGetCurrent()

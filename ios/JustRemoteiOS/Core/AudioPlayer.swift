@@ -181,6 +181,14 @@ public final class AudioPlayer: @unchecked Sendable {
         }
     }
 
+    /// Synchronously pauses `AVAudioEngine` without deactivating `AVAudioSession` so
+    /// `VoiceDictationEngine` can switch to `.playAndRecord` without `AVAudioEngineConfigurationChange` fighting it.
+    public func suspendSynchronouslyForDictation() {
+        queue.sync {
+            stopLocked(deactivateSession: false)
+        }
+    }
+
     /// Instantaneous 0ms clickless mute/unmute without tearing down the audio stream or unmuting Mac speakers.
     public func setMuted(_ muted: Bool) {
         queue.async { [weak self] in

@@ -257,6 +257,7 @@ public final class RemoteClient: ObservableObject {
     private var lastNetworkSatisfied: Bool = true
     private var lastInterfaceTypes: Set<NWInterface.InterfaceType> = []
     private nonisolated(unsafe) var intentObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var dictationSuspendObserver: NSObjectProtocol?
 
     private var sessionNonce: UInt64 = 0
     private var reconnectAttempt: Int = 0
@@ -309,10 +310,22 @@ public final class RemoteClient: ObservableObject {
                 self?.connectPrimaryHostFromIntent()
             }
         }
+
+        let playerForDictation = self.audioPlayer
+        self.dictationSuspendObserver = NotificationCenter.default.addObserver(
+            forName: .justRemoteSuspendAudioForDictation,
+            object: nil,
+            queue: nil
+        ) { _ in
+            playerForDictation.suspendSynchronouslyForDictation()
+        }
     }
 
     deinit {
         if let observer = intentObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = dictationSuspendObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         pathMonitor?.cancel()
@@ -405,6 +418,12 @@ public final class RemoteClient: ObservableObject {
                 self.onPiPAudioSessionActivated?()
             }
         }
+    }
+
+    /// Synchronously suspends Mac audio playback before `VoiceDictationEngine` switches
+    /// `AVAudioSession` to `.playAndRecord` so two `AVAudioEngine` instances never collide.
+    public func suspendAudioForDictation() {
+        audioPlayer.suspendSynchronouslyForDictation()
     }
 
     /// Restores `.playback` (`.moviePlayback`) audio session & Mac audio engine cleanly
