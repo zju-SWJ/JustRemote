@@ -815,6 +815,8 @@ public final class RemoteEngine: ObservableObject {
     private var clipboardWatcherTask: Task<Void, Never>?
     private var clipboardSyncEvaluator = ClipboardSyncEvaluator()
     private var screenLockObservers: [NSObjectProtocol] = []
+    private var wakeObserver: NSObjectProtocol?
+    private var listenerRecoveryTask: Task<Void, Never>?
     private var lastBroadcastScreenLocked: Bool? = nil
     /// Monotonic actor-reentrancy guards ensuring stale disconnect/resize tasks never stomp a live reconnect or stopped host.
     private var lifecycleGeneration: UInt64 = 0
@@ -1003,6 +1005,7 @@ public final class RemoteEngine: ObservableObject {
 
             startBackgroundLoops()
             startScreenLockObservers()
+            startWakeObserver()
         } catch {
             self.lastError = error.localizedDescription
             self.isRunning = false
@@ -1022,6 +1025,9 @@ public final class RemoteEngine: ObservableObject {
         cursorSyncTask = nil
         stopClipboardWatcher()
         stopScreenLockObservers()
+        stopWakeObserver()
+        listenerRecoveryTask?.cancel()
+        listenerRecoveryTask = nil
         fileDropReceiver.cancelAll()
 
         await disablePrivacyAndAudioSafely()
@@ -1255,6 +1261,12 @@ public final class RemoteEngine: ObservableObject {
         server.onTextMessage = { [weak self] session, text in
             guard let self else { return }
             self.handleIncomingText(session: session, text: text)
+        }
+
+        server.onListenerFailed = { [weak self] errorDescription in
+            Task { @MainActor [weak self] in
+                self?.scheduleListenerRecovery(reason: errorDescription)
+            }
         }
 
         captureSource.onFrame = { [weak self] frame in
@@ -1641,6 +1653,70 @@ public final class RemoteEngine: ObservableObject {
         lastBroadcastScreenLocked = locked
         if let text = encodeJSONString(ScreenLockStateMessage(locked: locked)) {
             server.broadcastText(text)
+        }
+    }
+
+    private func startWakeObserver() {
+        stopWakeObserver()
+        guard !isMockMode else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemDidWake()
+            }
+        }
+    }
+
+    private func stopWakeObserver() {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+    }
+
+    private func handleSystemDidWake() async {
+        guard isRunning else { return }
+        if !server.isRunning {
+            scheduleListenerRecovery(reason: "macOS wake")
+        }
+        await refreshNetwork()
+        handleScreenLockStateChanged(locked: Self.isScreenLocked())
+    }
+
+    private func scheduleListenerRecovery(reason: String) {
+        guard isRunning, listenerRecoveryTask == nil else { return }
+        let generation = lifecycleGeneration
+        listenerRecoveryTask = Task { @MainActor [weak self] in
+            defer { self?.listenerRecoveryTask = nil }
+            let delaysMs: [UInt64] = [300, 1000, 2500, 5000]
+            for delay in delaysMs {
+                guard !Task.isCancelled,
+                      let self,
+                      self.isRunning,
+                      self.lifecycleGeneration == generation else {
+                    return
+                }
+                if self.server.isRunning { return }
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled,
+                      self.isRunning,
+                      self.lifecycleGeneration == generation,
+                      !self.server.isRunning else {
+                    return
+                }
+                do {
+                    let boundPort = try await self.server.start()
+                    self.port = boundPort
+                    self.lastError = nil
+                    await self.refreshNetwork()
+                    return
+                } catch {
+                    self.lastError = error.localizedDescription
+                }
+            }
         }
     }
 

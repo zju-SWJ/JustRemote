@@ -229,7 +229,8 @@ public final class AudioPlayer: @unchecked Sendable {
             case .ended:
                 self.isInterrupted = false
                 guard self.isAudioSessionActive || self.isStarted else { return }
-                guard options.contains(.shouldResume) else { return }
+                // Reactivate `.playback` even when iOS omits `.shouldResume` (e.g. after Siri / WeChat voice),
+                // so automatic inline PiP never dies silently on the next swipe home.
                 self.configureAudioSessionLocked(active: true)
                 if self.isStarted {
                     self.engine.mainMixerNode.outputVolume = self.isMuted ? 0.0 : 1.0

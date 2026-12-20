@@ -336,6 +336,14 @@ final class RemoteCanvasViewController: UIViewController {
         if let pipController, pipController.isPictureInPictureActive {
             pipController.stopPictureInPicture()
         }
+        // Reconcile stuck `isPiPActive` when user bounces back mid-PiP transition and iOS aborts without firing DidStop.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self else { return }
+            if self.pipController?.isPictureInPictureActive != true && self.client.isPiPActive {
+                self.client.setPiPMode(false)
+            }
+        }
     }
 
     @objc private func handleSoftwareKeyboardDidHide() {
@@ -561,7 +569,7 @@ final class RemoteCanvasViewController: UIViewController {
         let nx = client.cursorState.x
         let ny = client.cursorState.y
         if pressed {
-            client.cancelTrackpadInput?()
+            client.cancelAllTouchInput()
             onCanvasInteraction?()
             pressedMouseButtons.insert(button)
             client.sendMouseDown(nx: nx, ny: ny, button: button)
@@ -666,11 +674,30 @@ extension RemoteCanvasViewController: AVPictureInPictureControllerDelegate {
         }
     }
 
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if UIApplication.shared.applicationState == .active {
+                self.pipController?.stopPictureInPicture()
+            } else {
+                self.client.setPiPMode(true)
+            }
+        }
+    }
+
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(
         _ pictureInPictureController: AVPictureInPictureController
     ) {
         Task { @MainActor [weak self] in
-            self?.client.setPiPMode(false)
+            guard let self else { return }
+            self.client.setPiPMode(false)
+            let renderer = self.surfaceView.displayLayerForPiP.sampleBufferRenderer
+            if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
+                self.surfaceView.flushVideoRenderer()
+                self.client.sendAction(.requestKeyframe)
+            }
         }
     }
 
@@ -1127,6 +1154,9 @@ private final class RemoteCanvasSurfaceView: UIView {
             self?.onToggleKeyboard?()
         }
         touchController = controller
+        client.cancelCanvasInput = { [weak self] in
+            self?.touchController?.cancelInput()
+        }
     }
 
     private func setupIndirectHoverFallback() {
@@ -1344,7 +1374,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         client.reportVideoRendererFailure(encoding: encoding)
     }
 
-    private func flushVideoRenderer() {
+    func flushVideoRenderer() {
         // Keep last displayed frame / crisp tile visible while flushing pipeline (never flash black).
         videoLayer.sampleBufferRenderer.flush()
         keepControlTimebaseRunning()

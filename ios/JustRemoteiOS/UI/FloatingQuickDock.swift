@@ -106,17 +106,26 @@ struct UnifiedFloatingPill: View {
                 expandedPill(containerSize: containerSize)
                     .transition(.opacity.combined(with: .scale(scale: 0.88)))
             } else {
-                tuckedEdgeSliver
+                tuckedEdgeSliver(containerSize: containerSize)
                     .transition(.opacity.combined(with: .scale(scale: 0.82)))
             }
         }
     }
 
-    /// Sleek `38pt`-thick Liquid Glass edge capsule rendering `collapsedItems` (0–3 user-ordered items) + fixed expand anchor (`● <`).
-    /// Applies `.adaptiveGlass` directly on the stack container so icons render INSIDE the iOS 26/27 Liquid Glass content layer with full crisp contrast.
-    private var tuckedEdgeSliver: some View {
+    private func collapsedLength(for containerSize: CGSize) -> CGFloat {
         let isVertical = (anchor != .top)
-        let visualLen = collapsedVisualLength
+        let maxLen = isVertical
+            ? max(containerSize.height - 16, 44)
+            : max(containerSize.width - 16, 44)
+        return min(collapsedVisualLength, maxLen)
+    }
+
+    /// Sleek `38pt`-thick Liquid Glass edge capsule rendering `collapsedItems` (0–4 user-ordered items) + fixed expand anchor.
+    /// Applies `.adaptiveGlass` directly on the stack container so icons render INSIDE the iOS 26/27 Liquid Glass content layer with full crisp contrast.
+    private func tuckedEdgeSliver(containerSize: CGSize) -> some View {
+        let isVertical = (anchor != .top)
+        let finalLen = collapsedLength(for: containerSize)
+        let needsScroll = collapsedVisualLength > finalLen + 0.5
         let chevronName: String = {
             switch anchor {
             case .trailing: return "chevron.left"
@@ -140,7 +149,7 @@ struct UnifiedFloatingPill: View {
 
         return Group {
             if isVertical {
-                VStack(spacing: 0) {
+                let content = VStack(spacing: 0) {
                     ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
                         capsuleActionButton(action, compact: true, isVertical: true)
                         if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
@@ -153,9 +162,14 @@ struct UnifiedFloatingPill: View {
                         expandButton
                     }
                 }
-                .frame(width: 38, height: visualLen)
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: false) { content }
+                        .frame(width: 38, height: finalLen)
+                } else {
+                    content.frame(width: 38, height: finalLen)
+                }
             } else {
-                HStack(spacing: 0) {
+                let content = HStack(spacing: 0) {
                     ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
                         capsuleActionButton(action, compact: true, isVertical: false)
                         if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
@@ -168,7 +182,12 @@ struct UnifiedFloatingPill: View {
                         expandButton
                     }
                 }
-                .frame(width: visualLen, height: 38)
+                if needsScroll {
+                    ScrollView(.horizontal, showsIndicators: false) { content }
+                        .frame(width: finalLen, height: 38)
+                } else {
+                    content.frame(width: finalLen, height: 38)
+                }
             }
         }
         .adaptiveGlass(in: Capsule(), interactive: true)
@@ -456,9 +475,10 @@ struct UnifiedFloatingPill: View {
     private func clampedX(_ x: CGFloat, in width: CGFloat) -> CGFloat {
         let pad = Self.edgeInset
         let maxExpandedW = max(min(width * 0.78, width - 20), 120)
+        let maxCollapsedW = max(width - 16, 44)
         let desiredHalfW: CGFloat = isExpanded
             ? (anchor == .top ? min(naturalExpandedLength, maxExpandedW) * 0.5 : 24)
-            : (anchor == .top ? collapsedVisualLength * 0.5 : 19)
+            : (anchor == .top ? min(collapsedVisualLength, maxCollapsedW) * 0.5 : 19)
         let minX = min(pad + desiredHalfW, width * 0.5)
         let maxX = max(width - pad - desiredHalfW, width * 0.5)
         return min(max(x, minX), maxX)
@@ -467,9 +487,10 @@ struct UnifiedFloatingPill: View {
     private func clampedY(_ y: CGFloat, in height: CGFloat) -> CGFloat {
         let pad = Self.edgeInset
         let maxExpandedH = max(min(height * 0.78, height - 20), 88)
+        let maxCollapsedH = max(height - 16, 44)
         let desiredHalfH: CGFloat = isExpanded
             ? (anchor == .top ? 24 : min(naturalExpandedLength, maxExpandedH) * 0.5)
-            : (anchor == .top ? 19 : collapsedVisualLength * 0.5)
+            : (anchor == .top ? 19 : min(collapsedVisualLength, maxCollapsedH) * 0.5)
         let minY = min(pad + desiredHalfH, height * 0.5)
         let maxY = max(height - pad - desiredHalfH, height * 0.5)
         return min(max(y, minY), maxY)

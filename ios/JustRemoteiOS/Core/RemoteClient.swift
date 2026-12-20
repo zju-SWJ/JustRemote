@@ -164,8 +164,8 @@ public final class RemoteClient: ObservableObject {
     @Published public private(set) var adaptingDisplayReason: DisplayAdaptationReason = .initialConnect
     @Published public var isObserveOnly: Bool = false {
         willSet {
-            // Release a locked drag before the observe-only input guard takes effect.
-            if newValue != isObserveOnly { cancelTrackpadInput?() }
+            // Release any active drag across both full-screen canvas and half-fold trackpad.
+            if newValue != isObserveOnly { cancelAllTouchInput() }
         }
     }
     @Published public private(set) var fileTransferProgress: Double?
@@ -200,6 +200,12 @@ public final class RemoteClient: ObservableObject {
     /// Local canvas pinch. A nil center uses the Mac cursor for indirect input.
     public var onCanvasPinch: ((Double, CGPoint?) -> Void)?
     var cancelTrackpadInput: (() -> Void)?
+    var cancelCanvasInput: (() -> Void)?
+
+    public func cancelAllTouchInput() {
+        cancelTrackpadInput?()
+        cancelCanvasInput?()
+    }
     /// Invoked on a clean 3-finger tap anywhere on canvas to toggle the native keyboard.
     public var onToggleKeyboard: (() -> Void)?
     /// Delivered on MainActor strictly after `AVAudioSession` `.playback` (`.moviePlayback`, no `.mixWithOthers`)
@@ -297,8 +303,8 @@ public final class RemoteClient: ObservableObject {
 
         let pConfig = URLSessionConfiguration.ephemeral
         pConfig.waitsForConnectivity = false
-        pConfig.timeoutIntervalForRequest = 0.65
-        pConfig.timeoutIntervalForResource = 1.0
+        pConfig.timeoutIntervalForRequest = 2.5
+        pConfig.timeoutIntervalForResource = 3.0
         self.probeSession = URLSession(configuration: pConfig)
 
         self.launchAutoConnectURL = Self.parseArgument("-JRAutoConnectURL", from: processArguments)
@@ -488,6 +494,8 @@ public final class RemoteClient: ObservableObject {
                     // Returning from live PiP: video pipeline stayed live; just verify liveness & audio.
                     armLivenessWatchdog(reason: L10n.tr("网络已恢复，正在重连", "Connection stale after resume"))
                 } else {
+                    // Re-arm `.playback` audio session so automatic inline PiP stays ready even if another app took audio focus.
+                    preparePiPAudioSession()
                     // Recover hardware AVSampleBufferVideoRenderer cleanly after iOS background suspension,
                     // and verify socket liveness within 1.2s so stale TCP connections trigger instant reconnect.
                     videoDecoder.reset(clearParameterSets: false)
@@ -500,6 +508,7 @@ public final class RemoteClient: ObservableObject {
                     audioPlayer.setMuted(isAudioMuted)
                     audioPlayer.start()
                 }
+                scheduleAutoUnlockIfNeeded()
             } else {
                 reconnectAttempt = 0
                 startConnectionAttempt(for: host, isReconnect: true)
@@ -576,9 +585,6 @@ public final class RemoteClient: ObservableObject {
     ) {
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
-        autoUnlockTask?.cancel()
-        autoUnlockTask = nil
-        isMacScreenLocked = false
         adaptingDisplayReason = reason
         isAdaptingDisplay = true
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = true }
@@ -627,9 +633,6 @@ public final class RemoteClient: ObservableObject {
         displayAdaptationTimeoutTask = nil
         displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = nil
-        autoUnlockTask?.cancel()
-        autoUnlockTask = nil
-        isMacScreenLocked = false
         isAdaptingDisplay = false
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = false }
         hasCompletedInitialDisplaySync = true
@@ -770,7 +773,7 @@ public final class RemoteClient: ObservableObject {
     // MARK: - Protocol Control Actions
 
     public func selectTarget(_ target: ActiveTarget) {
-        cancelTrackpadInput?()
+        cancelAllTouchInput()
         activeTarget = target
         hasConfirmedVideoFrame = false
         latestCrispTile = nil
@@ -1118,22 +1121,29 @@ public final class RemoteClient: ObservableObject {
             connectionState = .connecting(stage: L10n.tr("正在连接…", "Connecting…"))
         }
 
-        let candidates = host.probeCandidates
+        let isPureCellular = hasReceivedInitialPath
+            && lastInterfaceTypes.contains(.cellular)
+            && !lastInterfaceTypes.contains(.wifi)
+            && !lastInterfaceTypes.contains(.wiredEthernet)
+        let rawCandidates = host.probeCandidates
+        let candidates: [SavedMacHost.ProbeCandidate] = isPureCellular
+            ? rawCandidates.sorted { ($0.transport == .tailscale ? 0 : 1) < ($1.transport == .tailscale ? 0 : 1) }
+            : rawCandidates
         guard !candidates.isEmpty else {
             connectionState = .failed(L10n.tr("未配置可用的 Mac 地址", "No reachable Mac address configured"))
             return
         }
 
         let session = probeSession
+        let attemptIndex = reconnectAttempt
         connectTask = Task { [weak self] in
             guard let self else { return }
 
             var selected = await Self.selectBestCandidate(candidates: candidates, session: session)
             guard !Task.isCancelled, self.sessionNonce == nonce else { return }
 
-            // Zero-Config LAN Wake-on-LAN: if initial probe failed and we have the Mac's hardware MAC address,
-            // broadcast a 102B WoL magic packet once, wait briefly for NIC wakeup, and re-probe!
-            if selected == nil, !self.sentWoLForSession, let mac = host.macAddress, !mac.isEmpty {
+            // Zero-Config LAN Wake-on-LAN: only send on Wi-Fi/wired (useless on pure cellular 5G).
+            if selected == nil, !isPureCellular, !self.sentWoLForSession, let mac = host.macAddress, !mac.isEmpty {
                 self.sentWoLForSession = true
                 self.connectionState = .connecting(stage: L10n.tr("正在唤醒 Mac…", "Waking Mac…"))
                 _ = await Task.detached(priority: .utility) {
@@ -1145,10 +1155,8 @@ public final class RemoteClient: ObservableObject {
                 guard !Task.isCancelled, self.sessionNonce == nonce else { return }
             }
 
-            guard let chosen = selected ?? candidates.first else {
-                self.handleConnectionFailure(reason: L10n.tr("无法连接到 \(host.hostName)", "Cannot reach \(host.hostName)"), nonce: nonce)
-                return
-            }
+            let fallbackCandidate = candidates[attemptIndex % candidates.count]
+            let chosen = selected ?? fallbackCandidate
 
             if !isReconnect {
                 self.connectionState = .connecting(stage: L10n.tr("正在连接…", "Connecting…"))
@@ -2066,7 +2074,7 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func tearDownSocket(clearState: Bool) {
-        cancelTrackpadInput?()
+        cancelAllTouchInput()
         connectTask?.cancel()
         connectTask = nil
         wsConnectTimeoutTask?.cancel()
@@ -2237,29 +2245,40 @@ public final class RemoteClient: ObservableObject {
         if locked {
             if !wasLocked || isFreshConnect {
                 lockEpoch &+= 1
-                if hasBiometricPasswordForActiveHost && !isObserveOnly && autoUnlockEpochTriggered != lockEpoch {
-                    autoUnlockEpochTriggered = lockEpoch
-                    autoUnlockTask?.cancel()
-                    let expectedNonce = sessionNonce
-                    let expectedEpoch = lockEpoch
-                    autoUnlockTask = Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(350))
-                        guard !Task.isCancelled,
-                              let self,
-                              self.sessionNonce == expectedNonce,
-                              self.lockEpoch == expectedEpoch,
-                              self.connectionState.isConnected,
-                              self.isMacScreenLocked,
-                              !self.isObserveOnly else {
-                            return
-                        }
-                        await self.sendBiometricPassword(submit: true)
-                    }
-                }
+                scheduleAutoUnlockIfNeeded()
             }
         } else {
             autoUnlockTask?.cancel()
             autoUnlockTask = nil
+        }
+    }
+
+    private func scheduleAutoUnlockIfNeeded() {
+        guard isAppInForeground,
+              connectionState.isConnected,
+              isMacScreenLocked,
+              hasBiometricPasswordForActiveHost,
+              !isObserveOnly,
+              autoUnlockEpochTriggered != lockEpoch else {
+            return
+        }
+        autoUnlockEpochTriggered = lockEpoch
+        autoUnlockTask?.cancel()
+        let expectedNonce = sessionNonce
+        let expectedEpoch = lockEpoch
+        autoUnlockTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled,
+                  let self,
+                  self.isAppInForeground,
+                  self.sessionNonce == expectedNonce,
+                  self.lockEpoch == expectedEpoch,
+                  self.connectionState.isConnected,
+                  self.isMacScreenLocked,
+                  !self.isObserveOnly else {
+                return
+            }
+            await self.sendBiometricPassword(submit: true)
         }
     }
 

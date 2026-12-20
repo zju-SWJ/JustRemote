@@ -301,8 +301,11 @@ struct HoverMacBookDeck: View {
                             stickyModifiers: $stickyModifiers,
                             fnLayerActive: $fnLayerActive,
                             capsLockActive: $capsLockActive,
-                            onSendKeyCombo: { key, code, extra in
-                                sendKeyWithSticky(key: key, code: code, extraModifiers: extra)
+                            onSendKeyCombo: { key, code, extra, preserveSticky in
+                                sendKeyWithSticky(key: key, code: code, extraModifiers: extra, preserveSticky: preserveSticky)
+                            },
+                            onClearStickyModifiers: {
+                                stickyModifiers.removeAll()
                             },
                             onToggleCapsLock: {
                                 // Pure local Shift-Lock so letter case never cancels macOS CapsLock or leaves Mac stuck in CapsLock after disconnect.
@@ -346,15 +349,27 @@ struct HoverMacBookDeck: View {
             .padding(.bottom, bottomPad)
             .animation(.snappy(duration: 0.24), value: isKeyboardVisible)
             .animation(.snappy(duration: 0.22), value: isSystemKeyboardActive)
+            .onChange(of: isKeyboardVisible) { _, visible in
+                if !visible {
+                    fnLayerActive = false
+                    stickyModifiers.removeAll()
+                }
+            }
+            .onChange(of: isSystemKeyboardActive) { _, active in
+                if active {
+                    fnLayerActive = false
+                    stickyModifiers.removeAll()
+                }
+            }
         }
     }
 
     // MARK: - Helpers
 
-    private func sendKeyWithSticky(key: String, code: String, extraModifiers: [String]) {
+    private func sendKeyWithSticky(key: String, code: String, extraModifiers: [String], preserveSticky: Bool = false) {
         let merged = Array(stickyModifiers.symmetricDifference(extraModifiers))
         client.sendKeyCombo(key: key, code: code, modifiers: merged)
-        if !stickyModifiers.isEmpty {
+        if !preserveSticky && !stickyModifiers.isEmpty {
             stickyModifiers.removeAll()
         }
     }
@@ -510,7 +525,8 @@ private struct MacBookANSIKeyboard: View {
     @Binding var stickyModifiers: Set<String>
     @Binding var fnLayerActive: Bool
     @Binding var capsLockActive: Bool
-    let onSendKeyCombo: (String, String, [String]) -> Void
+    let onSendKeyCombo: (String, String, [String], Bool) -> Void
+    let onClearStickyModifiers: () -> Void
     let onToggleCapsLock: () -> Void
 
     private static let rows: [[MacKeySpec]] = [
@@ -641,9 +657,10 @@ private struct MacBookANSIKeyboard: View {
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
-                    supportsRepeat: true
+                    supportsRepeat: true,
+                    onRelease: { onClearStickyModifiers() }
                 ) { isRepeat in
-                    handleKeyTap(spec, haptic: !isRepeat)
+                    handleKeyTap(spec, haptic: !isRepeat, preserveSticky: true)
                 }
                 .frame(width: width, height: halfH)
             }
@@ -660,12 +677,13 @@ private struct MacBookANSIKeyboard: View {
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
-                    supportsRepeat: true
+                    supportsRepeat: true,
+                    onRelease: { onClearStickyModifiers() }
                 ) { isRepeat in
                     if !isRepeat {
                         HapticFeedback.light()
                     }
-                    onSendKeyCombo("ArrowUp", "ArrowUp", [])
+                    onSendKeyCombo("ArrowUp", "ArrowUp", [], true)
                 }
                 .frame(width: width, height: halfH)
                 .accessibilityLabel("Up Arrow")
@@ -677,12 +695,13 @@ private struct MacBookANSIKeyboard: View {
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
-                    supportsRepeat: true
+                    supportsRepeat: true,
+                    onRelease: { onClearStickyModifiers() }
                 ) { isRepeat in
                     if !isRepeat {
                         HapticFeedback.light()
                     }
-                    onSendKeyCombo("ArrowDown", "ArrowDown", [])
+                    onSendKeyCombo("ArrowDown", "ArrowDown", [], true)
                 }
                 .frame(width: width, height: halfH)
                 .accessibilityLabel("Down Arrow")
@@ -690,6 +709,7 @@ private struct MacBookANSIKeyboard: View {
             .frame(width: width, height: rowHeight)
 
         default:
+            let repeatable = (spec.code == "Backspace")
             MacKeycapButton(
                 title: primaryTitle(for: spec),
                 secondaryTopLabel: secondaryLegend(for: spec),
@@ -697,9 +717,10 @@ private struct MacBookANSIKeyboard: View {
                 isFunctionKey: isFunctionKey(spec),
                 isSpaceKey: isSpaceKey(spec),
                 compactFont: fnLayerActive && spec.fnLabel != nil,
-                supportsRepeat: spec.code == "Backspace"
+                supportsRepeat: repeatable,
+                onRelease: repeatable ? { onClearStickyModifiers() } : nil
             ) { isRepeat in
-                handleKeyTap(spec, haptic: !isRepeat)
+                handleKeyTap(spec, haptic: !isRepeat, preserveSticky: repeatable)
             }
             .frame(width: width, height: rowHeight)
             .accessibilityLabel(spokenLabel(for: spec))
@@ -764,7 +785,7 @@ private struct MacBookANSIKeyboard: View {
         return false
     }
 
-    private func handleKeyTap(_ spec: MacKeySpec, haptic: Bool = true) {
+    private func handleKeyTap(_ spec: MacKeySpec, haptic: Bool = true, preserveSticky: Bool = false) {
         switch spec.kind {
         case .fnToggle:
             if haptic { HapticFeedback.selection() }
@@ -788,14 +809,14 @@ private struct MacBookANSIKeyboard: View {
                 }
             }
             if fnLayerActive, let fnKey = spec.fnKey, let fnCode = spec.fnCode {
-                onSendKeyCombo(fnKey, fnCode, [])
+                onSendKeyCombo(fnKey, fnCode, [], false)
                 fnLayerActive = false
             } else {
                 var extra: [String] = []
                 if case .letter = spec.kind, capsLockActive {
                     extra.append("shift")
                 }
-                onSendKeyCombo(spec.key, spec.code, extra)
+                onSendKeyCombo(spec.key, spec.code, extra, preserveSticky)
             }
         }
     }
@@ -809,45 +830,66 @@ private struct MacKeycapButton: View {
     let isSpaceKey: Bool
     let compactFont: Bool
     var supportsRepeat: Bool = false
+    var onRelease: (() -> Void)? = nil
     let action: (Bool) -> Void
 
-    @State private var isRepeatingPress: Bool = false
+    /// `@GestureState` is ALWAYS reset by SwiftUI even when iOS cancels a gesture (notification, edge swipe, app background),
+    /// preventing runaway Backspace / Arrow key repeats.
+    @GestureState private var isGestureDown: Bool = false
+    @State private var isRepeatingActive: Bool = false
     @State private var repeatTask: Task<Void, Never>?
 
     private var cornerRadius: CGFloat { compactFont ? 4 : 5 }
 
+    private func stopRepeating(fireRelease: Bool) {
+        let wasActive = isRepeatingActive || repeatTask != nil
+        isRepeatingActive = false
+        repeatTask?.cancel()
+        repeatTask = nil
+        if fireRelease && wasActive {
+            onRelease?()
+        }
+    }
+
     var body: some View {
         if supportsRepeat {
             keyLabel
-                .modifier(MacKeycapSurface(isPressed: isRepeatingPress, isActive: isActive, cornerRadius: cornerRadius))
+                .modifier(MacKeycapSurface(isPressed: isRepeatingActive, isActive: isActive, cornerRadius: cornerRadius))
                 .gesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged { _ in
-                            guard !isRepeatingPress else { return }
-                            isRepeatingPress = true
-                            action(false)
-                            repeatTask?.cancel()
-                            repeatTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(380))
-                                while !Task.isCancelled {
-                                    action(true)
-                                    try? await Task.sleep(for: .milliseconds(65))
-                                }
-                            }
-                        }
-                        .onEnded { _ in
-                            isRepeatingPress = false
-                            repeatTask?.cancel()
-                            repeatTask = nil
+                        .updating($isGestureDown) { value, state, _ in
+                            let withinKey = abs(value.translation.width) <= 36 && abs(value.translation.height) <= 36
+                            state = withinKey
                         }
                 )
+                .onChange(of: isGestureDown) { _, down in
+                    if down {
+                        guard !isRepeatingActive else { return }
+                        isRepeatingActive = true
+                        action(false)
+                        repeatTask?.cancel()
+                        repeatTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(380))
+                            while !Task.isCancelled {
+                                action(true)
+                                try? await Task.sleep(for: .milliseconds(65))
+                            }
+                        }
+                    } else {
+                        stopRepeating(fireRelease: true)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+                    stopRepeating(fireRelease: true)
+                }
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
-                .accessibilityAction { action(false) }
+                .accessibilityAction {
+                    action(false)
+                    onRelease?()
+                }
                 .onDisappear {
-                    isRepeatingPress = false
-                    repeatTask?.cancel()
-                    repeatTask = nil
+                    stopRepeating(fireRelease: false)
                 }
         } else {
             Button {

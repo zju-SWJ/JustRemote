@@ -950,8 +950,13 @@ final class JustRemoteiOSTests: XCTestCase {
 
         // Case 5: Homophone correction on opening character does NOT falsely duplicate
         var acc4 = VoiceTranscriptAccumulator()
-        XCTAssertEqual(acc4.ingest(rawText: "清远控怎么用", firstSegmentTimestamp: 0), "清远控怎么用")
-        XCTAssertEqual(acc4.ingest(rawText: "轻远控怎么用", firstSegmentTimestamp: 0), "轻远控怎么用")
+        XCTAssertEqual(acc4.ingest(rawText: "清远控怎么用", firstSegmentTimestamp: 0, now: 100.0), "清远控怎么用")
+        XCTAssertEqual(acc4.ingest(rawText: "轻远控怎么用", firstSegmentTimestamp: 0, now: 100.2), "轻远控怎么用")
+
+        // Case 6: Short 2-char phrase followed by >= 1.0s wall-clock pause banks cleanly instead of overwriting
+        var acc5 = VoiceTranscriptAccumulator()
+        XCTAssertEqual(acc5.ingest(rawText: "好的", firstSegmentTimestamp: 0, now: 200.0), "好的")
+        XCTAssertEqual(acc5.ingest(rawText: "然后提交代码", firstSegmentTimestamp: 0, now: 201.4), "好的 然后提交代码")
     }
 
     @MainActor

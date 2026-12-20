@@ -85,6 +85,7 @@ public final class VoiceDictationEngine: ObservableObject {
     private var taskGeneration: UInt64 = 0
     private var transcriptAccumulator = VoiceTranscriptAccumulator()
     private var startTask: Task<Void, Never>?
+    private var sessionObservers: [NSObjectProtocol] = []
 
     public init() {}
 
@@ -279,7 +280,86 @@ public final class VoiceDictationEngine: ObservableObject {
         self.liveTranscript = ""
         self.audioLevel = 0
 
+        registerSessionObservers(for: sessionBox, sessionGeneration: generation)
         attachRecognitionTask(to: sessionBox, sessionGeneration: generation)
+    }
+
+    private func registerSessionObservers(for sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
+        removeSessionObservers()
+        let nc = NotificationCenter.default
+        let interruptObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionGeneration == generation, self.isListening else { return }
+                if type == .began {
+                    // Phone call / Siri / WeChat call took microphone: tear down cleanly so red mic UI never freezes.
+                    self.tearDownSession(clearTranscript: true)
+                }
+            }
+        }
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
+                switch reason {
+                case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange:
+                    self.recoverAudioEngineAfterRouteChange(sessionBox: sessionBox, sessionGeneration: generation)
+                default:
+                    break
+                }
+            }
+        }
+        let configObs = nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: sessionBox.audioEngine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
+                self.recoverAudioEngineAfterRouteChange(sessionBox: sessionBox, sessionGeneration: generation)
+            }
+        }
+        sessionObservers = [interruptObs, routeObs, configObs]
+    }
+
+    private func removeSessionObservers() {
+        guard !sessionObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        for observer in sessionObservers {
+            nc.removeObserver(observer)
+        }
+        sessionObservers.removeAll()
+    }
+
+    private func recoverAudioEngineAfterRouteChange(sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
+        guard isListening, !isFinishingGracefully, self.sessionGeneration == generation else { return }
+        let engine = sessionBox.audioEngine
+        let inputNode = engine.inputNode
+        inputNode.removeTap(onBus: 0)
+        if engine.isRunning {
+            engine.stop()
+        }
+        // Pass `format: nil` so the tap automatically adapts to the new hardware sample rate (e.g. 48kHz mic <-> 16kHz Bluetooth HFP).
+        Self.installAudioTap(on: inputNode, format: nil, bridge: sessionBox.tapBridge)
+        engine.prepare()
+        do {
+            try engine.start()
+            transcriptAccumulator.commitCurrent()
+            liveTranscript = transcriptAccumulator.combinedText
+            rotateRecognitionRequestIfPossible(sessionBox: sessionBox, sessionGeneration: generation)
+        } catch {
+            tearDownSession(clearTranscript: false)
+        }
     }
 
     private static func makeRecognitionRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
@@ -301,7 +381,7 @@ public final class VoiceDictationEngine: ObservableObject {
         sessionBox.recognitionTask = Self.startRecognitionTask(
             recognizer: sessionBox.recognizer,
             request: sessionBox.recognitionRequest
-        ) { @Sendable [weak self] transcriptText, firstSegmentTimestamp, isFinal, errorMessage in
+        ) { @Sendable [weak self] transcriptText, firstSegmentTimestamp, isFinal, errorCode, errorMessage in
             Task { @MainActor [weak self] in
                 guard let self,
                       self.sessionGeneration == generation,
@@ -330,9 +410,10 @@ public final class VoiceDictationEngine: ObservableObject {
                     if self.isFinishingGracefully {
                         self.resumeFinalWaiterIfNeeded()
                     } else if self.isListening {
-                        if !self.liveTranscript.isEmpty {
-                            // Silence timeout / mid-session segment reset after already capturing speech:
-                            // preserve all captured text and rotate seamlessly so user can keep speaking.
+                        // kAFAssistantErrorDomain Code=1110 = "No speech detected" (common when pausing 2–4s before speaking).
+                        let isNoSpeechTimeout = (errorCode == 1110)
+                        if !self.liveTranscript.isEmpty || isNoSpeechTimeout {
+                            // Silence timeout / mid-session segment reset: preserve captured text & rotate seamlessly.
                             self.transcriptAccumulator.commitCurrent()
                             self.liveTranscript = self.transcriptAccumulator.combinedText
                             self.rotateRecognitionRequestIfPossible(sessionBox: sessionBox, sessionGeneration: generation)
@@ -349,7 +430,12 @@ public final class VoiceDictationEngine: ObservableObject {
     }
 
     private func rotateRecognitionRequestIfPossible(sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
-        guard isListening, !isFinishingGracefully, sessionBox.rotationCount < 24 else { return }
+        guard isListening, !isFinishingGracefully else { return }
+        guard sessionBox.rotationCount < 24 else {
+            // Avoid silently leaving the mic stuck after excessive silence rotations.
+            tearDownSession(clearTranscript: false)
+            return
+        }
         sessionBox.rotationCount += 1
         let nextRequest = Self.makeRecognitionRequest(for: sessionBox.recognizer)
         sessionBox.swapRequest(nextRequest)
@@ -374,15 +460,17 @@ public final class VoiceDictationEngine: ObservableObject {
     private nonisolated static func startRecognitionTask(
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
-        onResult: @escaping @Sendable (String?, TimeInterval?, Bool, String?) -> Void
+        onResult: @escaping @Sendable (String?, TimeInterval?, Bool, Int?, String?) -> Void
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
             let text = result?.bestTranscription.formattedString
             let firstTimestamp = result?.bestTranscription.segments.first?.timestamp
+            let nsErr = error as NSError?
             onResult(
                 text,
                 firstTimestamp,
                 result?.isFinal ?? false,
+                nsErr?.code,
                 error?.localizedDescription
             )
         }
@@ -400,6 +488,7 @@ public final class VoiceDictationEngine: ObservableObject {
         startTask?.cancel()
         startTask = nil
         resumeFinalWaiterIfNeeded()
+        removeSessionObservers()
 
         activeSession?.invalidate()
         activeSession = nil
@@ -455,6 +544,7 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
     public private(set) var committedPrefix: String = ""
     public private(set) var currentUtterance: String = ""
     private var currentStartTimestamp: TimeInterval?
+    private var lastUpdateWallTime: CFAbsoluteTime?
 
     public init() {}
 
@@ -466,6 +556,7 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
         committedPrefix = ""
         currentUtterance = ""
         currentStartTimestamp = nil
+        lastUpdateWallTime = nil
     }
 
     public mutating func commitCurrent() {
@@ -473,13 +564,15 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
         committedPrefix = Self.join(committedPrefix, currentUtterance)
         currentUtterance = ""
         currentStartTimestamp = nil
+        lastUpdateWallTime = nil
     }
 
     @discardableResult
     public mutating func ingest(
         rawText: String,
         firstSegmentTimestamp: TimeInterval? = nil,
-        isFinal: Bool = false
+        isFinal: Bool = false,
+        now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) -> String {
         let cleaned = VoiceDictationEngine.sanitizeTranscript(rawText)
 
@@ -493,6 +586,7 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
         if !committedPrefix.isEmpty, cleaned.hasPrefix(committedPrefix) {
             let tail = VoiceDictationEngine.sanitizeTranscript(String(cleaned.dropFirst(committedPrefix.count)))
             currentUtterance = tail
+            lastUpdateWallTime = now
             if isFinal {
                 commitCurrent()
             }
@@ -509,9 +603,13 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
                 return (newTS - prevTS > 0.8) || (newTS < prevTS - 0.5)
             }()
 
+            let wallClockGap = lastUpdateWallTime.map { now - $0 } ?? 0
             let disjointRollover: Bool = {
                 let oldCount = currentUtterance.count
                 let newCount = cleaned.count
+                if oldCount >= 2 && wallClockGap >= 1.0 && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
+                    return true
+                }
                 if oldCount >= 4 && newCount <= max(2, oldCount / 2) && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
                     return true
                 }
@@ -527,6 +625,7 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
         }
 
         currentUtterance = cleaned
+        lastUpdateWallTime = now
         if let ts = firstSegmentTimestamp, ts > 0, currentStartTimestamp == nil {
             currentStartTimestamp = ts
         }

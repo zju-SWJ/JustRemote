@@ -239,7 +239,7 @@ public final class KeychainStore: TokenKeychain, @unchecked Sendable {
             if status == errSecItemNotFound {
                 return nil
             }
-            if status == errSecUserCanceled || status == errSecAuthFailed {
+            if status == errSecUserCanceled {
                 throw KeychainError.authenticationCancelled
             }
             guard status == errSecSuccess,

@@ -141,6 +141,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
 
         func dismissKeyboard() {
             HapticFeedback.selection()
+            clearStickyModifiers()
             if let tv = textView {
                 resetShadow(tv)
                 tv.resignFirstResponder()
@@ -148,6 +149,12 @@ struct NativeKeyboardInputView: UIViewRepresentable {
             if isActiveBinding.wrappedValue {
                 isActiveBinding.wrappedValue = false
             }
+        }
+
+        private func clearStickyModifiers() {
+            guard !stickyModifiers.isEmpty else { return }
+            stickyModifiers.removeAll()
+            accessoryBar?.syncModifiers(stickyModifiers)
         }
 
         func triggerBiometricUnlock() {
@@ -162,6 +169,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
+            clearStickyModifiers()
             resetShadow(textView)
             if isActiveBinding.wrappedValue {
                 DispatchQueue.main.async {
@@ -178,8 +186,31 @@ struct NativeKeyboardInputView: UIViewRepresentable {
         func textViewDidChange(_ textView: UITextView) {
             guard !isMutatingText else { return }
 
-            // Let Apple Pinyin, WeChat Input, Sogou, Gboard, etc. finish composing marked candidate text!
-            if textView.markedTextRange != nil {
+            // Let Apple Pinyin, WeChat Input, Sogou, Gboard, etc. finish composing marked candidate text —
+            // EXCEPT when a sticky Mac modifier (`⌘`/`⌥`/`⌃`) is armed and the user tapped a single ASCII shortcut key (e.g. ⌘C / ⌘V / ⌘Z)!
+            if let markedRange = textView.markedTextRange {
+                if !stickyModifiers.isEmpty,
+                   let markedText = textView.text(in: markedRange),
+                   markedText.count == 1,
+                   markedText.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                    let result = NativeKeyboardRouter.route(
+                        committed: markedText,
+                        stickyModifiers: Array(stickyModifiers)
+                    )
+                    for event in result.events {
+                        switch event {
+                        case .keyCombo(let key, let code, let modifiers):
+                            client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
+                        case .text(let text):
+                            client.sendText(text)
+                        }
+                    }
+                    if result.shouldClearStickyModifiers {
+                        clearStickyModifiers()
+                    }
+                    textView.unmarkText()
+                    setTextViewText(textView, to: committedShadow)
+                }
                 return
             }
 

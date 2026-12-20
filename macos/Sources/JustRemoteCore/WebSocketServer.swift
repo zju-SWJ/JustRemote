@@ -812,6 +812,8 @@ public final class WebSocketServer: @unchecked Sendable {
     public var onClientDisconnected: (@Sendable (UUID) -> Void)?
     public var onTextMessage: (@Sendable (WebSocketClientSession, String) -> Void)?
     public var onBinaryMessage: (@Sendable (WebSocketClientSession, Data) -> Void)?
+    /// Invoked if an already-running `NWListener` fails later (e.g. after macOS sleep/wake or network stack reset).
+    public var onListenerFailed: (@Sendable (_ errorDescription: String) -> Void)?
 
     public let rateLimiter: AuthRateLimiter
     private let authStore: AuthStore
@@ -925,12 +927,16 @@ public final class WebSocketServer: @unchecked Sendable {
                         done = true
                         return true
                     }
-                    if shouldResume {
-                        continuation.resume(throwing: WebSocketServerError.listenerFailed(error.localizedDescription))
-                    }
-                    self?.stateLock.withLock { state in
+                    let wasRunning = self?.stateLock.withLock { state -> Bool in
+                        let prev = state.isRunning
                         state.isRunning = false
                         state.listener = nil
+                        return prev
+                    } ?? false
+                    if shouldResume {
+                        continuation.resume(throwing: WebSocketServerError.listenerFailed(error.localizedDescription))
+                    } else if wasRunning {
+                        self?.onListenerFailed?(error.localizedDescription)
                     }
                 case .cancelled:
                     let shouldResume = resumed.withLock { done -> Bool in

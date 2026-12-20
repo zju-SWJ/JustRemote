@@ -204,18 +204,25 @@ struct SessionView: View {
             }
         }
         .onChange(of: isNativeKeyboardActive) { _, active in
-            if active { client.cancelTrackpadInput?() }
+            if active { client.cancelAllTouchInput() }
             if active && voiceDictation.isListening {
                 voiceDictation.cancel()
             }
         }
         .onChange(of: showingControlSheet) { _, showing in
-            if showing { client.cancelTrackpadInput?() }
+            if showing { dismissActiveInputsForModal() }
+        }
+        .onChange(of: showingDirectFileImporter) { _, showing in
+            if showing { dismissActiveInputsForModal() }
+        }
+        .onChange(of: showingDirectBiometricSetup) { _, showing in
+            if showing { dismissActiveInputsForModal() }
         }
         .onChange(of: zoomController.viewportSize) { _, _ in
             scheduleAdaptiveVirtualDisplaySync(immediate: false)
         }
         .onChange(of: isHoverActive) { _, _ in
+            client.cancelAllTouchInput()
             scheduleAdaptiveVirtualDisplaySync(immediate: false)
         }
         .onDisappear {
@@ -504,6 +511,7 @@ struct SessionView: View {
             }
             .buttonStyle(.plain)
             .disabled(isCommittingVoice)
+            .layoutPriority(1)
             .accessibilityLabel(L10n.tr("取消语音输入", "Cancel Voice Input", language: lang))
 
             Button {
@@ -514,6 +522,8 @@ struct SessionView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                     Text(L10n.tr("填入", "Insert", language: lang))
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .foregroundStyle(trimmed.isEmpty ? Color.secondary.opacity(0.45) : Color.primary)
                 .padding(.horizontal, 9)
@@ -522,6 +532,7 @@ struct SessionView: View {
             }
             .buttonStyle(.plain)
             .disabled(trimmed.isEmpty || isCommittingVoice)
+            .layoutPriority(1)
             .accessibilityLabel(L10n.tr("填入语音文字", "Insert Voice Text", language: lang))
 
             Button {
@@ -536,6 +547,7 @@ struct SessionView: View {
             }
             .buttonStyle(.plain)
             .disabled(trimmed.isEmpty || isCommittingVoice)
+            .layoutPriority(1)
             .accessibilityLabel(L10n.tr("发送并回车", "Send & Return", language: lang))
         }
         .padding(.leading, 14)
@@ -566,6 +578,7 @@ struct SessionView: View {
             if pb.hasImages {
                 if let rawData = pb.data(forPasteboardType: UTType.png.identifier)
                     ?? pb.data(forPasteboardType: UTType.jpeg.identifier)
+                    ?? pb.data(forPasteboardType: UTType.heic.identifier)
                     ?? pb.data(forPasteboardType: UTType.image.identifier),
                    !rawData.isEmpty {
                     client.pasteImageToMac(rawData)
@@ -580,6 +593,10 @@ struct SessionView: View {
                 }
             } else if pb.hasStrings, let text = pb.string, !text.isEmpty {
                 client.pasteClipboardToMac(text)
+            } else if pb.hasURLs, let urlString = pb.url?.absoluteString, !urlString.isEmpty {
+                client.pasteClipboardToMac(urlString)
+            } else {
+                showVoiceError(L10n.tr("剪贴板为空", "Clipboard is empty", language: lang))
             }
 
         case .audio:
@@ -640,6 +657,16 @@ struct SessionView: View {
             case .promptComposer:
                 isNativeKeyboardActive = true
             }
+        }
+    }
+
+    private func dismissActiveInputsForModal() {
+        client.cancelAllTouchInput()
+        if isNativeKeyboardActive {
+            isNativeKeyboardActive = false
+        }
+        if voiceDictation.isListening {
+            voiceDictation.cancel()
         }
     }
 
