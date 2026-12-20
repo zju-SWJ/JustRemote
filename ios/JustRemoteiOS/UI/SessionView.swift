@@ -11,7 +11,6 @@ struct SessionView: View {
     @State private var isNativeKeyboardActive = false
     @State private var keyboardHeight: CGFloat = 0
     @State private var canvasTouchSignal: Int = 0
-    @State private var showingTelemetryHUD = false
     @State private var showingControlSheet = false
     @State private var showingDirectFileImporter = false
     @State private var showingDirectBiometricSetup = false
@@ -79,9 +78,6 @@ struct SessionView: View {
                                 && !showingControlSheet
                                 && !showingDirectBiometricSetup,
                             onCanvasInteraction: {
-                                if showingTelemetryHUD {
-                                    showingTelemetryHUD = false
-                                }
                                 canvasTouchSignal &+= 1
                             },
                             onToggleKeyboard: {
@@ -104,7 +100,6 @@ struct SessionView: View {
                         transientOverlays
                             .allowsHitTesting(
                                 client.privacyOverrideAlert
-                                || showingTelemetryHUD
                                 || voiceDictation.isListening
                                 || zoomController.isZoomed
                                 || client.isObserveOnly
@@ -133,8 +128,16 @@ struct SessionView: View {
                             onToggleVoiceDictation: {
                                 toggleVoiceDictation()
                             },
+                            onPasteFromPhone: {
+                                handleCapsuleAction(.paste)
+                            },
+                            onSendFile: {
+                                handleCapsuleAction(.sendFile)
+                            },
+                            onMissionControl: {
+                                handleCapsuleAction(.missionControl)
+                            },
                             onOpenControlSheet: {
-                                showingTelemetryHUD = false
                                 showingControlSheet = true
                             }
                         )
@@ -150,7 +153,6 @@ struct SessionView: View {
                     client: client,
                     hostStore: hostStore,
                     isNativeKeyboardActive: $isNativeKeyboardActive,
-                    showingTelemetryHUD: $showingTelemetryHUD,
                     canvasTouchSignal: canvasTouchSignal,
                     keyboardHeight: keyboardHeight,
                     isVoiceListening: voiceDictation.isListening,
@@ -303,11 +305,6 @@ struct SessionView: View {
                 .allowsHitTesting(false)
             }
 
-            if showingTelemetryHUD {
-                telemetryHUDCard
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-            }
-
             Spacer()
 
             // Center-bottom Live Voice Bar (ZERO screen shrink!), gesture badge, toast, file progress, observe-only, or zoom reset
@@ -413,7 +410,6 @@ struct SessionView: View {
         .padding(.top, (!isHoverActive && pillEdgeRaw == PillEdgeAnchor.top.rawValue) ? 62 : 10)
         .padding(.bottom, isHoverActive ? 12 : max(keyboardHeight + 12, 18))
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: client.privacyOverrideAlert)
-        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: showingTelemetryHUD)
         .animation(.easeOut(duration: 0.18), value: client.activeGestureBadge)
         .animation(.easeOut(duration: 0.2), value: client.lastToast)
         .animation(.easeOut(duration: 0.2), value: client.isObserveOnly)
@@ -546,7 +542,6 @@ struct SessionView: View {
 
         case .settings:
             HapticFeedback.light()
-            showingTelemetryHUD = false
             showingControlSheet = true
 
         case .disconnect:
@@ -734,108 +729,6 @@ struct SessionView: View {
         .accessibilityLabel(L10n.tr("忽略提醒", "Dismiss Alert", language: lang))
     }
 
-    // MARK: - Whisper-Quiet Telemetry HUD
-
-    private var telemetryHUDCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Text(verbatim: client.hello?.hostName ?? client.activeHost?.hostName ?? "Mac")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer()
-                Text(verbatim: transportBadgeText)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.green)
-
-                Button {
-                    HapticFeedback.selection()
-                    showingTelemetryHUD = false
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L10n.tr("关闭性能详情", "Close Performance Details", language: lang))
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    engineTag(videoEngineLabel, icon: "video.fill", tint: .primary)
-                    if client.isEncrypted {
-                        engineTag("AES-256-GCM", icon: "lock.shield.fill", tint: .green)
-                    }
-                }
-                if client.latestCrispTile != nil || client.audioEnabled || client.privacyModeEnabled {
-                    HStack(spacing: 6) {
-                        if client.latestCrispTile != nil {
-                            engineTag("Retina PNG", icon: "sparkles", tint: .primary)
-                        }
-                        if client.audioEnabled {
-                            engineTag(L10n.tr("音频", "Audio", language: lang), icon: "speaker.wave.2.fill", tint: .primary)
-                        }
-                        if client.privacyModeEnabled {
-                            engineTag(L10n.tr("隐私", "Privacy", language: lang), icon: "eye.slash.fill", tint: .orange)
-                        }
-                    }
-                }
-            }
-
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 5) {
-                GridRow {
-                    telemetryMetric(label: L10n.tr("帧率", "FPS", language: lang), value: formattedFPS)
-                    telemetryMetric(label: L10n.tr("延迟", "Latency", language: lang), value: formattedRTT)
-                }
-                GridRow {
-                    telemetryMetric(label: L10n.tr("Mac 编码", "Mac Encode", language: lang), value: formattedMs(client.stats?.encodeMs))
-                    telemetryMetric(label: L10n.tr("iOS 解码", "iOS Decode", language: lang), value: formattedMs(client.clientDecodeMs))
-                }
-                GridRow {
-                    telemetryMetric(label: L10n.tr("码率", "Bitrate", language: lang), value: formattedBitrate(client.stats?.bitrateKbps))
-                    telemetryMetric(label: L10n.tr("补清耗时", "Crisp Patch", language: lang), value: formattedMs(client.stats?.crispMs))
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: 272)
-        .adaptiveGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    private func engineTag(_ text: String, icon: String, tint: Color) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon)
-                .font(.system(size: 9.5, weight: .semibold))
-            Text(verbatim: text)
-                .font(.caption2.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3.5)
-        .background(
-            (tint == .green
-             ? Color.green.opacity(0.16)
-             : (tint == .orange ? Color.orange.opacity(0.16) : Color.primary.opacity(0.08))),
-            in: Capsule()
-        )
-    }
-
-    private func telemetryMetric(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(verbatim: value)
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.primary)
-        }
-    }
-
     // MARK: - Single-Layer Material Connecting Overlay & Frosted Display Adaptation Veil
 
     private var displayAdaptationVeil: some View {
@@ -882,61 +775,6 @@ struct SessionView: View {
             .padding(.horizontal, 28)
             .padding(.vertical, 22)
         }
-    }
-
-    // MARK: - Honest Telemetry Formatters (Never Fake 0 for Unmeasured `nil`)
-
-    private var transportBadgeText: String {
-        if let st = client.stats {
-            if st.transport == "tailscale" {
-                return st.tailscaleRelay == "derp"
-                    ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: lang)
-                    : L10n.tr("Tailscale 直连", "Tailscale Direct", language: lang)
-            }
-            return L10n.tr("局域网直连", "LAN Direct", language: lang)
-        }
-        return client.activeTransport?.displayName ?? "—"
-    }
-
-    private var videoEngineLabel: String {
-        if let codec = client.stats?.codec {
-            switch codec {
-            case "videotoolbox-hevc": return "HEVC"
-            case "videotoolbox-h264": return "H.264"
-            case "dirty-rect-jpeg": return "JPEG"
-            default: return codec
-            }
-        }
-        if client.isUsingH264Stream {
-            if client.hello?.capabilities?.codecs.contains("hevc") == true {
-                return "HEVC"
-            }
-            return "H.264"
-        }
-        return "—"
-    }
-
-    private var formattedFPS: String {
-        guard let fps = client.stats?.fps ?? client.clientFps else { return "—" }
-        return String(format: "%.1f fps", fps)
-    }
-
-    private var formattedRTT: String {
-        guard let rtt = client.rttMs else { return "—" }
-        return "\(rtt) ms"
-    }
-
-    private func formattedMs(_ val: Double?) -> String {
-        guard let val else { return "—" }
-        return String(format: "%.1f ms", val)
-    }
-
-    private func formattedBitrate(_ kbps: Int?) -> String {
-        guard let kbps else { return "—" }
-        if kbps >= 1000 {
-            return String(format: "%.1f Mbps", Double(kbps) / 1000.0)
-        }
-        return "\(kbps) Kbps"
     }
 
     private func toastIcon(for kind: ClientToast.Kind) -> String {
@@ -996,9 +834,6 @@ struct SessionView: View {
         guard !didApplyDebugLaunchFlags else { return }
         didApplyDebugLaunchFlags = true
         let args = ProcessInfo.processInfo.arguments
-        if args.contains("-JRShowTelemetry") {
-            showingTelemetryHUD = true
-        }
         if args.contains("-JRShowTools") {
             showingControlSheet = true
         }

@@ -115,16 +115,10 @@ struct ControlCenterSheet: View {
 
     private var settingsSection: some View {
         Section(L10n.tr("设置", "Settings", language: lang)) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(L10n.tr("触控灵敏度", "Tracking Speed", language: lang))
-                    Spacer()
-                    Text(verbatim: String(format: "%.2fx", hostStore.preferences.trackpadSensitivity))
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Slider(value: $hostStore.preferences.trackpadSensitivity, in: 0.4...2.5, step: 0.05)
-            }
+            TrackingSpeedSliderRow(
+                sensitivity: $hostStore.preferences.trackpadSensitivity,
+                language: lang
+            )
 
             NavigationLink {
                 CustomizeCapsuleView(hostStore: hostStore)
@@ -395,16 +389,10 @@ struct AppSettingsSheet: View {
         NavigationStack {
             List {
                 Section(L10n.tr("设置", "Settings", language: lang)) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(L10n.tr("触控灵敏度", "Tracking Speed", language: lang))
-                            Spacer()
-                            Text(verbatim: String(format: "%.2fx", hostStore.preferences.trackpadSensitivity))
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $hostStore.preferences.trackpadSensitivity, in: 0.4...2.5, step: 0.05)
-                    }
+                    TrackingSpeedSliderRow(
+                        sensitivity: $hostStore.preferences.trackpadSensitivity,
+                        language: lang
+                    )
 
                     NavigationLink {
                         CustomizeCapsuleView(hostStore: hostStore)
@@ -446,6 +434,24 @@ struct AppSettingsSheet: View {
                     .accessibilityLabel(L10n.tr("关闭", "Close", language: lang))
                 }
             }
+        }
+    }
+}
+
+private struct TrackingSpeedSliderRow: View {
+    @Binding var sensitivity: Double
+    let language: AppLanguage
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L10n.tr("触控灵敏度", "Tracking Speed", language: language))
+                Spacer()
+                Text(verbatim: String(format: "%.2fx", sensitivity))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: $sensitivity, in: 0.4...2.5, step: 0.05)
         }
     }
 }

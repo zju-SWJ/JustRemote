@@ -787,14 +787,183 @@ private final class DirectVideoEnqueueBridge: @unchecked Sendable {
     }
 }
 
+// MARK: - Shared UIKit Touch Surface Controller (Single Source of Truth for Full-Screen Canvas & Half-Fold Trackpad)
+
+@MainActor
+final class MacTouchSurfaceController: NSObject {
+    private let client: RemoteClient
+    private weak var hostView: UIView?
+    private let engine = MacGestureEngine()
+    private let holdRecognizer = UILongPressGestureRecognizer()
+
+    nonisolated(unsafe) private var displayLink: CADisplayLink?
+    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
+
+    var onPinch: ((Double, CGPoint) -> Void)?
+    var onToggleKeyboard: (() -> Void)?
+    var onActiveTouchCentroid: ((CGPoint?) -> Void)?
+
+    init(client: RemoteClient, view: UIView) {
+        self.client = client
+        self.hostView = view
+        super.init()
+
+        holdRecognizer.addTarget(self, action: #selector(handleHoldDrag(_:)))
+        holdRecognizer.minimumPressDuration = 0.25
+        holdRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        holdRecognizer.cancelsTouchesInView = false
+        holdRecognizer.delaysTouchesEnded = false
+        view.addGestureRecognizer(holdRecognizer)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        syncPreferences(client.hostStore.preferences)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        displayLink?.invalidate()
+    }
+
+    func updateSurfaceSize(_ size: CGSize) {
+        engine.surfaceSize = size
+    }
+
+    func syncPreferences(_ prefs: UserPreferences) {
+        engine.applyPreferences(prefs)
+        HapticFeedback.isEnabled = prefs.hapticsEnabled
+    }
+
+    func syncCursor(_ state: CursorState) {
+        guard !engine.isDragging else { return }
+        engine.syncRemoteCursor(nx: state.x, ny: state.y)
+    }
+
+    func handleTouchesBegan(_ touches: Set<UITouch>, allActiveTouches: Set<UITouch>) {
+        guard !touches.isEmpty else { return }
+        syncPreferences(client.hostStore.preferences)
+        HapticFeedback.prepare()
+        syncCursor(client.cursorState)
+        onActiveTouchCentroid?(centroid(of: allActiveTouches))
+        dispatch(engine.touchesBegan(makeSamples(from: touches)))
+        updateDisplayLink()
+    }
+
+    func handleTouchesMoved(_ touches: Set<UITouch>, allActiveTouches: Set<UITouch>) {
+        guard !touches.isEmpty else { return }
+        onActiveTouchCentroid?(centroid(of: allActiveTouches))
+        dispatch(engine.touchesMoved(makeSamples(from: touches)))
+    }
+
+    func handleTouchesEnded(_ touches: Set<UITouch>, allActiveTouches: Set<UITouch>) {
+        guard !touches.isEmpty else { return }
+        onActiveTouchCentroid?(centroid(of: allActiveTouches))
+        dispatch(engine.touchesEnded(makeSamples(from: touches)))
+        updateDisplayLink()
+    }
+
+    func handleTouchesCancelled(_ touches: Set<UITouch>) {
+        onActiveTouchCentroid?(nil)
+        dispatch(engine.touchesCancelled(makeSamples(from: touches)))
+        updateDisplayLink()
+    }
+
+    func cancelInput() {
+        onActiveTouchCentroid?(nil)
+        dispatch(engine.touchesCancelled([]))
+        stopDisplayLink()
+    }
+
+    func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func handleWillResignActive() {
+        cancelInput()
+    }
+
+    @objc private func handleHoldDrag(_ recognizer: UILongPressGestureRecognizer) {
+        guard recognizer.state == .began, client.connectionState.isConnected, !client.isObserveOnly else { return }
+        dispatch(engine.beginHoldDrag())
+    }
+
+    private func makeSamples(from touches: Set<UITouch>) -> [TouchSample] {
+        guard let hostView else { return [] }
+        return touches.map { touch in
+            TouchSample(
+                id: ObjectIdentifier(touch).hashValue,
+                location: touch.location(in: hostView),
+                timestamp: touch.timestamp
+            )
+        }
+    }
+
+    private func centroid(of touches: Set<UITouch>) -> CGPoint? {
+        guard let hostView else { return nil }
+        let active = touches.filter { $0.phase != .ended && $0.phase != .cancelled }
+        guard !active.isEmpty else { return nil }
+        var sx: CGFloat = 0
+        var sy: CGFloat = 0
+        for t in active {
+            let loc = t.location(in: hostView)
+            sx += loc.x
+            sy += loc.y
+        }
+        return CGPoint(x: sx / CGFloat(active.count), y: sy / CGFloat(active.count))
+    }
+
+    private func dispatch(_ actions: [GestureAction]) {
+        for action in actions {
+            switch action {
+            case .toggleKeyboard:
+                onToggleKeyboard?()
+            case .canvasPinch(let scaleDelta, let center):
+                if let onPinch {
+                    onPinch(scaleDelta, center)
+                } else {
+                    client.dispatchGestureAction(action)
+                }
+            default:
+                client.dispatchGestureAction(action)
+            }
+        }
+    }
+
+    private func updateDisplayLink() {
+        if engine.isMomentumActive {
+            if displayLink == nil {
+                lastDisplayLinkTimestamp = CACurrentMediaTime()
+                let link = CADisplayLink(target: self, selector: #selector(handleMomentumTick(_:)))
+                link.add(to: .main, forMode: .common)
+                displayLink = link
+            }
+        } else {
+            stopDisplayLink()
+        }
+    }
+
+    @objc private func handleMomentumTick(_ link: CADisplayLink) {
+        let dt = link.timestamp - lastDisplayLinkTimestamp
+        lastDisplayLinkTimestamp = link.timestamp
+        dispatch(engine.tickMomentum(dt: min(max(dt, 0.004), 0.05)))
+        if !engine.isMomentumActive {
+            stopDisplayLink()
+        }
+    }
+}
+
 // MARK: - Core Animation Video + Crisp Tile + Zero-COW Micro-Dirty Patch Layers + 120Hz Cursor Surface
 
 @MainActor
 private final class RemoteCanvasSurfaceView: UIView {
     private let client: RemoteClient
     private let zoomController: RemoteCanvasZoomController
-    private let gestureEngine = MacGestureEngine()
-    private let holdDragRecognizer = UILongPressGestureRecognizer()
+    private var touchController: MacTouchSurfaceController!
 
     // Layer hierarchy inside `contentLayer` (pixel-exact alignment at any zoom level)
     private let contentLayer = CALayer()
@@ -827,8 +996,6 @@ private final class RemoteCanvasSurfaceView: UIView {
     // Zero-black-flash video health tracking
     private var decodeFailureObserver: NSObjectProtocol?
 
-    private var momentumDisplayLink: CADisplayLink?
-    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
     private var viewportThrottleWorkItem: DispatchWorkItem?
     private var lastViewportSentTime: CFTimeInterval = 0
     private var lastReportedViewport: ViewportRect?
@@ -955,18 +1122,11 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func setupGestureEngine() {
-        syncPreferences(client.hostStore.preferences)
-        holdDragRecognizer.addTarget(self, action: #selector(handleHoldDrag(_:)))
-        holdDragRecognizer.minimumPressDuration = 0.25
-        holdDragRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        holdDragRecognizer.cancelsTouchesInView = false
-        holdDragRecognizer.delaysTouchesEnded = false
-        addGestureRecognizer(holdDragRecognizer)
-    }
-
-    @objc private func handleHoldDrag(_ recognizer: UILongPressGestureRecognizer) {
-        guard recognizer.state == .began, client.connectionState.isConnected, !client.isObserveOnly else { return }
-        dispatch(gestureEngine.beginHoldDrag())
+        let controller = MacTouchSurfaceController(client: client, view: self)
+        controller.onToggleKeyboard = { [weak self] in
+            self?.onToggleKeyboard?()
+        }
+        touchController = controller
     }
 
     private func setupIndirectHoverFallback() {
@@ -1108,8 +1268,7 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     func syncPreferences(_ prefs: UserPreferences) {
-        gestureEngine.applyPreferences(prefs)
-        HapticFeedback.isEnabled = prefs.hapticsEnabled
+        touchController?.syncPreferences(prefs)
     }
 
     func updateVideoDimensions(_ dims: CGSize) {
@@ -1120,7 +1279,7 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        gestureEngine.surfaceSize = bounds.size
+        touchController.updateSurfaceSize(bounds.size)
         if zoomController.viewportSize != bounds.size {
             zoomController.viewportSize = bounds.size
         }
@@ -1345,7 +1504,7 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     private func updateCursorLayer(_ state: CursorState, allowEdgeFollow: Bool = true) {
         lastCursorState = state
-        gestureEngine.syncRemoteCursor(nx: state.x, ny: state.y)
+        touchController.syncCursor(state)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1758,12 +1917,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         guard !directTouches.isEmpty else { return }
-        syncPreferences(client.hostStore.preferences)
-        HapticFeedback.prepare()
-        gestureEngine.syncRemoteCursor(nx: client.cursorState.x, ny: client.cursorState.y)
-        let samples = makeSamples(from: directTouches)
-        dispatch(gestureEngine.touchesBegan(samples))
-        updateMomentumDisplayLink()
+        touchController.handleTouchesBegan(directTouches, allActiveTouches: event?.touches(for: self) ?? directTouches)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1782,8 +1936,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         guard !directTouches.isEmpty else { return }
-        let samples = makeSamples(from: directTouches)
-        dispatch(gestureEngine.touchesMoved(samples))
+        touchController.handleTouchesMoved(directTouches, allActiveTouches: event?.touches(for: self) ?? directTouches)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1806,9 +1959,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         guard !directTouches.isEmpty else { return }
-        let samples = makeSamples(from: directTouches)
-        dispatch(gestureEngine.touchesEnded(samples))
-        updateMomentumDisplayLink()
+        touchController.handleTouchesEnded(directTouches, allActiveTouches: event?.touches(for: self) ?? [])
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -1830,59 +1981,11 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         guard !directTouches.isEmpty else { return }
-        let samples = makeSamples(from: directTouches)
-        dispatch(gestureEngine.touchesCancelled(samples))
-        updateMomentumDisplayLink()
-    }
-
-    private func makeSamples(from touches: Set<UITouch>) -> [TouchSample] {
-        touches.map { touch in
-            TouchSample(
-                id: ObjectIdentifier(touch).hashValue,
-                location: touch.location(in: self),
-                timestamp: touch.timestamp
-            )
-        }
-    }
-
-    private func dispatch(_ actions: [GestureAction]) {
-        for action in actions {
-            if case .toggleKeyboard = action {
-                onToggleKeyboard?()
-                continue
-            }
-            client.dispatchGestureAction(action)
-        }
-    }
-
-    // MARK: - 120Hz Inertial Scroll Momentum DisplayLink
-
-    private func updateMomentumDisplayLink() {
-        if gestureEngine.isMomentumActive {
-            if momentumDisplayLink == nil {
-                lastDisplayLinkTimestamp = CACurrentMediaTime()
-                let link = CADisplayLink(target: self, selector: #selector(handleMomentumTick(_:)))
-                link.add(to: .main, forMode: .common)
-                momentumDisplayLink = link
-            }
-        } else {
-            stopMomentumDisplayLink()
-        }
+        touchController.handleTouchesCancelled(directTouches)
     }
 
     func stopMomentumDisplayLink() {
-        momentumDisplayLink?.invalidate()
-        momentumDisplayLink = nil
-    }
-
-    @objc private func handleMomentumTick(_ link: CADisplayLink) {
-        let dt = link.timestamp - lastDisplayLinkTimestamp
-        lastDisplayLinkTimestamp = link.timestamp
-        let actions = gestureEngine.tickMomentum(dt: min(max(dt, 0.004), 0.05))
-        dispatch(actions)
-        if !gestureEngine.isMomentumActive {
-            stopMomentumDisplayLink()
-        }
+        touchController.stopDisplayLink()
     }
 }
 

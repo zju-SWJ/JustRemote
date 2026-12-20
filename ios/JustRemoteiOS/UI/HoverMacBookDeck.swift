@@ -11,6 +11,9 @@ struct HoverMacBookDeck: View {
     var isSystemKeyboardActive: Bool = false
     let onToggleNativeKeyboard: () -> Void
     let onToggleVoiceDictation: () -> Void
+    let onPasteFromPhone: () -> Void
+    let onSendFile: () -> Void
+    let onMissionControl: () -> Void
     let onOpenControlSheet: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -86,46 +89,66 @@ struct HoverMacBookDeck: View {
                     .padding(3)
                 } else {
                     HStack(spacing: 5) {
-                        // Left Touch Bar contextual actions: Native IME Text Input + Direct Voice-to-Text
-                        Button {
+                        // Left Input Group: Native System IME + Direct Voice-to-Text
+                        touchBarPill(
+                            title: L10n.tr("输入", "IME", language: lang),
+                            systemImage: "character.cursor.ibeam",
+                            fill: isSystemKeyboardActive ? Color.accentColor : Color(white: 0.22),
+                            accessibilityLabel: L10n.tr("系统输入法", "System Keyboard", language: lang)
+                        ) {
                             HapticFeedback.light()
                             onToggleNativeKeyboard()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "character.cursor.ibeam")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(L10n.tr("输入", "IME", language: lang))
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .foregroundStyle(.white.opacity(0.95))
-                            .padding(.horizontal, 10)
-                            .frame(maxHeight: .infinity)
-                            .background(
-                                isSystemKeyboardActive ? Color.accentColor : Color(white: 0.22),
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("系统输入法", "System Keyboard", language: lang))
 
                         Button {
                             onToggleVoiceDictation()
                         } label: {
-                            Image(systemName: "mic.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(isVoiceListening ? Color.white : Color.white.opacity(0.92))
-                                .symbolEffect(.pulse, isActive: isVoiceListening)
-                                .frame(width: 34)
-                                .frame(maxHeight: .infinity)
-                                .background(
-                                    isVoiceListening ? Color.red.opacity(0.88) : Color(white: 0.22),
-                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                )
+                            HStack(spacing: 4) {
+                                Image(systemName: "mic.fill")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .symbolEffect(.pulse, isActive: isVoiceListening)
+                                Text(L10n.tr("语音", "Voice", language: lang))
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 9)
+                            .frame(maxHeight: .infinity)
+                            .background(
+                                isVoiceListening ? Color.red.opacity(0.88) : Color(white: 0.22),
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(isVoiceListening
                                             ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
                                             : L10n.tr("语音转文字", "Voice to Text", language: lang))
+
+                        Spacer(minLength: 4)
+
+                        // Center Touch Bar Quick Actions (high-frequency phone-to-Mac & macOS desktop actions not on a single ANSI key)
+                        touchBarPill(
+                            title: L10n.tr("粘贴", "Paste", language: lang),
+                            systemImage: "doc.on.clipboard",
+                            accessibilityLabel: L10n.tr("粘贴到 Mac", "Paste to Mac", language: lang)
+                        ) {
+                            onPasteFromPhone()
+                        }
+
+                        touchBarPill(
+                            title: L10n.tr("文件", "File", language: lang),
+                            systemImage: "arrow.up.doc",
+                            accessibilityLabel: L10n.tr("发送文件到 Mac", "Send File to Mac", language: lang)
+                        ) {
+                            onSendFile()
+                        }
+
+                        touchBarPill(
+                            title: L10n.tr("调度", "Spaces", language: lang),
+                            systemImage: "rectangle.3.group",
+                            accessibilityLabel: L10n.tr("调度中心", "Mission Control", language: lang)
+                        ) {
+                            onMissionControl()
+                        }
 
                         Spacer(minLength: 4)
 
@@ -141,7 +164,7 @@ struct HoverMacBookDeck: View {
                             Image(systemName: client.isAudioMuted ? "speaker.slash" : "speaker.wave.2.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundStyle(client.isAudioMuted ? Color.white.opacity(0.82) : Color.accentColor)
-                                .frame(width: 32)
+                                .frame(width: 30)
                                 .frame(maxHeight: .infinity)
                                 .contentShape(Rectangle())
                         }
@@ -159,7 +182,7 @@ struct HoverMacBookDeck: View {
                             Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "rectangle.bottomhalf.inset.filled")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 32)
+                                .frame(width: 30)
                                 .frame(maxHeight: .infinity)
                                 .contentShape(Rectangle())
                         }
@@ -175,7 +198,7 @@ struct HoverMacBookDeck: View {
                             Image(systemName: "gearshape")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 32)
+                                .frame(width: 30)
                                 .frame(maxHeight: .infinity)
                                 .contentShape(Rectangle())
                         }
@@ -206,15 +229,40 @@ struct HoverMacBookDeck: View {
         .animation(.snappy(duration: 0.18), value: fnLayerActive)
     }
 
+    private func touchBarPill(
+        title: String,
+        systemImage: String,
+        fill: Color = Color(white: 0.22),
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text(verbatim: title)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(.white.opacity(0.94))
+            .padding(.horizontal, 9)
+            .frame(maxHeight: .infinity)
+            .background(fill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+    }
+
     // MARK: - Authentic MacBook Bottom Deck (OLED Touch Bar + Natural-Proportion 5-Row ANSI Keyboard + Force Touch Trackpad)
 
     private var macBookBottomDeck: some View {
         GeometryReader { geo in
-            let topPad: CGFloat = 7
-            let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 14)
+            // Generous brushed-aluminum clearance below the physical Duo hinge crease (mirrors real MacBook Pro top bezel)
+            let topPad: CGFloat = 18
+            let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 10)
             let touchBarH: CGFloat = 32
-            let touchBarGap: CGFloat = 5
-            let spacing: CGFloat = 8
+            let touchBarGap: CGFloat = 4.5
+            let spacing: CGFloat = 7
             let availBelowBar = max(geo.size.height - topPad - bottomPad - touchBarH - touchBarGap, 110)
 
             // Clamp 5-row keyboard height so keycaps ALWAYS stay in natural MacBook proportions (28...38pt/row, never stretched!).
@@ -875,13 +923,10 @@ final class ForceTouchTrackpadViewController: UIViewController {
 @MainActor
 final class ForceTouchTrackpadSurface: UIView {
     private let client: RemoteClient
-    private let gestureEngine = MacGestureEngine()
-    private let hold = UILongPressGestureRecognizer()
+    private var touchController: MacTouchSurfaceController!
     private var keyboardCollapsed = false
 
     private let sheenLayer = CAGradientLayer()
-    private var displayLink: CADisplayLink?
-    private var lastDisplayLinkTimestamp: CFTimeInterval = 0
 
     init(client: RemoteClient) {
         self.client = client
@@ -889,16 +934,22 @@ final class ForceTouchTrackpadSurface: UIView {
 
         isMultipleTouchEnabled = true
         clipsToBounds = true
-        client.cancelTrackpadInput = { [weak self] in self?.cancelInput() }
-        hold.addTarget(self, action: #selector(handleHold(_:)))
-        hold.minimumPressDuration = 0.25
-        hold.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        hold.cancelsTouchesInView = false
-        hold.delaysTouchesEnded = false
-        addGestureRecognizer(hold)
-        NotificationCenter.default.addObserver(self, selector: #selector(cancelInput),
-                                               name: UIApplication.willResignActiveNotification, object: nil)
         setupSheen()
+
+        let controller = MacTouchSurfaceController(client: client, view: self)
+        controller.onToggleKeyboard = { [weak client] in
+            client?.hostStore.preferences.hoverKeyboardCollapsed.toggle()
+        }
+        controller.onPinch = { [weak client] scale, _ in
+            // The trackpad has its own coordinate space. Zoom around the Mac pointer.
+            client?.onCanvasPinch?(scale, nil)
+        }
+        controller.onActiveTouchCentroid = { [weak self] point in
+            self?.updateSheen(at: point)
+        }
+        touchController = controller
+        client.cancelTrackpadInput = { [weak self] in self?.cancelInput() }
+
         applyTheme(isDark: true)
         syncPreferences(client.hostStore.preferences)
     }
@@ -922,7 +973,7 @@ final class ForceTouchTrackpadSurface: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        gestureEngine.surfaceSize = bounds.size
+        touchController.updateSurfaceSize(bounds.size)
     }
 
     func applyTheme(isDark: Bool) {
@@ -947,75 +998,32 @@ final class ForceTouchTrackpadSurface: UIView {
             cancelInput()
             keyboardCollapsed = prefs.hoverKeyboardCollapsed
         }
-        gestureEngine.applyPreferences(prefs)
-        HapticFeedback.isEnabled = prefs.hapticsEnabled
+        touchController.syncPreferences(prefs)
     }
 
     func syncCursor(_ state: CursorState) {
-        guard !gestureEngine.isDragging else { return }
-        gestureEngine.syncRemoteCursor(nx: state.x, ny: state.y)
-    }
-
-    @objc private func handleHold(_ hold: UILongPressGestureRecognizer) {
-        // UIKit handles timing. Raw touches own release so the moving finger can lift and return.
-        guard hold.state == .began, client.connectionState.isConnected, !client.isObserveOnly else { return }
-        dispatch(gestureEngine.beginHoldDrag())
+        touchController.syncCursor(state)
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         syncPreferences(client.hostStore.preferences)
-        HapticFeedback.prepare()
-        syncCursor(client.cursorState)
-        let samples = makeSamples(from: touches)
-        updateSheen(at: centroid(of: event?.touches(for: self) ?? touches))
-        dispatch(gestureEngine.touchesBegan(samples))
-        updateDisplayLink()
+        touchController.handleTouchesBegan(touches, allActiveTouches: event?.touches(for: self) ?? touches)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let samples = makeSamples(from: touches)
-        updateSheen(at: centroid(of: event?.touches(for: self) ?? touches))
-        dispatch(gestureEngine.touchesMoved(samples))
+        touchController.handleTouchesMoved(touches, allActiveTouches: event?.touches(for: self) ?? touches)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let samples = makeSamples(from: touches)
-        updateSheen(at: centroid(of: event?.touches(for: self) ?? []))
-        dispatch(gestureEngine.touchesEnded(samples))
-        updateDisplayLink()
+        touchController.handleTouchesEnded(touches, allActiveTouches: event?.touches(for: self) ?? [])
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         cancelInput()
     }
 
-    @objc func cancelInput() {
-        updateSheen(at: nil)
-        dispatch(gestureEngine.touchesCancelled([]))
-        stopDisplayLink()
-    }
-
-    private func makeSamples(from touches: Set<UITouch>) -> [TouchSample] {
-        touches.map { touch in
-            TouchSample(
-                id: ObjectIdentifier(touch).hashValue,
-                location: touch.location(in: self),
-                timestamp: touch.timestamp
-            )
-        }
-    }
-
-    private func centroid(of touches: Set<UITouch>) -> CGPoint? {
-        let active = touches.filter { $0.phase != .ended && $0.phase != .cancelled }
-        guard !active.isEmpty else { return nil }
-        var sx: CGFloat = 0
-        var sy: CGFloat = 0
-        for t in active {
-            let loc = t.location(in: self)
-            sx += loc.x
-            sy += loc.y
-        }
-        return CGPoint(x: sx / CGFloat(active.count), y: sy / CGFloat(active.count))
+    func cancelInput() {
+        touchController.cancelInput()
     }
 
     private func updateSheen(at point: CGPoint?) {
@@ -1031,44 +1039,5 @@ final class ForceTouchTrackpadSurface: UIView {
         CATransaction.setAnimationDuration(visible ? 0.08 : 0.22)
         sheenLayer.opacity = visible ? 1.0 : 0.0
         CATransaction.commit()
-    }
-
-    private func dispatch(_ actions: [GestureAction]) {
-        for action in actions {
-            switch action {
-            case .toggleKeyboard:
-                client.hostStore.preferences.hoverKeyboardCollapsed.toggle()
-            case .canvasPinch(let scale, _):
-                // The trackpad has its own coordinate space. Zoom around the Mac pointer.
-                client.onCanvasPinch?(scale, nil)
-            default:
-                client.dispatchGestureAction(action)
-            }
-        }
-    }
-
-    private func stopDisplayLink() {
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    private func updateDisplayLink() {
-        if gestureEngine.isMomentumActive {
-            if displayLink == nil {
-                lastDisplayLinkTimestamp = CACurrentMediaTime()
-                let link = CADisplayLink(target: self, selector: #selector(handleTick(_:)))
-                link.add(to: .main, forMode: .common)
-                displayLink = link
-            }
-        } else {
-            stopDisplayLink()
-        }
-    }
-
-    @objc private func handleTick(_ link: CADisplayLink) {
-        let dt = link.timestamp - lastDisplayLinkTimestamp
-        lastDisplayLinkTimestamp = link.timestamp
-        dispatch(gestureEngine.tickMomentum(dt: min(max(dt, 0.004), 0.05)))
-        updateDisplayLink()
     }
 }

@@ -434,7 +434,7 @@ public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
 }
 
 public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
-    public static let maxCollapsedCount: Int = 3
+    public static let maxCollapsedCount: Int = 4
 
     public var collapsedItems: [CapsuleActionID]
     public var expandedItems: [CapsuleActionID]

@@ -966,16 +966,19 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertEqual(layout.collapsedItems, [.settings, .voice, .keyboard])
         XCTAssertEqual(layout.expandedItems, [.paste, .audio])
 
-        // 3. Max-3 collapsed cap rejects a 4th item cleanly
+        // 3. Max-4 collapsed cap accepts a 4th item and rejects a 5th cleanly
+        XCTAssertTrue(layout.canAddToCollapsed)
+        XCTAssertTrue(layout.moveToCollapsed(.showDesktop))
         XCTAssertFalse(layout.canAddToCollapsed)
         XCTAssertFalse(layout.moveToCollapsed(.paste))
-        XCTAssertEqual(layout.collapsedItems.count, 3)
+        XCTAssertEqual(layout.collapsedItems.count, 4)
 
         // 4. `.settings` can NEVER be hidden from either layer
         XCTAssertFalse(layout.hide(.settings))
         XCTAssertTrue(layout.contains(.settings))
 
-        // 5. Hiding both voice & keyboard is allowed (0-item or 1-item collapsed works!)
+        // 5. Hiding other collapsed items is allowed (0-item or 1-item collapsed works!)
+        XCTAssertTrue(layout.hide(.showDesktop))
         XCTAssertTrue(layout.hide(.voice))
         XCTAssertTrue(layout.hide(.keyboard))
         XCTAssertEqual(layout.collapsedItems, [.settings])

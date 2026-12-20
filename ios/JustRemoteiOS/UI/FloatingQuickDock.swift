@@ -13,7 +13,6 @@ struct UnifiedFloatingPill: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
     @Binding var isNativeKeyboardActive: Bool
-    @Binding var showingTelemetryHUD: Bool
     let canvasTouchSignal: Int
     var keyboardHeight: CGFloat = 0
     var isVoiceListening: Bool = false
@@ -92,7 +91,7 @@ struct UnifiedFloatingPill: View {
             }
         }
         .onChange(of: canvasTouchSignal) { _, _ in
-            if isExpanded && !showingTelemetryHUD && !isDragging {
+            if isExpanded && !isDragging {
                 isExpanded = false
             }
         }
@@ -231,7 +230,6 @@ struct UnifiedFloatingPill: View {
         // Fixed collapse button (`×`)
         Button {
             HapticFeedback.selection()
-            showingTelemetryHUD = false
             isExpanded = false
         } label: {
             Image(systemName: "xmark")
@@ -312,7 +310,7 @@ struct UnifiedFloatingPill: View {
                 .foregroundStyle(client.isPiPActive ? Color.accentColor : Color.primary)
 
         case .shortcut(let shortcutID):
-            Text(verbatim: shortcutBadge(for: shortcutID))
+            Text(verbatim: CapsuleShortcutFormatter.badge(for: shortcutID, in: hostStore.preferences))
                 .font(.system(size: compact ? 10.5 : 12, weight: .semibold, design: .rounded))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -327,31 +325,6 @@ struct UnifiedFloatingPill: View {
         }
     }
 
-    private func shortcutBadge(for shortcutID: String) -> String {
-        guard let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID) else {
-            return "⌘"
-        }
-        if case .shortcut(let key, _, let modifiers) = item.kind {
-            var combo = ""
-            if modifiers.contains("ctrl") { combo += "⌃" }
-            if modifiers.contains("opt") { combo += "⌥" }
-            if modifiers.contains("shift") { combo += "⇧" }
-            if modifiers.contains("cmd") { combo += "⌘" }
-            let keyGlyph: String = {
-                switch key {
-                case " ": return "␣"
-                case "Tab": return "⇥"
-                case "Escape": return "Esc"
-                case "Enter": return "↵"
-                default: return key.uppercased()
-                }
-            }()
-            let result = combo + keyGlyph
-            if !result.isEmpty { return result }
-        }
-        return String(item.title.prefix(4))
-    }
-
     private func trigger(_ action: CapsuleActionID, fromExpanded: Bool) {
         onExecuteAction(action)
         guard fromExpanded else { return }
@@ -362,7 +335,7 @@ struct UnifiedFloatingPill: View {
             case .audio, .lockInput, .privacy:
                 return false
             default:
-                return hostStore.preferences.quickDockAutoCollapse && !showingTelemetryHUD
+                return hostStore.preferences.quickDockAutoCollapse
             }
         }()
         if shouldCollapseImmediately {
@@ -419,7 +392,6 @@ struct UnifiedFloatingPill: View {
                     }()
                     if flickedOutward {
                         HapticFeedback.selection()
-                        showingTelemetryHUD = false
                         isExpanded = false
                         return
                     }
@@ -730,7 +702,7 @@ struct CustomizeCapsuleView: View {
     @ViewBuilder
     private func rowIcon(for action: CapsuleActionID) -> some View {
         if case .shortcut(let id) = action {
-            Text(verbatim: shortcutBadgeLabel(for: id))
+            Text(verbatim: CapsuleShortcutFormatter.badge(for: id, in: hostStore.preferences))
                 .font(.subheadline.weight(.semibold).monospaced())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 26, alignment: .center)
@@ -745,9 +717,11 @@ struct CustomizeCapsuleView: View {
     private func displayTitle(for action: CapsuleActionID) -> String {
         action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
     }
+}
 
-    private func shortcutBadgeLabel(for shortcutID: String) -> String {
-        guard let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID) else {
+private enum CapsuleShortcutFormatter {
+    static func badge(for shortcutID: String, in preferences: UserPreferences) -> String {
+        guard let item = preferences.resolveCapsuleShortcut(id: shortcutID) else {
             return "⌘"
         }
         if case .shortcut(let key, _, let modifiers) = item.kind {
@@ -765,7 +739,8 @@ struct CustomizeCapsuleView: View {
                 default: return key.uppercased()
                 }
             }()
-            return combo + glyph
+            let result = combo + glyph
+            if !result.isEmpty { return result }
         }
         return String(item.title.prefix(4))
     }
