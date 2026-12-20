@@ -12,16 +12,16 @@ JustRemote 是一款 **100% 纯 Swift、核心引擎与移动端零第三方依�
 | :--- | :--- | :--- |
 | **零拷贝硬件视频流（HEVC / H.264）** | `ScreenCaptureKit` `CVPixelBuffer` → GPU `VTPixelTransferSession` → `VTCompressionSession` 硬件 **HEVC / H.264** → iOS 零分配单通道 `AVSampleBufferDisplayLayer` | 局域网 `2400×1500` Retina 硬件 HEVC 增量帧低至 **`~800 B`**（H.264 增量帧 **`4.9 ms`**），iOS 解码 **`0.3 ms`**；无需 HTTPS |
 | **零证书端到端加密（E2EE）** | `CryptoKit` 临时 `Curve25519` ECDH + `HKDF<SHA256>` 双向认证 + 硬件 **`AES-256-GCM`**（严格防重放 + 单 IP 认证限流 + iOS Keychain 存储令牌） | 明文 Token 永不上网线，校园网 / 公共局域网全程硬件加密 |
-| **零糊微区无损补丁 + 视口补清** | 鼠标悬停、光标闪烁、打字等 `<= 15%` 微小变动直接裁剪 Retina 原生像素发送无损 PNG 局部补丁（不回落有损视频）；大范围滚动停稳后 140ms 触发全视口无损 PNG 补清 | 微区无损补丁 **`0.33 ms`**（~2.9 KB），`1200×900` 视口均值 **`13.6 ms`** |
+| **微区无损补丁 + 视口 1:1 Retina 补清** | 动态画面采用硬件 HEVC / H.264 视频流；静止、打字、悬停与双指缩放时自动裁剪 Retina 原生像素发送无损 PNG 局部补丁或视口补清（超大极端帧自动回退高质量 JPEG 防拥塞） | 微区无损补丁 **`0.3–0.5 ms`**（~2.9 KB），`1200×900` 视口均值 **`13.6 ms`** |
 | **零遮挡全屏 + Mac 多指触控板** | `prefersStatusBarHidden` + `preferredScreenEdgesDeferringSystemGestures = .all` + `editingInteractionConfiguration = .none` 禁用系统三指撤销浮条 | 完整复刻 **三指拖移、三指上滑调度中心、三指下滑应用窗口、三指左右切桌面、四指抓/放、Taptic Engine 触觉反馈** |
 | **120Hz 解耦原生光标** | 端侧 120Hz 驱动 8 种像素级 macOS 矢量光标（`arrow / ibeam / pointer / resize...`），Mac 端隐藏录屏光标并按需同步形态 | 指针移动零往返延迟 |
 | **原生惯性滚动** | 透传 Apple 独占 `CGScrollPhase` / `CGMomentumScrollPhase` 滚动相位 | 原生级橡皮筋回弹与惯性滚动 |
 | **AirDrop 式无感发现 + 相机直连** | Mac 广播 Bonjour `_justremote._tcp`（带 RFC 6763 TXT）；二维码采用 `justremote://pair?...` Deep Link | 打开 App 直接点附近的 Mac，或 iPhone 相机扫码直连 |
-| **自适应虚拟屏（零黑边）** | 原生 `CGVirtualDisplay` 创建与 iPhone Duo 比例严格匹配的 2× Retina HiDPI 虚拟显示器，展开/旋转/半折动态无闪烁调整分辨率，断开即自动销毁 | 零黑边、零拉伸畸变，全屏即原比例 |
-| **系统音频转发与三重保险隐私幕布** | `ScreenCaptureKit` 48kHz 立体声 → `AudioToolbox` AAC-LC 端到端加密转发（可选自动静音 Mac）；隐私模式以 `SCContentFilter` 排除黑幕覆盖物理屏并隔离本地误触 | `⌃⌥⌘Esc` / 5 次连按 `Esc` / 菜单栏一键 / 断线自动解除，并实时推送状态到 iPhone |
-| **Face ID 锁屏直输 · 双向传图 · 文件投送** | iOS Face ID + Keychain 认证后以底层 `CGEvent` 逐字键入密码（**不经剪贴板、绝不落盘**）；`frameType=6` 双向加密图片剪贴板（`<= 6 MB`）；AirDrop 式文件直传 `~/Downloads`（`<= 50 MB`） | 远端解锁锁屏与 `sudo`、截图秒同步、文件一键落盘访达定位 |
-| **零配置局域网唤醒 + 自动同步 Tailscale** | 连接时自动同步 Mac 主网卡 MAC 地址与 Tailscale IP；内置只读 **仅观察模式（Observe-Only）** | 一键发送 WoL 唤醒休眠 Mac；后期再装 Tailscale 也无需重新扫码 |
-| **极简工程与极低依赖** | 核心引擎 `JustRemoteCore` 与 iOS / iPadOS 客户端均 **0 个第三方包**，100% 公共 Apple API（App Store / TestFlight 合规）；仅 macOS 菜单栏外壳可选集成 Sparkle 2 实现应用内自动更新 | 克隆仓库即可直接编译运行，无任何工具链负担 |
+| **自适应虚拟屏（零黑边）** | macOS 端通过轻量 Objective-C shim 调用 `CGVirtualDisplay` SPI 创建与设备比例严格匹配的 2× Retina HiDPI 虚拟显示器，展开/旋转/半折动态调整分辨率，断开即自动销毁 | 零黑边、零拉伸畸变，全屏即原比例 |
+| **按需系统音频转发与三重保险隐私幕布** | **音频默认关闭**（零 Mac 音频捕获与 5G 带宽开销，悬浮条一键 `🔇`→`🔊` 开启 48kHz AAC-LC 加密转发并自动静音 Mac）；隐私模式以 `SCContentFilter` 排除黑幕覆盖物理屏并隔离本地误触 | `⌃⌥⌘Esc` / 5 次连按 `Esc` / 菜单栏一键 / 断线自动解除，并实时推送状态到 iPhone |
+| **Face ID 锁屏直输 · 双向传图 · 文件投送** | iOS Face ID + Keychain 认证后以底层 `CGEvent` 逐字键入密码（**不经剪贴板、绝不落盘**，默认安全填入不自动回车）；`frameType=6` 双向加密图片剪贴板（`<= 6 MB`）；AirDrop 式文件直传 `~/Downloads`（`<= 50 MB`） | 远端解锁锁屏与 `sudo`、截图秒同步、文件一键落盘访达定位 |
+| **零配置局域网唤醒 + 自动同步 Tailscale** | 连接时自动同步 Mac 主网卡 MAC 地址与 Tailscale IP；内置防误触 **锁定输入（Lock Input）** 与按主机记忆阅读缩放比例 | 一键发送 WoL 唤醒休眠 Mac；后期再装 Tailscale 也无需重新扫码 |
+| **极简工程与清晰分发边界** | **iOS / iPadOS 客户端** 0 第三方包、**100% Apple 公共 API**（已通过 App Store / TestFlight 合规验证）；**macOS 主机**核心引擎 `JustRemoteCore` 0 第三方包（`ScreenCaptureKit` / `VideoToolbox` + 轻量 `CGVirtualDisplay` ObjC shim），应用外壳集成 Sparkle 2 并以 Developer ID + Apple 公证分发 | 克隆仓库即可直接编译运行，无任何前端或云端依赖 |
 
 ---
 
@@ -63,13 +63,13 @@ flowchart LR
 
 1. **打开即连与画中画监控**：通过 Apple `NWBrowser` 实时发现局域网内的 Mac，点击即连（同时支持 Siri / 快捷指令与 iPhone 相机扫描 `justremote://pair` 二维码直连）；切回微信或其它 App 时自动进入 **Picture-in-Picture 画中画悬浮窗**持续照看 Mac 任务进展。
 2. **严格按物理形态自适应交互**：
-   - **全屏态（直板 iPhone / iPhone Duo 外屏 / 180° 展开）**：100% 边到边无遮挡画布，仅保留**单条可自动收边隐藏的 Liquid Glass 悬浮胶囊**（含实时状态/遥测 HUD、1 键呼出 **iOS 原生系统键盘 + 42pt Mac 修饰键扩展栏**（完美兼容苹果/微信/搜狗输入法与听写）、1 键 `🔊/🔇` 静音、以及可无限自定义的 Mac 快捷动作）；触碰画布即自动收为边缘高对比度小标签，零遮挡桌面。
-   - **物理半折悬停态（iPhone Duo 横折笔记本形态）**：基于 iOS 27.1+ 原生 `UIHingeInteraction` 自动感应横向物理折痕，展开即自动退出。上半屏 100% 纯净呈现 Mac 桌面（零悬浮按钮），下半屏呈现跟随系统浅/深色外观的 **5 行标准 MacBook ANSI 键盘 + 居中 Force Touch 玻璃触控板**（顶沿一键收起/展开键盘）。
-3. **默认无感隐私保护与音频转发**：连接即自动开启全屏 OLED 隐私黑幕（保护 Mac 物理屏不外泄，本机 `⌃⌥⌘Esc` / 5 次连按 `Esc` 或菜单栏随时解锁，并立即向 iPhone 发出提醒）、自动开启 48kHz AAC-LC 音频转发并静默 Mac 扬声器（断开后全部自动复原），以及自动同步 Mac 系统自然滚动方向。
+   - **全屏态（直板 iPhone / iPad / iPhone Duo 外屏 / 180° 展开）**：100% 边到边无遮挡画布，仅保留**单条可自动收边隐藏的 Liquid Glass 悬浮胶囊**（收边态提供 `[🎤] [⌨️] [● <]` 三区一键操作：不弹键盘直接语音转文字、呼出 **iOS 原生系统键盘 + 42pt Mac 修饰键扩展栏**、展开 `🔇/🔊` 音频开关与自定义 Mac 快捷动作）；触碰画布即自动收为边缘高对比度小标签，零遮挡桌面。
+   - **物理半折悬停态（iPhone Duo 横折笔记本形态）**：基于 iOS 27.1+ 原生 `UIHingeInteraction` 自动感应横向物理折痕，展开即自动退出。上半屏 100% 纯净呈现 Mac 桌面（零悬浮按钮），下半屏呈现跟随系统浅/深色外观的 **5 行标准 MacBook ANSI 键盘 + 居中 Force Touch 玻璃触控板**（顶沿一键收起/展开键盘，并内置一键语音直输）。
+3. **默认无感隐私保护与按需音频转发**：连接即自动开启全屏 OLED 隐私黑幕（保护 Mac 物理屏不外泄，本机 `⌃⌥⌘Esc` / 5 次连按 `Esc` 或菜单栏随时解锁，并立即向 iPhone / iPad 发出提醒）；**系统音频默认关闭**（避免无谓的 5G 带宽与扬声器切换），悬浮条一键 `🔇` → `🔊` 即可随时开启 48kHz AAC-LC 音频转发并自动静默 Mac 扬声器（关闭或断开后全部自动复原），同时自动同步 Mac 系统自然滚动方向。
 4. **Apple 级日常魔法能力**：
-   - **Face ID 锁屏与密码直输**：通过 iOS 原生 Face ID / Keychain 认证后直接以底层 `CGEvent` 逐字键入（全程不经过 Mac 剪贴板、绝不记录日志），可直接解锁 macOS 锁屏或响应 `sudo` 提示。
-   - **双向图片剪贴板与远程文件投送**：Mac 截图（`⌘⌃⇧4`）自动加密同步到 iPhone 剪贴板，iPhone 图片亦可一键粘贴到 Mac；原生文件选择器可将文档/图片（`<= 50 MB`）直传至 Mac `~/Downloads` 并自动在访达中定位。
-   - **零配置局域网唤醒（WoL）与仅观察模式**：连接后自动缓存 Mac 主网卡 MAC 地址，局域网内可一键发送 Magic Packet 唤醒休眠中的 Mac；控制面板支持一键切换 **仅观察模式（Observe-Only）**，自由缩放平移画面同时屏蔽一切误触输入。
+   - **Face ID 锁屏与密码直输**：通过 iOS 原生 Face ID / Keychain 认证后直接以底层 `CGEvent` 逐字键入（全程不经过 Mac 剪贴板、绝不记录日志，默认安全填入而不自动回车），可直接解锁 macOS 锁屏或响应 `sudo` 提示。
+   - **双向图片剪贴板与远程文件投送**：Mac 截图（`⌘⌃⇧4`）自动加密同步到 iPhone / iPad 剪贴板，移动端图片亦可一键粘贴到 Mac；原生文件选择器可将文档/图片（`<= 50 MB`）直传至 Mac `~/Downloads` 并自动在访达中定位。
+   - **零配置局域网唤醒（WoL）、记忆缩放与锁定输入**：连接后自动缓存 Mac 主网卡 MAC 地址，局域网内可一键发送 Magic Packet 唤醒休眠中的 Mac；自动按主机记住上次阅读缩放比例；控制面板支持一键切换 **锁定输入（Lock Input）**，自由缩放平移画面同时屏蔽一切误触点击与键鼠注入。
 5. **外接蓝牙键鼠直通**：连接蓝牙 / 妙控键盘与蓝牙鼠标时，自动支持完整 ANSI 键码（含 `Home/End/PageUp/Down/F1–F12`）、`GCMouse` 指针锁定与原生间接指针/滚轮操控。
 
 ---
@@ -130,7 +130,7 @@ make test
 
 ### 2. 在 Xcode 中运行到 iPhone / iPad 真机或 TestFlight（10 秒自定义）
 
-工程 100% 仅使用 Apple 公共 API，已预配置 `ITSAppUsesNonExemptEncryption = false`（上传 TestFlight 无需重复填写出口合规问卷）以及完整的本地网络、Bonjour、Face ID 与相机权限说明：
+iOS / iPadOS 工程 100% 仅使用 Apple 公共 API（已通过 App Store / TestFlight 验证），已预配置 `ITSAppUsesNonExemptEncryption = false`（上传 TestFlight 无需重复填写出口合规问卷）以及完整的本地网络、Bonjour、Face ID、语音识别与相机权限说明：
 
 ```bash
 # 复制本地签名配置（已被 .gitignore 忽略，无需改动 project.pbxproj）
@@ -161,7 +161,7 @@ make ios-test
 make run-mock PORT=8765 TOKEN=devtoken
 ```
 
-二进制支持 CLI 参数：`--headless`、`--mock`、`--port <port>`、`--token <token>`、`--snapshot-menubar <out.png> [--dark]`。
+二进制支持 CLI 参数：`--headless`、`--mock`、`--port <port>`、`--token <token>`、`--print-token`（默认在 `--headless` 输出中隐藏明文令牌）、`--snapshot-menubar <out.png> [--dark]`。
 
 ---
 

@@ -142,7 +142,7 @@ struct HoverMacBookDeck: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isVoiceListening
-                                    ? L10n.tr("完成语音输入并发送", "Finish Voice Input & Send", language: lang)
+                                    ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
                                     : L10n.tr("语音转文字", "Voice to Text", language: lang))
 
                 Spacer()

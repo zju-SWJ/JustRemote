@@ -149,7 +149,7 @@ struct NativeKeyboardInputView: UIViewRepresentable {
             }
             let remoteClient = client
             Task { @MainActor in
-                await remoteClient.sendBiometricPassword(submit: true)
+                await remoteClient.sendBiometricPassword(submit: false)
             }
         }
 

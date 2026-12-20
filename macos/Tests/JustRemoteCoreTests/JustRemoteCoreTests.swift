@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Network
 import XCTest
 @testable import JustRemoteCore
 
@@ -3156,6 +3157,104 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertTrue(sawFirstZoomCrisp, "Expected immediate 1:1 native Retina zoomed viewportCrisp tile (1068×752)")
         XCTAssertTrue(sawPostMotionZoomCrisp, "Expected post-motion settle to keep refreshing the zoomed viewportCrisp tile")
         XCTAssertFalse(sawUnwantedFullScreenCrispAfterZoom, "Post-motion settle must NOT overwrite zoomed viewport with full-screen tile")
+    }
+
+    // MARK: - 39. High-RTT 5G Dynamic In-Flight Window, Congestion Separation & Micro-Dirty Overwrite Recovery
+
+    func testHighRTTDynamicInFlightWindowCongestionSeparationAndCrispOverwriteRecovery() async throws {
+        // 1) Dynamic maxInFlightDynamic(forRTTMs:) thresholds: <25ms -> 2, 25...65ms -> 3, >65ms -> 4
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: nil), 2)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 8.0), 2)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 24.9), 2)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 25.0), 3)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 50.0), 3)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 65.0), 3)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 65.1), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 80.0), 4)
+
+        // 2) Live ClientStreamTracker at 80ms 5G/DERP RTT: allows 4 in-flight frames & separates window-full skips from AIMD drops
+        let q = DispatchQueue(label: "test.ws.congestion")
+        let dummyConn = NWConnection(host: "127.0.0.1", port: 9, using: .tcp)
+        defer { dummyConn.cancel() }
+        let session = WebSocketClientSession(
+            connection: dummyConn,
+            queue: q,
+            remoteIP: "100.64.10.20",
+            transportHint: "tailscale",
+            userAgent: "JustRemoteTest",
+            onClosed: { _ in }
+        )
+
+        let tracker = ClientStreamTracker(session: session, initialQuality: .auto, tailscaleRelay: "derp")
+        let initialBitrate = tracker.currentBitrateBps
+        tracker.recordPingRTT(ms: 80.0)
+
+        let f1 = tracker.tryReserveDynamicFrame()
+        let f2 = tracker.tryReserveDynamicFrame()
+        let f3 = tracker.tryReserveDynamicFrame()
+        let f4 = tracker.tryReserveDynamicFrame()
+        let f5 = tracker.tryReserveDynamicFrame() // window-full pacing skip (NOT congestion!)
+        XCTAssertNotNil(f1)
+        XCTAssertNotNil(f2)
+        XCTAssertNotNil(f3)
+        XCTAssertNotNil(f4)
+        XCTAssertNil(f5, "5th concurrent frame at 80ms RTT should wait on the 4-frame window")
+        XCTAssertEqual(tracker.inFlightDynamicCount, 4)
+        XCTAssertEqual(tracker.windowFullSkipCount, 1)
+
+        // Wait past the 0.5s AIMD update interval and verify window-full skip NEVER lowers bitrate or increments droppedFrames!
+        try await Task.sleep(nanoseconds: 550_000_000)
+        let statsAfterWindowSkip = tracker.sampleStats()
+        XCTAssertEqual(statsAfterWindowSkip.droppedFrames, 0, "Window-full pacing skip must NOT count as a congestion drop")
+        XCTAssertGreaterThanOrEqual(tracker.currentBitrateBps, initialBitrate, "Window-full pacing skip must NOT trigger AIMD 0.75x backoff")
+
+        // Verify a genuine outbound send rejection DOES count as a drop and backs off bitrate
+        _ = tracker.recordDynamicSent(frameId: f1!, bytes: 0, accepted: false, codec: "hevc", encodeMs: nil, markBaseInitialized: false)
+        try await Task.sleep(nanoseconds: 550_000_000)
+        let statsAfterGenuineDrop = tracker.sampleStats()
+        XCTAssertEqual(statsAfterGenuineDrop.droppedFrames, 1, "Genuine send rejection must be counted")
+        XCTAssertLessThan(tracker.currentBitrateBps, initialBitrate, "Genuine send rejection must trigger AIMD backoff")
+
+        // 3) Weak-network micro-dirty patch overwrite detection & full crisp recovery lifecycle
+        // On an unstarted NWConnection, first .crisp occupies `isSending`, second occupies `pendingCrisp`,
+        // and third overwrites `pendingCrisp` (`overwrotePendingCrisp == true`).
+        let out1 = session.sendBinaryWithOutcome(Data([1, 2, 3]), priority: .crisp)
+        let out2 = session.sendBinaryWithOutcome(Data([4, 5, 6]), priority: .crisp)
+        let out3 = session.sendBinaryWithOutcome(Data([7, 8, 9]), priority: .crisp)
+        XCTAssertTrue(out1.accepted)
+        XCTAssertFalse(out1.overwrotePendingCrisp)
+        XCTAssertTrue(out2.accepted)
+        XCTAssertFalse(out2.overwrotePendingCrisp)
+        XCTAssertTrue(out3.accepted)
+        XCTAssertTrue(out3.overwrotePendingCrisp, "Overwriting unsent pendingCrisp slot must be reported")
+        XCTAssertEqual(session.overwrittenCrispFrames, 1)
+
+        XCTAssertFalse(tracker.needsFullCrispRecovery)
+        let recoveryToken1 = tracker.recordMicroDirtyPatchSent(
+            frameId: 100,
+            bytes: 4096,
+            accepted: true,
+            overwrotePendingCrisp: out3.overwrotePendingCrisp,
+            encodeMs: 0.4
+        )
+        XCTAssertNotNil(recoveryToken1, "Overwritten micro-dirty patch must return a full crisp recovery token")
+        XCTAssertTrue(tracker.needsFullCrispRecovery)
+
+        // Subsequent clean micro-patch must NOT silently clear needsFullCrispRecovery before full viewport crisp heals!
+        let recoveryToken2 = tracker.recordMicroDirtyPatchSent(
+            frameId: 101,
+            bytes: 3200,
+            accepted: true,
+            overwrotePendingCrisp: false,
+            encodeMs: 0.3
+        )
+        XCTAssertNotNil(recoveryToken2, "Pending full crisp recovery must remain armed until full crisp tile sends")
+        XCTAssertTrue(tracker.needsFullCrispRecovery)
+        XCTAssertTrue(tracker.shouldEmitCrisp(forToken: recoveryToken2!))
+
+        // Full current-viewport crisp tile clears recovery cleanly
+        tracker.recordCrispSent(bytes: 95_000, crispMs: 9.2, clearedFullRecovery: true)
+        XCTAssertFalse(tracker.needsFullCrispRecovery)
     }
 
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {

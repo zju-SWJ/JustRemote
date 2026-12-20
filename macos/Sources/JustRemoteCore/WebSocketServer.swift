@@ -362,6 +362,19 @@ public enum BinaryFramePriority: Sendable {
     case reliable
 }
 
+/// Detailed result of enqueuing a binary frame on `WebSocketClientSession`.
+public struct BinarySendOutcome: Sendable, Equatable {
+    public let accepted: Bool
+    /// True when `.crisp` replaced an unsent `pendingCrisp` slot under outbound congestion
+    /// (signaling `RemoteEngine` to schedule a full current-viewport crisp recovery tile once settled).
+    public let overwrotePendingCrisp: Bool
+
+    public init(accepted: Bool, overwrotePendingCrisp: Bool = false) {
+        self.accepted = accepted
+        self.overwrotePendingCrisp = overwrotePendingCrisp
+    }
+}
+
 /// Represents a single connected WebSocket client with optional v1.3 `AES-256-GCM` E2EE and strict backpressure.
 public final class WebSocketClientSession: @unchecked Sendable {
     public let id: UUID
@@ -392,6 +405,7 @@ public final class WebSocketClientSession: @unchecked Sendable {
         var pendingVideo: OutboundItem?
         var pendingCrisp: OutboundItem?
         var droppedDynamicCount: UInt64 = 0
+        var overwrittenCrispCount: UInt64 = 0
         var sentFrameCount: UInt64 = 0
         var lastRTTMs: Double?
         var lastPingSentAt: Date?
@@ -454,6 +468,10 @@ public final class WebSocketClientSession: @unchecked Sendable {
         stateLock.withLock { $0.droppedDynamicCount }
     }
 
+    public var overwrittenCrispFrames: UInt64 {
+        stateLock.withLock { $0.overwrittenCrispCount }
+    }
+
     public var sentFrames: UInt64 {
         stateLock.withLock { $0.sentFrameCount }
     }
@@ -498,66 +516,76 @@ public final class WebSocketClientSession: @unchecked Sendable {
     /// Sends a binary JR frame with backpressure (transparently AES-256-GCM encrypted lock-free on `outboundQueue`).
     @discardableResult
     public func sendBinary(_ payload: Data, priority: BinaryFramePriority) -> Bool {
-        let (immediate, accepted): ((OutboundItem, E2EESession?)?, Bool) = stateLock.withLock { state in
-            guard !state.closed else { return (nil, false) }
+        sendBinaryWithOutcome(payload, priority: priority).accepted
+    }
+
+    /// Sends a binary JR frame and reports whether an unsent `.crisp` slot was overwritten under congestion.
+    @discardableResult
+    public func sendBinaryWithOutcome(_ payload: Data, priority: BinaryFramePriority) -> BinarySendOutcome {
+        let (immediate, outcome): ((OutboundItem, E2EESession?)?, BinarySendOutcome) = stateLock.withLock { state in
+            guard !state.closed else { return (nil, BinarySendOutcome(accepted: false)) }
             switch priority {
             case .dynamic:
                 if state.isSending || state.pendingCrisp != nil || !state.pendingControl.isEmpty {
                     state.droppedDynamicCount += 1
-                    return (nil, false)
+                    return (nil, BinarySendOutcome(accepted: false))
                 }
                 state.isSending = true
                 state.sentFrameCount += 1
-                return ((.appBinary(payload), state.e2eeSession), true)
+                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
             case .video:
                 if !state.isSending {
                     state.isSending = true
                     state.sentFrameCount += 1
-                    return ((.appBinary(payload), state.e2eeSession), true)
+                    return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
                 }
                 // Keep 1-slot buffer so transient control/pong/audio/crisp writes never break H.264/HEVC P-frame chains!
                 if state.pendingVideo == nil {
                     state.pendingVideo = .appBinary(payload)
-                    return (nil, true)
+                    return (nil, BinarySendOutcome(accepted: true))
                 }
                 state.droppedDynamicCount += 1
-                return (nil, false)
+                return (nil, BinarySendOutcome(accepted: false))
             case .audio:
                 if !state.isSending {
                     state.isSending = true
-                    return ((.appBinary(payload), state.e2eeSession), true)
+                    return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
                 }
                 if state.pendingAudio.count >= 3 {
                     state.pendingAudio.removeFirst()
                 }
                 state.pendingAudio.append(.appBinary(payload))
-                return (nil, true)
+                return (nil, BinarySendOutcome(accepted: true))
             case .crisp:
                 if state.isSending {
+                    let overwrote = (state.pendingCrisp != nil)
+                    if overwrote {
+                        state.overwrittenCrispCount += 1
+                    }
                     // Latest-wins unsealed crisp tile so seq order is ALWAYS strictly monotonic when dequeued!
                     state.pendingCrisp = .appBinary(payload)
-                    return (nil, true)
+                    return (nil, BinarySendOutcome(accepted: true, overwrotePendingCrisp: overwrote))
                 }
                 state.isSending = true
                 state.sentFrameCount += 1
-                return ((.appBinary(payload), state.e2eeSession), true)
+                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
             case .reliable:
                 if state.isSending {
                     if state.pendingControl.count < 64 {
                         state.pendingControl.append(.appBinary(payload))
-                        return (nil, true)
+                        return (nil, BinarySendOutcome(accepted: true))
                     }
-                    return (nil, false)
+                    return (nil, BinarySendOutcome(accepted: false))
                 }
                 state.isSending = true
-                return ((.appBinary(payload), state.e2eeSession), true)
+                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
             }
         }
 
         if let (item, e2ee) = immediate {
             scheduleSealAndSend(item, e2ee: e2ee)
         }
-        return accepted
+        return outcome
     }
 
     public func sendPing() {

@@ -171,7 +171,7 @@ struct ControlCenterSheet: View {
                         if hasSavedBiometricPassword {
                             dismiss()
                             Task { @MainActor in
-                                await client.sendBiometricPassword(submit: true)
+                                await client.sendBiometricPassword(submit: false)
                             }
                         } else {
                             showingBiometricPasswordSheet = true
@@ -219,7 +219,7 @@ struct ControlCenterSheet: View {
             }
 
             Toggle(isOn: $client.isObserveOnly) {
-                Label(L10n.tr("仅观察模式", "Observe Only", language: lang), systemImage: "eye")
+                Label(L10n.tr("锁定输入", "Lock Input", language: lang), systemImage: client.isObserveOnly ? "lock.fill" : "lock")
             }
         }
     }

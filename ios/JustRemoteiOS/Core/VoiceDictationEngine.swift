@@ -58,6 +58,9 @@ public final class VoiceDictationEngine: ObservableObject {
 
     private var activeSession: ActiveRecognitionSession?
     private var activeErrorHandler: ((String) -> Void)?
+    private var finalResultContinuation: CheckedContinuation<Void, Never>?
+    private var didReceiveFinalResult: Bool = false
+    private var isFinishingGracefully: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var startTask: Task<Void, Never>?
 
@@ -120,7 +123,44 @@ public final class VoiceDictationEngine: ObservableObject {
         }
     }
 
-    /// Stops live recording & recognition, restores `.playback` audio session, and returns the
+    /// Stops microphone capture, calls `endAudio()`, waits up to `260ms` for Apple Speech's
+    /// final trailing word & punctuation (`isFinal == true`), then tears down cleanly and restores `.playback`.
+    @discardableResult
+    public func finishAndCommit() async -> String {
+        guard isListening, let session = activeSession else {
+            return stopAndCommit()
+        }
+        guard !isFinishingGracefully else {
+            return Self.sanitizeTranscript(liveTranscript)
+        }
+        isFinishingGracefully = true
+
+        // Stop capturing audio immediately while letting the recognizer flush the trailing word.
+        session.audioEngine.inputNode.removeTap(onBus: 0)
+        if session.audioEngine.isRunning {
+            session.audioEngine.stop()
+        }
+        audioLevel = 0
+        session.recognitionRequest.endAudio()
+
+        if !didReceiveFinalResult {
+            let waitGeneration = sessionGeneration
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                self.finalResultContinuation = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(260))
+                    guard let self, self.sessionGeneration == waitGeneration else { return }
+                    self.resumeFinalWaiterIfNeeded()
+                }
+            }
+        }
+
+        let committed = Self.sanitizeTranscript(liveTranscript)
+        tearDownSession(clearTranscript: true)
+        return committed
+    }
+
+    /// Synchronously stops live recording & recognition, restores `.playback` audio session, and returns the
     /// final sanitized transcript ONCE (guaranteeing zero mid-speech duplication).
     @discardableResult
     public func stopAndCommit() -> String {
@@ -210,6 +250,8 @@ public final class VoiceDictationEngine: ObservableObject {
         let sessionBox = ActiveRecognitionSession(audioEngine: engine, recognitionRequest: request)
         self.activeSession = sessionBox
         self.activeErrorHandler = onError
+        self.didReceiveFinalResult = false
+        self.isFinishingGracefully = false
         self.isListening = true
         self.liveTranscript = ""
         self.audioLevel = 0
@@ -225,9 +267,14 @@ public final class VoiceDictationEngine: ObservableObject {
                 if let transcriptText {
                     self.liveTranscript = Self.sanitizeTranscript(transcriptText)
                 }
-                if let errorMessage, !isFinal {
-                    // Only surface error if session wasn't intentionally stopped/cancelled and no transcript arrived.
-                    if self.isListening && self.liveTranscript.isEmpty {
+                if isFinal {
+                    self.didReceiveFinalResult = true
+                    self.resumeFinalWaiterIfNeeded()
+                } else if let errorMessage {
+                    if self.isFinishingGracefully {
+                        self.resumeFinalWaiterIfNeeded()
+                    } else if self.isListening && self.liveTranscript.isEmpty {
+                        // Only surface error if session wasn't intentionally stopped/cancelled and no transcript arrived.
                         let handler = self.activeErrorHandler
                         self.tearDownSession(clearTranscript: true)
                         handler?(errorMessage)
@@ -266,15 +313,24 @@ public final class VoiceDictationEngine: ObservableObject {
         }
     }
 
+    private func resumeFinalWaiterIfNeeded() {
+        guard let continuation = finalResultContinuation else { return }
+        finalResultContinuation = nil
+        continuation.resume()
+    }
+
     private func tearDownSession(clearTranscript: Bool) {
         let wasActive = isListening || activeSession != nil
         sessionGeneration &+= 1
         startTask?.cancel()
         startTask = nil
+        resumeFinalWaiterIfNeeded()
 
         activeSession?.invalidate()
         activeSession = nil
         activeErrorHandler = nil
+        didReceiveFinalResult = false
+        isFinishingGracefully = false
 
         isListening = false
         audioLevel = 0

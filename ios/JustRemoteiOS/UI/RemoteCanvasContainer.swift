@@ -74,6 +74,7 @@ struct RemoteCanvasContainer: UIViewControllerRepresentable {
         uiViewController.updateVideoDimensions(client.videoDimensions)
         uiViewController.syncImageLayers()
         uiViewController.syncPictureInPictureState(isConnected: client.connectionState.isConnected)
+        uiViewController.syncPreferredZoomForActiveHost()
     }
 
     static func dismantleUIViewController(_ uiViewController: RemoteCanvasViewController, coordinator: ()) {
@@ -204,6 +205,10 @@ final class RemoteCanvasViewController: UIViewController {
 
     func syncImageLayers() {
         surfaceView.syncImageLayers()
+    }
+
+    func syncPreferredZoomForActiveHost() {
+        surfaceView.restorePreferredZoomIfNeeded()
     }
 
     func syncPictureInPictureState(isConnected: Bool) {
@@ -771,8 +776,11 @@ private final class RemoteCanvasSurfaceView: UIView {
     private lazy var videoEnqueueBridge = DirectVideoEnqueueBridge(renderer: videoLayer.sampleBufferRenderer)
     private var activeCrispPatches: [(layer: CALayer, normalizedRect: CGRect)] = []
     private var lastRenderedCrispTileFrameId: UInt32?
+    private var lastPatchOverflowRefreshTime: CFTimeInterval = 0
     private var zoomedCrispNormalizedRect: CGRect?
     private var zoomCrispWorkItem: DispatchWorkItem?
+    private var zoomPersistWorkItem: DispatchWorkItem?
+    private var restoredZoomHostID: UUID?
 
     private var videoDimensions: CGSize = CGSize(width: 1920, height: 1200)
     private var zoomScale: CGFloat = 1.0
@@ -1045,6 +1053,8 @@ private final class RemoteCanvasSurfaceView: UIView {
         viewportThrottleWorkItem = nil
         zoomCrispWorkItem?.cancel()
         zoomCrispWorkItem = nil
+        zoomPersistWorkItem?.cancel()
+        zoomPersistWorkItem = nil
         client.setDirectVideoSampleHandler(nil)
         client.onH264SampleBuffer = nil
         client.onCrispPatch = nil
@@ -1081,7 +1091,21 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         layoutContentLayer(animated: false)
+        restorePreferredZoomIfNeeded()
         scheduleViewportReport(immediate: false)
+    }
+
+    func restorePreferredZoomIfNeeded() {
+        guard client.connectionState.isConnected else {
+            restoredZoomHostID = nil
+            return
+        }
+        guard bounds.width > 0, bounds.height > 0, let host = client.activeHost else { return }
+        guard restoredZoomHostID != host.id else { return }
+        restoredZoomHostID = host.id
+        if let saved = host.preferredZoomScale, saved > 1.05 {
+            setZoom(scale: CGFloat(min(max(saved, 1.0), 4.0)), pan: .zero, animated: true, persist: false)
+        }
     }
 
     // MARK: - Zero-Black-Flash Video, Retina Crisp Tile & Zero-COW Micro-Dirty Patch Layers
@@ -1145,6 +1169,15 @@ private final class RemoteCanvasSurfaceView: UIView {
         crispPatchContainerLayer.isHidden = false
         crispPatchContainerLayer.addSublayer(patchLayer)
         activeCrispPatches.append((patchLayer, patch.normalizedRect))
+
+        let sublayerCount = crispPatchContainerLayer.sublayers?.count ?? activeCrispPatches.count
+        if sublayerCount >= 56 {
+            let now = CACurrentMediaTime()
+            if (now - lastPatchOverflowRefreshTime) >= 0.5, client.connectionState.isConnected {
+                lastPatchOverflowRefreshTime = now
+                client.requestCrisp(viewport: currentVisibleViewportRect())
+            }
+        }
 
         if activeCrispPatches.count > 64 {
             let oldest = activeCrispPatches.removeFirst()
@@ -1425,7 +1458,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         zoomController.isZoomed = zoomScale > 1.05
     }
 
-    private func setZoom(scale: CGFloat, pan: CGPoint, animated: Bool) {
+    private func setZoom(scale: CGFloat, pan: CGPoint, animated: Bool, persist: Bool = true) {
         let wasZoomed = zoomScale > 1.08
         zoomScale = min(max(scale, 1.0), 4.0)
         panOffset = clampedPan(pan, forScale: zoomScale)
@@ -1437,6 +1470,9 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
         layoutContentLayer(animated: animated)
         scheduleViewportReport(immediate: true)
+        if persist {
+            scheduleZoomPersist()
+        }
     }
 
     private func applyPinch(scaleDelta: Double, center: CGPoint) {
@@ -1461,6 +1497,17 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
         layoutContentLayer(animated: false)
         scheduleViewportReport(immediate: false)
+        scheduleZoomPersist()
+    }
+
+    private func scheduleZoomPersist() {
+        zoomPersistWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.client.connectionState.isConnected else { return }
+            self.client.savePreferredZoomScale(Double(self.zoomScale))
+        }
+        zoomPersistWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
     }
 
     private func keepCursorVisibleInViewport(normalizedCursor: CGPoint) {

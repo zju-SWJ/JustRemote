@@ -10,6 +10,7 @@ public struct SavedMacHost: Codable, Identifiable, Equatable, Sendable, Hashable
     public var bonjourURL: String?
     public var tsURL: String?
     public var macAddress: String?
+    public var preferredZoomScale: Double?
     public var token: String
     public var lastConnectedAt: Date?
 
@@ -20,6 +21,7 @@ public struct SavedMacHost: Codable, Identifiable, Equatable, Sendable, Hashable
         bonjourURL: String? = nil,
         tsURL: String? = nil,
         macAddress: String? = nil,
+        preferredZoomScale: Double? = nil,
         token: String,
         lastConnectedAt: Date? = nil
     ) {
@@ -29,6 +31,7 @@ public struct SavedMacHost: Codable, Identifiable, Equatable, Sendable, Hashable
         self.bonjourURL = Self.normalizeBaseURL(bonjourURL)
         self.tsURL = Self.normalizeBaseURL(tsURL)
         self.macAddress = WakeOnLAN.normalizeMACAddress(macAddress)
+        self.preferredZoomScale = preferredZoomScale.flatMap { $0 > 1.05 ? min($0, 4.0) : nil }
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         self.lastConnectedAt = lastConnectedAt
     }
@@ -303,7 +306,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         customQuickItems: [QuickDockItem] = [],
         quickDockAutoCollapse: Bool = true,
         language: AppLanguage = .system,
-        audioMuted: Bool = false,
+        audioMuted: Bool = true,
         hoverKeyboardCollapsed: Bool = false
     ) {
         self.trackpadSensitivity = min(max(trackpadSensitivity, 0.4), 2.5)
@@ -382,7 +385,7 @@ public struct UserPreferences: Codable, Equatable, Sendable {
 
         self.quickDockAutoCollapse = try c.decodeIfPresent(Bool.self, forKey: .quickDockAutoCollapse) ?? true
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
-        self.audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? false
+        self.audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
         self.hoverKeyboardCollapsed = try c.decodeIfPresent(Bool.self, forKey: .hoverKeyboardCollapsed) ?? false
     }
 
@@ -527,12 +530,13 @@ public final class HostStore: ObservableObject {
         let bonjourURL: String?
         let tsURL: String?
         let macAddress: String?
+        let preferredZoomScale: Double?
         let lastConnectedAt: Date?
         /// Legacy field only decoded during one-time migration from pre-v2.1 `UserDefaults` storage.
         let token: String?
 
         enum CodingKeys: String, CodingKey {
-            case id, hostName, lanURL, bonjourURL, tsURL, macAddress, lastConnectedAt, token
+            case id, hostName, lanURL, bonjourURL, tsURL, macAddress, preferredZoomScale, lastConnectedAt, token
         }
 
         func encode(to encoder: Encoder) throws {
@@ -543,6 +547,7 @@ public final class HostStore: ObservableObject {
             try c.encodeIfPresent(bonjourURL, forKey: .bonjourURL)
             try c.encodeIfPresent(tsURL, forKey: .tsURL)
             try c.encodeIfPresent(macAddress, forKey: .macAddress)
+            try c.encodeIfPresent(preferredZoomScale, forKey: .preferredZoomScale)
             try c.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
         }
     }
@@ -588,6 +593,7 @@ public final class HostStore: ObservableObject {
                     bonjourURL: record.bonjourURL,
                     tsURL: record.tsURL,
                     macAddress: record.macAddress,
+                    preferredZoomScale: record.preferredZoomScale,
                     token: resolvedToken,
                     lastConnectedAt: record.lastConnectedAt
                 ))
@@ -619,6 +625,7 @@ public final class HostStore: ObservableObject {
             merged.bonjourURL = incoming.bonjourURL ?? merged.bonjourURL
             merged.tsURL = incoming.tsURL ?? merged.tsURL
             merged.macAddress = incoming.macAddress ?? merged.macAddress
+            merged.preferredZoomScale = incoming.preferredZoomScale ?? merged.preferredZoomScale
             merged.token = incoming.token.isEmpty ? merged.token : incoming.token
             merged.lastConnectedAt = incoming.lastConnectedAt ?? merged.lastConnectedAt
             savedHosts.remove(at: idx)
@@ -665,6 +672,15 @@ public final class HostStore: ObservableObject {
         }
         updated.lastConnectedAt = Date()
         savedHosts[idx] = updated
+        persistHosts()
+    }
+
+    /// Persists the user's settled reading zoom scale per Mac host (`nil` when back at `1.0×`).
+    public func updatePreferredZoomScale(_ scale: Double?, for hostID: UUID) {
+        guard let idx = savedHosts.firstIndex(where: { $0.id == hostID }) else { return }
+        let normalized: Double? = scale.flatMap { $0 > 1.05 ? min($0, 4.0) : nil }
+        guard savedHosts[idx].preferredZoomScale != normalized else { return }
+        savedHosts[idx].preferredZoomScale = normalized
         persistHosts()
     }
 
@@ -733,6 +749,7 @@ public final class HostStore: ObservableObject {
                 bonjourURL: host.bonjourURL,
                 tsURL: host.tsURL,
                 macAddress: host.macAddress,
+                preferredZoomScale: host.preferredZoomScale,
                 lastConnectedAt: host.lastConnectedAt,
                 token: nil
             )

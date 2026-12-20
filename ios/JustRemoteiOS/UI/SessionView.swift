@@ -17,6 +17,7 @@ struct SessionView: View {
     @State private var lastSyncedViewportAspect: Double?
     @State private var voiceErrorMessage: String?
     @State private var voiceErrorClearTask: Task<Void, Never>?
+    @State private var isCommittingVoice: Bool = false
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
     private var pillEdgeRaw: String = PillEdgeAnchor.trailing.rawValue
 
@@ -342,9 +343,9 @@ struct SessionView: View {
                     client.isObserveOnly = false
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "eye")
+                        Image(systemName: "lock.fill")
                             .font(.caption.weight(.semibold))
-                        Text(L10n.tr("仅观察模式 · 轻点恢复操控", "Observe Only · Tap to Resume", language: lang))
+                        Text(L10n.tr("已锁定输入 · 轻点恢复", "Input Locked · Tap to Resume", language: lang))
                             .font(.footnote.weight(.medium))
                     }
                     .foregroundStyle(.primary)
@@ -428,10 +429,29 @@ struct SessionView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(isCommittingVoice)
             .accessibilityLabel(L10n.tr("取消语音输入", "Cancel Voice Input", language: lang))
 
             Button {
-                commitVoiceDictation()
+                commitVoiceDictation(submit: false)
+            } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "text.insert")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(L10n.tr("填入", "Insert", language: lang))
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(trimmed.isEmpty ? Color.secondary.opacity(0.45) : Color.primary)
+                .padding(.horizontal, 9)
+                .frame(height: 28)
+                .background(Color.primary.opacity(trimmed.isEmpty ? 0.05 : 0.10), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(trimmed.isEmpty || isCommittingVoice)
+            .accessibilityLabel(L10n.tr("填入语音文字", "Insert Voice Text", language: lang))
+
+            Button {
+                commitVoiceDictation(submit: true)
             } label: {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 24))
@@ -441,8 +461,8 @@ struct SessionView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(trimmed.isEmpty)
-            .accessibilityLabel(L10n.tr("发送语音文字", "Send Voice Text", language: lang))
+            .disabled(trimmed.isEmpty || isCommittingVoice)
+            .accessibilityLabel(L10n.tr("发送并回车", "Send & Return", language: lang))
         }
         .padding(.leading, 14)
         .padding(.trailing, 8)
@@ -452,10 +472,10 @@ struct SessionView: View {
 
     private func toggleVoiceDictation() {
         if voiceDictation.isListening {
-            commitVoiceDictation()
+            commitVoiceDictation(submit: false)
             return
         }
-        guard client.connectionState.isConnected, !client.isObserveOnly else { return }
+        guard client.connectionState.isConnected, !client.isObserveOnly, !isCommittingVoice else { return }
         isNativeKeyboardActive = false
         voiceErrorMessage = nil
         HapticFeedback.light()
@@ -464,13 +484,18 @@ struct SessionView: View {
         }
     }
 
-    private func commitVoiceDictation() {
-        let text = voiceDictation.stopAndCommit()
-        if !text.isEmpty {
-            HapticFeedback.trigger(.success)
-            client.sendText(text)
-        } else {
-            HapticFeedback.selection()
+    private func commitVoiceDictation(submit: Bool) {
+        guard !isCommittingVoice else { return }
+        isCommittingVoice = true
+        Task { @MainActor in
+            defer { isCommittingVoice = false }
+            let text = await voiceDictation.finishAndCommit()
+            if !text.isEmpty {
+                HapticFeedback.trigger(.success)
+                client.sendText(text, submit: submit)
+            } else {
+                HapticFeedback.selection()
+            }
         }
     }
 

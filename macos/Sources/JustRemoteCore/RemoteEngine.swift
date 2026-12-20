@@ -218,7 +218,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
 }
 
 /// Per-session streaming, backpressure, viewport crisp-up, and real telemetry state.
-private final class ClientStreamTracker: @unchecked Sendable {
+final class ClientStreamTracker: @unchecked Sendable {
     struct MetricsSnapshot: Sendable {
         let fps: Double?
         let rttMs: Int?
@@ -254,8 +254,12 @@ private final class ClientStreamTracker: @unchecked Sendable {
         var lastCrispMs: Double?
         var lastCursorMessage: CursorUpdateMessage?
         var needsCrisp: Bool = true
+        var needsFullCrispRecovery: Bool = false
         var crispScheduledToken: UInt64 = 0
-        var droppedByBackpressure: UInt64 = 0
+        /// Window-full pacing skips (`inFlight >= maxInFlightDynamic`): never treated as socket congestion!
+        var windowFullSkips: UInt64 = 0
+        /// Genuine outbound send rejections (distinct from high-RTT window pacing).
+        var genuineSendDrops: UInt64 = 0
         var lastAdaptiveDropSnapshot: UInt64 = 0
         var lastAdaptiveUpdateAt: Date = Date()
         var lastImmediateDropAt: Date = .distantPast
@@ -474,16 +478,44 @@ private final class ClientStreamTracker: @unchecked Sendable {
         }
     }
 
-    /// Checks `<= 2` in-flight dynamic frame backpressure with 1500ms ack safety timeout.
-    /// Deliberately does NOT reject on `session.isBusy` so 47Hz AAC audio/control writes never drop 60fps video frames
-    /// before encoding (`WebSocketClientSession`'s 1-slot `pendingVideo` buffer absorbs brief concurrent sends cleanly!).
+    var needsFullCrispRecovery: Bool {
+        lock.withLock { $0.needsFullCrispRecovery }
+    }
+
+    var currentBitrateBps: Int {
+        lock.withLock { $0.adaptiveLink.bitrateBps }
+    }
+
+    var inFlightDynamicCount: Int {
+        lock.withLock { $0.inFlightDynamic.count }
+    }
+
+    var windowFullSkipCount: UInt64 {
+        lock.withLock { $0.windowFullSkips }
+    }
+
+    func markNeedsFullCrispRecovery() -> UInt64 {
+        lock.withLock { state in
+            state.needsFullCrispRecovery = true
+            state.needsCrisp = true
+            state.crispScheduledToken &+= 1
+            return state.crispScheduledToken
+        }
+    }
+
+    /// Checks RTT-adaptive in-flight dynamic frame window (`<25ms -> 2`, `25...65ms -> 3`, `>65ms -> 4`) with 1500ms ack safety timeout.
+    /// Deliberately does NOT reject on `session.isBusy` so 47Hz AAC audio/control writes never drop 60fps video frames,
+    /// and does NOT count window-full pacing skips as congestion drops in `AdaptiveLinkController`!
     func tryReserveDynamicFrame() -> UInt32? {
+        let sessionRTT = session.lastRTTMs
         return lock.withLock { state in
             let now = Date()
             // Expire any in-flight entry older than 1500ms so lost acks never deadlock.
             state.inFlightDynamic.removeAll { now.timeIntervalSince($0.sentAt) > 1.5 }
-            if state.inFlightDynamic.count >= 2 {
-                state.droppedByBackpressure += 1
+            let rtt = state.lastMeasuredRTTMs ?? sessionRTT
+            let maxInFlight = RemoteEngine.maxInFlightDynamic(forRTTMs: rtt)
+            if state.inFlightDynamic.count >= maxInFlight {
+                state.windowFullSkips += 1
                 return nil
             }
             let id = state.nextFrameId
@@ -514,7 +546,7 @@ private final class ClientStreamTracker: @unchecked Sendable {
         lock.withLock { state in
             if !accepted {
                 state.inFlightDynamic.removeAll { $0.id == frameId }
-                state.droppedByBackpressure += 1
+                state.genuineSendDrops += 1
                 return state.crispScheduledToken
             }
             if markBaseInitialized {
@@ -541,12 +573,25 @@ private final class ClientStreamTracker: @unchecked Sendable {
 
     /// Records a zero-blur lossless micro-dirty PNG patch (`frameType = 4, encoding = 2`)
     /// without clearing `hasActiveCrispScreen` or scheduling a redundant full-viewport crisp tile!
-    func recordMicroDirtyPatchSent(frameId: UInt32, bytes: Int, accepted: Bool, encodeMs: Double?) {
+    /// If `overwrotePendingCrisp` is true (congestion dropped an earlier unsent micro-patch), flags
+    /// `needsFullCrispRecovery = true` and returns a recovery token so a full current-viewport crisp tile
+    /// heals any missed sub-region once the queue settles.
+    @discardableResult
+    func recordMicroDirtyPatchSent(
+        frameId: UInt32,
+        bytes: Int,
+        accepted: Bool,
+        overwrotePendingCrisp: Bool = false,
+        encodeMs: Double?
+    ) -> UInt64? {
         lock.withLock { state in
             if !accepted {
                 state.inFlightDynamic.removeAll { $0.id == frameId }
-                state.droppedByBackpressure += 1
-                return
+                state.genuineSendDrops += 1
+                state.needsFullCrispRecovery = true
+                state.needsCrisp = true
+                state.crispScheduledToken &+= 1
+                return state.crispScheduledToken
             }
             state.hasSentInitialBaseFrame = true
             state.hasActiveCrispScreen = true
@@ -560,11 +605,24 @@ private final class ClientStreamTracker: @unchecked Sendable {
             }
             state.windowFrameCount += 1
             state.windowByteCount += bytes
+            if overwrotePendingCrisp {
+                state.needsFullCrispRecovery = true
+                state.needsCrisp = true
+                state.crispScheduledToken &+= 1
+                return state.crispScheduledToken
+            }
+            // Keep `needsCrisp` armed if a prior overwritten micro-patch is still waiting for full crisp recovery!
+            if state.needsFullCrispRecovery {
+                state.needsCrisp = true
+                state.crispScheduledToken &+= 1
+                return state.crispScheduledToken
+            }
             state.needsCrisp = false
+            return nil
         }
     }
 
-    func recordCrispSent(bytes: Int, crispMs: Double?) {
+    func recordCrispSent(bytes: Int, crispMs: Double?, clearedFullRecovery: Bool = true) {
         lock.withLock { state in
             state.lastCrispBytes = bytes
             if let crispMs {
@@ -573,7 +631,13 @@ private final class ClientStreamTracker: @unchecked Sendable {
             state.windowFrameCount += 1
             state.windowByteCount += bytes
             state.hasActiveCrispScreen = true
-            state.needsCrisp = false
+            if clearedFullRecovery {
+                state.needsFullCrispRecovery = false
+                state.needsCrisp = false
+            } else {
+                state.needsFullCrispRecovery = true
+                state.needsCrisp = true
+            }
         }
     }
 
@@ -630,13 +694,14 @@ private final class ClientStreamTracker: @unchecked Sendable {
             }
 
             let bestRTT = state.lastMeasuredRTTMs ?? sessionRTT
-            let totalDrops = state.droppedByBackpressure + droppedSocket
+            // Feed ONLY genuine outbound congestion drops (never window-full pacing skips!) into AIMD bitrate control.
+            let totalGenuineDrops = state.genuineSendDrops + droppedSocket
             let adaptiveElapsed = now.timeIntervalSince(state.lastAdaptiveUpdateAt)
             if adaptiveElapsed >= 0.5 {
-                let deltaDrops = (totalDrops >= state.lastAdaptiveDropSnapshot)
-                    ? (totalDrops - state.lastAdaptiveDropSnapshot)
+                let deltaDrops = (totalGenuineDrops >= state.lastAdaptiveDropSnapshot)
+                    ? (totalGenuineDrops - state.lastAdaptiveDropSnapshot)
                     : 0
-                state.lastAdaptiveDropSnapshot = totalDrops
+                state.lastAdaptiveDropSnapshot = totalGenuineDrops
                 state.lastAdaptiveUpdateAt = now
                 state.adaptiveLink.update(
                     droppedFrames: deltaDrops,
@@ -651,7 +716,7 @@ private final class ClientStreamTracker: @unchecked Sendable {
                 bitrateKbps: state.lastMeasuredBitrateKbps,
                 lastFrameBytes: state.lastFrameBytes,
                 lastCrispBytes: state.lastCrispBytes,
-                droppedFrames: state.droppedByBackpressure + droppedSocket,
+                droppedFrames: totalGenuineDrops,
                 transport: session.wireTransport,
                 qualityMode: state.qualityMode,
                 codec: state.activeCodec,
@@ -1694,13 +1759,18 @@ public final class RemoteEngine: ObservableObject {
                 ) {
                     let encodeMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     if !tracker.isPiPModeActive {
-                        let accepted = tracker.session.sendBinary(patchPacket, priority: .crisp)
-                        tracker.recordMicroDirtyPatchSent(
+                        let outcome = tracker.session.sendBinaryWithOutcome(patchPacket, priority: .crisp)
+                        if let recoveryToken = tracker.recordMicroDirtyPatchSent(
                             frameId: frameId,
                             bytes: patchPacket.count,
-                            accepted: accepted,
+                            accepted: outcome.accepted,
+                            overwrotePendingCrisp: outcome.overwrotePendingCrisp,
                             encodeMs: encodeMs
-                        )
+                        ) {
+                            // Weak-network micro-dirty patch overwrote an unsent pendingCrisp slot:
+                            // schedule a full current-viewport crisp PNG tile once the burst settles so zero stale text remains!
+                            self.scheduleCrispTile(for: tracker, delayMs: 140, expectedToken: recoveryToken, forced: false)
+                        }
                         return
                     }
                 }
@@ -1773,6 +1843,15 @@ public final class RemoteEngine: ObservableObject {
         }
     }
 
+    /// Scales in-flight dynamic frame window from measured RTT so high-RTT 5G / Tailscale DERP links
+    /// aren't artificially capped at 2 frames / 80ms (~25fps): `< 25ms` -> `2`, `25...65ms` -> `3`, `> 65ms` -> `4` (~50fps at 80ms RTT!).
+    public nonisolated static func maxInFlightDynamic(forRTTMs rttMs: Double?) -> Int {
+        guard let rtt = rttMs, rtt.isFinite, rtt >= 0 else { return 2 }
+        if rtt > 65.0 { return 4 }
+        if rtt >= 25.0 { return 3 }
+        return 2
+    }
+
     /// Computes crisp-tile resolution & lossless PNG byte limits for a given viewport and adaptive link profile.
     /// When the user pinches in (`viewport.isZoomed`), preserves 100% 1:1 native 2× Retina crop resolution
     /// (up to 3200px long edge) even over a 5G / Tailscale DERP `.compact` link, since zoomed crops cover only
@@ -1830,8 +1909,10 @@ public final class RemoteEngine: ObservableObject {
             let crispMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             guard !tracker.isPiPModeActive else { return }
 
-            if tracker.session.sendBinary(packet, priority: .crisp) {
-                tracker.recordCrispSent(bytes: packet.count, crispMs: crispMs)
+            let outcome = tracker.session.sendBinaryWithOutcome(packet, priority: .crisp)
+            if outcome.accepted {
+                // Full current-viewport crisp tile supersedes any older pending patch and clears recovery!
+                tracker.recordCrispSent(bytes: packet.count, crispMs: crispMs, clearedFullRecovery: true)
             }
         }
     }

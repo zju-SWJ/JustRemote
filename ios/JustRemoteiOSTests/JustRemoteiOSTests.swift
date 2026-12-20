@@ -899,7 +899,7 @@ final class JustRemoteiOSTests: XCTestCase {
     }
 
     @MainActor
-    func testVoiceDictationEngineLocaleSanitizationAndLifecycle() {
+    func testVoiceDictationEngineLocaleSanitizationAndLifecycle() async {
         // Locale mapping matches AppLanguage cleanly
         XCTAssertEqual(VoiceDictationEngine.locale(for: .zhHans).identifier, "zh-CN")
         XCTAssertEqual(VoiceDictationEngine.locale(for: .en).identifier, "en-US")
@@ -908,17 +908,50 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertEqual(VoiceDictationEngine.sanitizeTranscript("  帮我把今天的会议纪要发给团队。 \n"), "帮我把今天的会议纪要发给团队。")
         XCTAssertEqual(VoiceDictationEngine.sanitizeTranscript("   \n\t "), "")
 
-        // Idle stopAndCommit() / cancel() remain safe no-ops without spurious audio session restore
+        // Idle stopAndCommit() / finishAndCommit() / cancel() remain safe no-ops without spurious audio session restore
         let engine = VoiceDictationEngine()
         var restoreCount = 0
         engine.onAudioSessionNeedsRestore = { restoreCount += 1 }
         XCTAssertFalse(engine.isListening)
         XCTAssertEqual(engine.audioLevel, 0)
         XCTAssertEqual(engine.stopAndCommit(), "")
+        let asyncCommitted = await engine.finishAndCommit()
+        XCTAssertEqual(asyncCommitted, "")
         engine.cancel()
         XCTAssertFalse(engine.isListening)
         XCTAssertEqual(engine.liveTranscript, "")
         XCTAssertEqual(restoreCount, 0)
+    }
+
+    @MainActor
+    func testAuthBeforeSaveQRPairingAndPerHostZoomPersistence() throws {
+        let suiteName = "com.sunwujie.justremote.tests.authsave.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let kcService = "com.sunwujie.justremote.tests.authsave.kc.\(UUID().uuidString)"
+        let keychain = KeychainStore(service: kcService)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "authsave")
+        let client = RemoteClient(hostStore: store, processArguments: [])
+
+        // Scanning a QR / pairing URL MUST NOT mutate HostStore before encrypted `hello` succeeds
+        let started = client.connect(pairingURLString: "justremote://pair?token=badtok&lan=http://127.0.0.1:1&host=StaleMac")
+        XCTAssertTrue(started)
+        XCTAssertTrue(store.savedHosts.isEmpty, "Unauthenticated QR pairing must not persist into HostStore before hello")
+        client.disconnect()
+        XCTAssertTrue(store.savedHosts.isEmpty)
+
+        // Per-host reading zoom persists cleanly and clears when returning to 1.0x
+        let saved = try XCTUnwrap(store.importPairingURL("justremote://pair?token=goodtok&lan=http://192.168.1.20:9876&host=ZoomMac"))
+        defer { keychain.delete(account: saved.id.uuidString) }
+        store.updatePreferredZoomScale(1.85, for: saved.id)
+
+        let reloaded = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "authsave")
+        XCTAssertEqual(reloaded.savedHosts.first?.preferredZoomScale ?? 0, 1.85, accuracy: 0.001)
+
+        reloaded.updatePreferredZoomScale(1.0, for: saved.id)
+        let reloadedReset = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "authsave")
+        XCTAssertNil(reloadedReset.savedHosts.first?.preferredZoomScale)
     }
 
     @MainActor
@@ -967,22 +1000,23 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertTrue(client.privacyModeEnabled)
         XCTAssertFalse(client.privacyOverrideAlert)
 
-        // 4. Local audio mute toggle + hoverKeyboardCollapsed persist across disconnects & reloads
-        XCTAssertFalse(client.isAudioMuted)
-        client.toggleAudioMute()
+        // 4. Audio defaults OFF (audioMuted = true); toggling unmutes & persists across disconnects & reloads
         XCTAssertTrue(client.isAudioMuted)
         XCTAssertTrue(store.preferences.audioMuted)
+        client.toggleAudioMute()
+        XCTAssertFalse(client.isAudioMuted)
+        XCTAssertFalse(store.preferences.audioMuted)
         store.preferences.hoverKeyboardCollapsed = true
 
         client.disconnect()
-        // Mute preference stays remembered across disconnects!
-        XCTAssertTrue(client.isAudioMuted)
+        // Audio preference stays remembered across disconnects!
+        XCTAssertFalse(client.isAudioMuted)
 
         let reloadedStore = HostStore(userDefaults: defaults, keychain: KeychainStore(service: suiteName), storageKeyPrefix: "priv")
-        XCTAssertTrue(reloadedStore.preferences.audioMuted)
+        XCTAssertFalse(reloadedStore.preferences.audioMuted)
         XCTAssertTrue(reloadedStore.preferences.hoverKeyboardCollapsed)
         let newClient = RemoteClient(hostStore: reloadedStore, processArguments: [])
-        XCTAssertTrue(newClient.isAudioMuted)
+        XCTAssertFalse(newClient.isAudioMuted)
     }
 
     @MainActor

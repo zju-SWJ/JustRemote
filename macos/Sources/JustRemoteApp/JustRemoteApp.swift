@@ -12,6 +12,7 @@ struct LaunchOptions: Sendable {
     var mockMode: Bool = false
     var port: UInt16 = JustRemoteProtocol.defaultPort
     var tokenOverride: String? = nil
+    var printToken: Bool = false
     var snapshotMenubarPath: String? = nil
     var snapshotDarkMode: Bool = false
     var snapshotLanguage: String? = nil
@@ -37,6 +38,8 @@ struct LaunchOptions: Sendable {
                     opts.tokenOverride = arguments[index + 1]
                     index += 1
                 }
+            case "--print-token":
+                opts.printToken = true
             case "--snapshot-menubar":
                 if index + 1 < arguments.count {
                     opts.snapshotMenubarPath = arguments[index + 1]
@@ -70,6 +73,7 @@ struct LaunchOptions: Sendable {
       --mock                     Use synthetic Retina IOSurface capture (no Screen Recording needed)
       --port <port>              TCP port to bind (default: \(JustRemoteProtocol.defaultPort))
       --token <token>            Override pairing token for this session
+      --print-token              Print raw pairing token & pairing URIs to stdout in --headless mode
       --snapshot-menubar <path>  Render MenuBarView to a 2x Retina PNG for visual verification
       --dark                     Use Dark Aqua appearance with --snapshot-menubar
       --lang <zh-Hans|en>        Override UI language for --snapshot-menubar (does not modify defaults)
@@ -264,12 +268,16 @@ enum JustRemoteEntryPoint {
                 print("  Port:     \(engine.port)")
                 print("  Mock:     \(engine.isMockMode)")
                 print("  LocalWS:  \(localWS)")
-                print("  Token:    \(engine.pairingToken)")
-                if let lanURL = engine.pairingURL(mode: .lanOnly) {
-                    print("  LANPair:  \(lanURL.absoluteString)")
-                }
-                if let autoURL = engine.pairingURL(mode: .auto) {
-                    print("  AutoPair: \(autoURL.absoluteString)")
+                if options.printToken {
+                    print("  Token:    \(engine.pairingToken)")
+                    if let lanURL = engine.pairingURL(mode: .lanOnly) {
+                        print("  LANPair:  \(lanURL.absoluteString)")
+                    }
+                    if let autoURL = engine.pairingURL(mode: .auto) {
+                        print("  AutoPair: \(autoURL.absoluteString)")
+                    }
+                } else {
+                    print("  Token:    <redacted> (pass --print-token to display)")
                 }
                 fflush(stdout)
             } catch {

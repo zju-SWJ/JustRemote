@@ -154,7 +154,7 @@ public final class RemoteClient: ObservableObject {
     @Published public private(set) var hasConfirmedVideoFrame: Bool = false
     @Published public private(set) var virtualDisplayActive: Bool = false
     @Published public private(set) var audioEnabled: Bool = false
-    @Published public private(set) var isAudioMuted: Bool = false
+    @Published public private(set) var isAudioMuted: Bool = true
     @Published public private(set) var privacyModeEnabled: Bool = false
     @Published public var privacyOverrideAlert: Bool = false
     @Published public var isPiPActive: Bool = false
@@ -239,6 +239,7 @@ public final class RemoteClient: ObservableObject {
     private var wsConnection: NWConnection?
     private var wsConnectTimeoutTask: Task<Void, Never>?
     private var activePairingToken: String = ""
+    private var pendingUnpersistedHost: SavedMacHost?
     private var pendingE2EESession: E2EESession?
     private var activeE2EESession: E2EESession?
     private var connectTask: Task<Void, Never>?
@@ -355,13 +356,15 @@ public final class RemoteClient: ObservableObject {
     }
 
     /// Handles incoming `justremote://pair?...` deep links or scanned QR payloads.
+    /// Auth-before-save: holds newly scanned/pasted host as pending and persists/merges into `HostStore`
+    /// strictly after encrypted `hello` succeeds so stale/invalid QR codes never overwrite a working Mac.
     @discardableResult
     public func connect(pairingURLString: String) -> Bool {
-        guard let host = hostStore.importPairingURL(pairingURLString) else {
+        guard let parsed = PairingURLParser.parse(pairingURLString) else {
             showToast(.error, L10n.tr("配对链接无效，请重新扫描 Mac 二维码", "Invalid pairing link. Scan the Mac QR code again."))
             return false
         }
-        connect(to: host)
+        connectInternal(to: parsed, isPendingUnpersisted: true)
         return true
     }
 
@@ -385,20 +388,25 @@ public final class RemoteClient: ObservableObject {
         let isBonjour = host.lowercased().hasSuffix(".local")
         let isTS = PairingURLParser.isTailscaleHost(host.lowercased())
 
-        let saved = hostStore.upsertHost(SavedMacHost(
+        let candidate = SavedMacHost(
             hostName: displayName,
             lanURL: (!isBonjour && !isTS) ? normalized : nil,
             bonjourURL: isBonjour ? normalized : nil,
             tsURL: isTS ? normalized : nil,
             token: cleanToken
-        ))
-        connect(to: saved)
+        )
+        connectInternal(to: candidate, isPendingUnpersisted: true)
     }
 
     public func connect(to host: SavedMacHost) {
+        connectInternal(to: host, isPendingUnpersisted: false)
+    }
+
+    private func connectInternal(to host: SavedMacHost, isPendingUnpersisted: Bool) {
         isManualDisconnect = false
         shouldMaintainConnection = true
         reconnectAttempt = 0
+        pendingUnpersistedHost = isPendingUnpersisted ? host : nil
         activeHost = host
         lastToast = nil
         sentWoLForSession = false
@@ -406,6 +414,14 @@ public final class RemoteClient: ObservableObject {
         preparePiPAudioSession()
         startConnectionAttempt(for: host, isReconnect: false)
         armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: nil, timeoutSeconds: 3.0)
+    }
+
+    /// Persists the user's settled reading zoom scale for the active Mac host (`1.0×` clears saved zoom).
+    public func savePreferredZoomScale(_ scale: Double) {
+        guard let hostId = activeHost?.id else { return }
+        let normalized: Double? = scale > 1.05 ? min(scale, 4.0) : nil
+        activeHost?.preferredZoomScale = normalized
+        hostStore.updatePreferredZoomScale(normalized, for: hostId)
     }
 
     /// Activates the `.playback` (`moviePlayback`, no `.mixWithOthers`) audio session before
@@ -444,6 +460,7 @@ public final class RemoteClient: ObservableObject {
         sessionNonce &+= 1
         tearDownSocket(clearState: true)
         connectionState = .disconnected
+        pendingUnpersistedHost = nil
         activeHost = nil
         activeTransport = nil
         lastToast = nil
@@ -581,9 +598,10 @@ public final class RemoteClient: ObservableObject {
             guard relativeDiff <= 0.08 else { return }
         }
 
-        // Wait 60ms for CoreAnimation layer commit, then smoothly cross-fade off the frosted veil.
+        // Start the 60ms CoreAnimation commit lift timer ONCE on the very first aspect-matched frame;
+        // never cancel/reset it on subsequent 60fps video frames!
+        guard displayAdaptationSettleTask == nil else { return }
         let armedNonce = sessionNonce
-        displayAdaptationSettleTask?.cancel()
         displayAdaptationSettleTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, let self, self.sessionNonce == armedNonce else { return }
@@ -694,12 +712,16 @@ public final class RemoteClient: ObservableObject {
         ])
     }
 
-    /// Instantaneous 0ms local iPhone mute toggle while keeping Mac's physical speakers safely muted.
-    /// Persists in `HostStore.preferences.audioMuted` across reconnects & app launches.
+    /// Toggles Mac system audio capture & forwarding (Audio defaults OFF to save battery/5G
+    /// and leave Mac speakers untouched until explicitly enabled; keeps `.playback` PiP session active).
     public func toggleAudioMute() {
         isAudioMuted.toggle()
         hostStore.preferences.audioMuted = isAudioMuted
         audioPlayer.setMuted(isAudioMuted)
+        if connectionState.isConnected {
+            let wantAudio = !isAudioMuted
+            setAudio(enabled: wantAudio, muteMac: wantAudio)
+        }
         HapticFeedback.selection()
     }
 
@@ -822,11 +844,11 @@ public final class RemoteClient: ObservableObject {
         sendControl(ClientMessageEncoder.KeyMessage(type: "keyCombo", key: key, code: code, modifiers: modifiers))
     }
 
-    /// Injects committed UTF-8 text from the native iOS keyboard, third-party IME, or dictation
-    /// directly onto Mac via atomic clipboard paste (bypasses macOS Chinese IME pre-edit).
-    public func sendText(_ text: String) {
+    /// Injects committed UTF-8 text from the native iOS keyboard, third-party IME, or voice dictation
+    /// directly onto Mac via atomic clipboard paste (optionally pressing Return when `submit == true`).
+    public func sendText(_ text: String, submit: Bool = false) {
         guard !isObserveOnly, !text.isEmpty else { return }
-        sendControl(ClientMessageEncoder.PromptInjectMessage(text: text, submit: false))
+        sendControl(ClientMessageEncoder.PromptInjectMessage(text: text, submit: submit))
     }
 
     /// Atomically deletes `deleteCount` trailing characters on Mac and injects `insertText`
@@ -890,17 +912,25 @@ public final class RemoteClient: ObservableObject {
     }
 
     /// Authenticates via Face ID / Touch ID and types the saved Mac unlock password directly via
-    /// encrypted v1.3 `typePassword` (never touching `UIPasteboard` and never logging the password).
-    public func sendBiometricPassword(submit: Bool = true) async {
+    /// encrypted v1.3 `typePassword` (defaults to `submit: false` so accidental taps never press Return
+    /// in a chat box; verifies host & session identity AFTER biometric completion).
+    public func sendBiometricPassword(submit: Bool = false) async {
         guard !isObserveOnly, connectionState.isConnected, let host = activeHost else { return }
+        let startHostID = host.id
+        let startNonce = sessionNonce
         let bioKind = KeychainStore.currentBiometricKind()
         do {
             let reason = bioKind.authReason(hostName: host.hostName)
-            guard let password = try await hostStore.loadBiometricPassword(for: host.id, reason: reason),
+            guard let password = try await hostStore.loadBiometricPassword(for: startHostID, reason: reason),
                   !password.isEmpty else {
                 return
             }
-            guard connectionState.isConnected, !isObserveOnly else { return }
+            guard connectionState.isConnected,
+                  !isObserveOnly,
+                  activeHost?.id == startHostID,
+                  sessionNonce == startNonce else {
+                return
+            }
             sendControl(ClientMessageEncoder.TypePasswordMessage(password: password, submit: submit))
             HapticFeedback.light()
         } catch let err as KeychainError where err == .authenticationCancelled {
@@ -1501,15 +1531,23 @@ public final class RemoteClient: ObservableObject {
             } else if isAdaptingDisplay {
                 armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: expectedDisplayAspectRatio, timeoutSeconds: 2.2)
             }
-            // Option B: Auto-enable Privacy Mode & System Audio (muting Mac speakers) on every new connection.
+            // Auto-enable Privacy Mode on connect; keep Audio OFF by default (only enable if user previously unmuted).
             if !privacyModeEnabled {
                 setPrivacyMode(enabled: true)
             }
-            if !audioEnabled {
+            if !isAudioMuted && !audioEnabled {
                 setAudio(enabled: true, muteMac: true)
+            } else if isAudioMuted && audioEnabled {
+                setAudio(enabled: false, muteMac: false)
             }
             if isPiPActive {
                 sendAction(.setPiPMode, params: ["enabled": "true"])
+            }
+            // Auth-before-save: only persist newly scanned/pasted Mac into HostStore once encrypted `hello` succeeds!
+            if let pending = pendingUnpersistedHost, pending.id == activeHost?.id {
+                let persisted = hostStore.upsertHost(pending)
+                pendingUnpersistedHost = nil
+                activeHost = persisted
             }
             if let hostId = activeHost?.id {
                 hostStore.updateHostMetadata(id: hostId, from: payload)
