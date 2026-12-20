@@ -923,6 +923,37 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertEqual(restoreCount, 0)
     }
 
+    func testVoiceTranscriptAccumulatorPreservesTextAcrossPauses() {
+        var acc = VoiceTranscriptAccumulator()
+
+        // Normal incremental Chinese ASR updates & homophone corrections stay in-place without duplication
+        XCTAssertEqual(acc.ingest(rawText: "帮我吧", firstSegmentTimestamp: 0.2), "帮我吧")
+        XCTAssertEqual(acc.ingest(rawText: "帮我把胶囊", firstSegmentTimestamp: 0.2), "帮我把胶囊")
+        XCTAssertEqual(acc.ingest(rawText: "帮我把胶囊居中对齐", firstSegmentTimestamp: 0.2), "帮我把胶囊居中对齐")
+
+        // Case 1: Empty partial callback emitted during silence/pause MUST NOT clear transcript
+        XCTAssertEqual(acc.ingest(rawText: "", firstSegmentTimestamp: nil), "帮我把胶囊居中对齐")
+        XCTAssertEqual(acc.ingest(rawText: "然后再测试一下", firstSegmentTimestamp: 3.1), "帮我把胶囊居中对齐 然后再测试一下")
+
+        // Case 2: Timestamp rollover after a pause banks the previous utterance cleanly
+        XCTAssertEqual(acc.ingest(rawText: "看看效果", firstSegmentTimestamp: 6.4), "帮我把胶囊居中对齐 然后再测试一下 看看效果")
+
+        // Case 3: Disjoint partial collapse (with zero timestamp) after pause banks instead of wiping
+        var acc2 = VoiceTranscriptAccumulator()
+        XCTAssertEqual(acc2.ingest(rawText: "先把这个边缘胶囊调整到正中间", firstSegmentTimestamp: 0), "先把这个边缘胶囊调整到正中间")
+        XCTAssertEqual(acc2.ingest(rawText: "不要考虑安全区", firstSegmentTimestamp: 0), "先把这个边缘胶囊调整到正中间 不要考虑安全区")
+
+        // Case 4: Trailing CJK punctuation joins directly without extra space
+        var acc3 = VoiceTranscriptAccumulator()
+        XCTAssertEqual(acc3.ingest(rawText: "把猫狗居中，", firstSegmentTimestamp: 0.5, isFinal: true), "把猫狗居中，")
+        XCTAssertEqual(acc3.ingest(rawText: "点击左右摇晃。", firstSegmentTimestamp: 2.0, isFinal: false), "把猫狗居中，点击左右摇晃。")
+
+        // Case 5: Homophone correction on opening character does NOT falsely duplicate
+        var acc4 = VoiceTranscriptAccumulator()
+        XCTAssertEqual(acc4.ingest(rawText: "清远控怎么用", firstSegmentTimestamp: 0), "清远控怎么用")
+        XCTAssertEqual(acc4.ingest(rawText: "轻远控怎么用", firstSegmentTimestamp: 0), "轻远控怎么用")
+    }
+
     @MainActor
     func testAuthBeforeSaveQRPairingAndPerHostZoomPersistence() throws {
         let suiteName = "com.sunwujie.justremote.tests.authsave.\(UUID().uuidString)"

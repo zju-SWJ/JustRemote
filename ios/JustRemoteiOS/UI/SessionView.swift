@@ -449,12 +449,47 @@ struct SessionView: View {
             }
             .frame(width: 20, height: 20)
 
-            Text(trimmed.isEmpty ? L10n.tr("正在聆听…", "Listening…", language: lang) : trimmed)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(trimmed.isEmpty ? .secondary : .primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: 260, alignment: .leading)
+            if trimmed.isEmpty {
+                Text(L10n.tr("正在聆听…", "Listening…", language: lang))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 260, alignment: .leading)
+            } else {
+                ViewThatFits(in: .vertical) {
+                    Text(trimmed)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 260, alignment: .leading)
+
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                Text(trimmed)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("voiceTranscriptBottom")
+                            }
+                        }
+                        .defaultScrollAnchor(.bottom)
+                        .frame(height: 44)
+                        .onAppear {
+                            proxy.scrollTo("voiceTranscriptBottom", anchor: .bottom)
+                        }
+                        .onChange(of: trimmed) { _, _ in
+                            proxy.scrollTo("voiceTranscriptBottom", anchor: .bottom)
+                        }
+                    }
+                    .frame(maxWidth: 260, alignment: .leading)
+                }
+                .frame(maxHeight: 46)
+            }
 
             Button {
                 HapticFeedback.selection()

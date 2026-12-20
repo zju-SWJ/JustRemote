@@ -26,13 +26,33 @@ public final class VoiceDictationEngine: ObservableObject {
 
     private final class ActiveRecognitionSession: @unchecked Sendable {
         let audioEngine: AVAudioEngine
-        let recognitionRequest: SFSpeechAudioBufferRecognitionRequest
+        let tapBridge: AudioTapBridge
+        let recognizer: SFSpeechRecognizer
+        var recognitionRequest: SFSpeechAudioBufferRecognitionRequest
         var recognitionTask: SFSpeechRecognitionTask?
+        var rotationCount: Int = 0
         private let invalidatedLock = OSAllocatedUnfairLock(initialState: false)
 
-        init(audioEngine: AVAudioEngine, recognitionRequest: SFSpeechAudioBufferRecognitionRequest) {
+        init(
+            audioEngine: AVAudioEngine,
+            tapBridge: AudioTapBridge,
+            recognizer: SFSpeechRecognizer,
+            recognitionRequest: SFSpeechAudioBufferRecognitionRequest
+        ) {
             self.audioEngine = audioEngine
+            self.tapBridge = tapBridge
+            self.recognizer = recognizer
             self.recognitionRequest = recognitionRequest
+        }
+
+        func swapRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest) {
+            let oldRequest = recognitionRequest
+            let oldTask = recognitionTask
+            recognitionRequest = newRequest
+            recognitionTask = nil
+            tapBridge.replaceRequest(newRequest)
+            oldRequest.endAudio()
+            oldTask?.cancel()
         }
 
         func invalidate() {
@@ -62,6 +82,8 @@ public final class VoiceDictationEngine: ObservableObject {
     private var didReceiveFinalResult: Bool = false
     private var isFinishingGracefully: Bool = false
     private var sessionGeneration: UInt64 = 0
+    private var taskGeneration: UInt64 = 0
+    private var transcriptAccumulator = VoiceTranscriptAccumulator()
     private var startTask: Task<Void, Never>?
 
     public init() {}
@@ -214,12 +236,7 @@ public final class VoiceDictationEngine: ObservableObject {
             return
         }
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true
-        }
+        let request = Self.makeRecognitionRequest(for: recognizer)
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -247,41 +264,96 @@ public final class VoiceDictationEngine: ObservableObject {
             return
         }
 
-        let sessionBox = ActiveRecognitionSession(audioEngine: engine, recognitionRequest: request)
+        let sessionBox = ActiveRecognitionSession(
+            audioEngine: engine,
+            tapBridge: tapBridge,
+            recognizer: recognizer,
+            recognitionRequest: request
+        )
         self.activeSession = sessionBox
         self.activeErrorHandler = onError
         self.didReceiveFinalResult = false
         self.isFinishingGracefully = false
+        self.transcriptAccumulator.reset()
         self.isListening = true
         self.liveTranscript = ""
         self.audioLevel = 0
 
+        attachRecognitionTask(to: sessionBox, sessionGeneration: generation)
+    }
+
+    private static func makeRecognitionRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        return request
+    }
+
+    private func attachRecognitionTask(to sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
+        taskGeneration &+= 1
+        let currentTaskGen = taskGeneration
+
         // CRITICAL (Swift 6): recognitionTask MUST also be registered from a `nonisolated` function so
         // Speech's background XPC callback thread never hits a `@MainActor` runtime assertion!
         sessionBox.recognitionTask = Self.startRecognitionTask(
-            recognizer: recognizer,
-            request: request
-        ) { @Sendable [weak self] transcriptText, isFinal, errorMessage in
+            recognizer: sessionBox.recognizer,
+            request: sessionBox.recognitionRequest
+        ) { @Sendable [weak self] transcriptText, firstSegmentTimestamp, isFinal, errorMessage in
             Task { @MainActor [weak self] in
-                guard let self, self.sessionGeneration == generation else { return }
+                guard let self,
+                      self.sessionGeneration == generation,
+                      self.taskGeneration == currentTaskGen else { return }
+
                 if let transcriptText {
-                    self.liveTranscript = Self.sanitizeTranscript(transcriptText)
+                    self.liveTranscript = self.transcriptAccumulator.ingest(
+                        rawText: transcriptText,
+                        firstSegmentTimestamp: firstSegmentTimestamp,
+                        isFinal: isFinal
+                    )
                 }
+
                 if isFinal {
-                    self.didReceiveFinalResult = true
-                    self.resumeFinalWaiterIfNeeded()
+                    if self.isFinishingGracefully {
+                        self.didReceiveFinalResult = true
+                        self.resumeFinalWaiterIfNeeded()
+                    } else if self.isListening {
+                        // Apple's on-device Speech recognizer auto-finalizes after a 1–3s pause;
+                        // bank the utterance and seamlessly rotate to a fresh request on the same live mic!
+                        self.transcriptAccumulator.commitCurrent()
+                        self.liveTranscript = self.transcriptAccumulator.combinedText
+                        self.rotateRecognitionRequestIfPossible(sessionBox: sessionBox, sessionGeneration: generation)
+                    }
                 } else if let errorMessage {
                     if self.isFinishingGracefully {
                         self.resumeFinalWaiterIfNeeded()
-                    } else if self.isListening && self.liveTranscript.isEmpty {
-                        // Only surface error if session wasn't intentionally stopped/cancelled and no transcript arrived.
-                        let handler = self.activeErrorHandler
-                        self.tearDownSession(clearTranscript: true)
-                        handler?(errorMessage)
+                    } else if self.isListening {
+                        if !self.liveTranscript.isEmpty {
+                            // Silence timeout / mid-session segment reset after already capturing speech:
+                            // preserve all captured text and rotate seamlessly so user can keep speaking.
+                            self.transcriptAccumulator.commitCurrent()
+                            self.liveTranscript = self.transcriptAccumulator.combinedText
+                            self.rotateRecognitionRequestIfPossible(sessionBox: sessionBox, sessionGeneration: generation)
+                        } else {
+                            // Only surface error if session wasn't intentionally stopped/cancelled and no transcript arrived.
+                            let handler = self.activeErrorHandler
+                            self.tearDownSession(clearTranscript: true)
+                            handler?(errorMessage)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func rotateRecognitionRequestIfPossible(sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
+        guard isListening, !isFinishingGracefully, sessionBox.rotationCount < 24 else { return }
+        sessionBox.rotationCount += 1
+        let nextRequest = Self.makeRecognitionRequest(for: sessionBox.recognizer)
+        sessionBox.swapRequest(nextRequest)
+        attachRecognitionTask(to: sessionBox, sessionGeneration: generation)
     }
 
     /// Registers `AVAudioInputNode.installTap` strictly outside `@MainActor` isolation so CoreAudio's
@@ -302,11 +374,14 @@ public final class VoiceDictationEngine: ObservableObject {
     private nonisolated static func startRecognitionTask(
         recognizer: SFSpeechRecognizer,
         request: SFSpeechAudioBufferRecognitionRequest,
-        onResult: @escaping @Sendable (String?, Bool, String?) -> Void
+        onResult: @escaping @Sendable (String?, TimeInterval?, Bool, String?) -> Void
     ) -> SFSpeechRecognitionTask {
         recognizer.recognitionTask(with: request) { result, error in
+            let text = result?.bestTranscription.formattedString
+            let firstTimestamp = result?.bestTranscription.segments.first?.timestamp
             onResult(
-                result?.bestTranscription.formattedString,
+                text,
+                firstTimestamp,
                 result?.isFinal ?? false,
                 error?.localizedDescription
             )
@@ -335,6 +410,7 @@ public final class VoiceDictationEngine: ObservableObject {
         isListening = false
         audioLevel = 0
         if clearTranscript {
+            transcriptAccumulator.reset()
             liveTranscript = ""
         }
 
@@ -370,10 +446,135 @@ public final class VoiceDictationEngine: ObservableObject {
     }
 }
 
+// MARK: - Pause-Safe Utterance Accumulator (Pure & Unit-Tested)
+
+/// Accumulates partial & final Apple Speech callbacks across mid-sentence pauses without ever
+/// wiping previously spoken text when `SFSpeechRecognizer` emits empty partials, rolls over
+/// to a fresh utterance buffer, or auto-finalizes mid-session.
+public struct VoiceTranscriptAccumulator: Sendable, Equatable {
+    public private(set) var committedPrefix: String = ""
+    public private(set) var currentUtterance: String = ""
+    private var currentStartTimestamp: TimeInterval?
+
+    public init() {}
+
+    public var combinedText: String {
+        Self.join(committedPrefix, currentUtterance)
+    }
+
+    public mutating func reset() {
+        committedPrefix = ""
+        currentUtterance = ""
+        currentStartTimestamp = nil
+    }
+
+    public mutating func commitCurrent() {
+        guard !currentUtterance.isEmpty else { return }
+        committedPrefix = Self.join(committedPrefix, currentUtterance)
+        currentUtterance = ""
+        currentStartTimestamp = nil
+    }
+
+    @discardableResult
+    public mutating func ingest(
+        rawText: String,
+        firstSegmentTimestamp: TimeInterval? = nil,
+        isFinal: Bool = false
+    ) -> String {
+        let cleaned = VoiceDictationEngine.sanitizeTranscript(rawText)
+
+        if cleaned.isEmpty {
+            // Apple on-device speech frequently emits an empty partial callback during silence/pauses;
+            // bank what was already spoken instead of clearing the transcript.
+            commitCurrent()
+            return combinedText
+        }
+
+        if !committedPrefix.isEmpty, cleaned.hasPrefix(committedPrefix) {
+            let tail = VoiceDictationEngine.sanitizeTranscript(String(cleaned.dropFirst(committedPrefix.count)))
+            currentUtterance = tail
+            if isFinal {
+                commitCurrent()
+            }
+            return combinedText
+        }
+
+        if !currentUtterance.isEmpty {
+            let timestampRolledOver: Bool = {
+                guard let prevTS = currentStartTimestamp,
+                      let newTS = firstSegmentTimestamp,
+                      prevTS > 0, newTS > 0 else {
+                    return false
+                }
+                return (newTS - prevTS > 0.8) || (newTS < prevTS - 0.5)
+            }()
+
+            let disjointRollover: Bool = {
+                let oldCount = currentUtterance.count
+                let newCount = cleaned.count
+                if oldCount >= 4 && newCount <= max(2, oldCount / 2) && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
+                    return true
+                }
+                if oldCount >= 6 && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
+                    return true
+                }
+                return false
+            }()
+
+            if timestampRolledOver || disjointRollover {
+                commitCurrent()
+            }
+        }
+
+        currentUtterance = cleaned
+        if let ts = firstSegmentTimestamp, ts > 0, currentStartTimestamp == nil {
+            currentStartTimestamp = ts
+        }
+
+        if isFinal {
+            commitCurrent()
+        }
+        return combinedText
+    }
+
+    public static func join(_ prefix: String, _ suffix: String) -> String {
+        let a = VoiceDictationEngine.sanitizeTranscript(prefix)
+        let b = VoiceDictationEngine.sanitizeTranscript(suffix)
+        guard !a.isEmpty else { return b }
+        guard !b.isEmpty else { return a }
+        if a.hasSuffix(b) { return a }
+
+        let cjkTrailingPunct: Set<Character> = ["，", "。", "！", "？", "、", "；", "："]
+        if let last = a.last, cjkTrailingPunct.contains(last) {
+            return a + b
+        }
+        return a + " " + b
+    }
+
+    private static func sharesOpeningAnchor(_ older: String, _ newer: String) -> Bool {
+        let a = older.lowercased()
+        let b = newer.lowercased()
+        if let firstA = a.first, let firstB = b.first, firstA == firstB {
+            return true
+        }
+        let charsA = Array(a)
+        let searchLimit = min(charsA.count, max(4, charsA.count / 2 + 1))
+        if searchLimit >= 2 {
+            for i in 0..<(searchLimit - 1) {
+                let bigram = String(charsA[i...(i + 1)])
+                if !bigram.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, b.contains(bigram) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
 // MARK: - Realtime Audio Tap Bridge (Thread-Safe, Throttled RMS Metering)
 
 private final class AudioTapBridge: @unchecked Sendable {
-    private let request: SFSpeechAudioBufferRecognitionRequest
+    private let requestLock: OSAllocatedUnfairLock<SFSpeechAudioBufferRecognitionRequest>
     private let onLevel: @Sendable (Float) -> Void
     private let lastMeterLock = OSAllocatedUnfairLock(initialState: CFAbsoluteTime(0))
 
@@ -381,13 +582,20 @@ private final class AudioTapBridge: @unchecked Sendable {
         request: SFSpeechAudioBufferRecognitionRequest,
         onLevel: @escaping @Sendable (Float) -> Void
     ) {
-        self.request = request
+        self.requestLock = OSAllocatedUnfairLock(initialState: request)
         self.onLevel = onLevel
+    }
+
+    func replaceRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest) {
+        requestLock.withLock { current in
+            current = newRequest
+        }
     }
 
     func handle(_ buffer: AVAudioPCMBuffer) {
         guard buffer.frameLength > 0 else { return }
-        request.append(buffer)
+        let activeRequest = requestLock.withLock { $0 }
+        activeRequest.append(buffer)
 
         let now = CFAbsoluteTimeGetCurrent()
         let shouldEmit = lastMeterLock.withLock { last -> Bool in
