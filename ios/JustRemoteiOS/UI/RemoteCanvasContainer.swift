@@ -1644,7 +1644,9 @@ private final class RemoteCanvasSurfaceView: UIView {
         let scaledH = base.height * zoomScale
         guard scaledW > 0, scaledH > 0 else { return .full }
 
-        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
+        let visibleHeight = zoomScale > 1.08
+            ? max(bounds.height - keyboardOcclusionHeight, 120)
+            : bounds.height
         let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
         let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
 

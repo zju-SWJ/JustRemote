@@ -778,14 +778,13 @@ struct MenuBarView: View {
 
             JustMenuFooterButton(
                 title: lang.t("检查更新", "Check for Updates"),
-                font: .caption,
                 isDisabled: !updater.canCheckForUpdates
             ) {
                 updater.checkForUpdates()
             }
             .help(
                 updater.isSparkleConfigured
-                    ? lang.t("通过 Sparkle 检查新版本", "Check for updates via Sparkle")
+                    ? lang.t("检查新版本", "Check for updates")
                     : lang.t("在 GitHub Releases 查看最新版本", "Open GitHub Releases")
             )
         }

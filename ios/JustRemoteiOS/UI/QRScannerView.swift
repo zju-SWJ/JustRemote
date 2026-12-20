@@ -183,6 +183,7 @@ struct QRScannerSheetView: View {
             }
             .padding(.bottom, 34)
         }
+        .environment(\.colorScheme, .dark)
     }
 
     private func setTorch(enabled: Bool) {

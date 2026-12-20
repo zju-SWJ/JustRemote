@@ -255,6 +255,9 @@ final class ClientStreamTracker: @unchecked Sendable {
         var lastCursorMessage: CursorUpdateMessage?
         var needsCrisp: Bool = true
         var needsFullCrispRecovery: Bool = false
+        /// Tracks the `frameId` of a micro-dirty patch currently parked unsent in `session.pendingCrisp`
+        /// so an overwrite evicts it from `inFlightDynamic` immediately instead of stalling for 1.5s.
+        var pendingMicroDirtyFrameId: UInt32? = nil
         var crispScheduledToken: UInt64 = 0
         /// Window-full pacing skips (`inFlight >= maxInFlightDynamic`): never treated as socket congestion!
         var windowFullSkips: UInt64 = 0
@@ -369,6 +372,7 @@ final class ClientStreamTracker: @unchecked Sendable {
             state.hasActiveCrispScreen = false
             state.forceNextKeyframe = true
             state.inFlightDynamic.removeAll()
+            state.pendingMicroDirtyFrameId = nil
             state.lastCursorMessage = nil
         }
         videoEncoderLock.withLock { $0?.requestKeyframe() }
@@ -581,17 +585,28 @@ final class ClientStreamTracker: @unchecked Sendable {
         frameId: UInt32,
         bytes: Int,
         accepted: Bool,
+        queuedInPendingCrisp: Bool = false,
         overwrotePendingCrisp: Bool = false,
         encodeMs: Double?
     ) -> UInt64? {
         lock.withLock { state in
             if !accepted {
                 state.inFlightDynamic.removeAll { $0.id == frameId }
+                if state.pendingMicroDirtyFrameId == frameId {
+                    state.pendingMicroDirtyFrameId = nil
+                }
                 state.genuineSendDrops += 1
                 state.needsFullCrispRecovery = true
                 state.needsCrisp = true
                 state.crispScheduledToken &+= 1
                 return state.crispScheduledToken
+            }
+            if overwrotePendingCrisp, let evictedId = state.pendingMicroDirtyFrameId {
+                state.inFlightDynamic.removeAll { $0.id == evictedId }
+                state.pendingMicroDirtyFrameId = nil
+            }
+            if queuedInPendingCrisp || overwrotePendingCrisp {
+                state.pendingMicroDirtyFrameId = frameId
             }
             state.hasSentInitialBaseFrame = true
             state.hasActiveCrispScreen = true
@@ -622,8 +637,19 @@ final class ClientStreamTracker: @unchecked Sendable {
         }
     }
 
-    func recordCrispSent(bytes: Int, crispMs: Double?, clearedFullRecovery: Bool = true) {
+    func recordCrispSent(
+        bytes: Int,
+        crispMs: Double?,
+        clearedFullRecovery: Bool = true,
+        overwrotePendingCrisp: Bool = false
+    ) {
         lock.withLock { state in
+            if overwrotePendingCrisp, let evictedId = state.pendingMicroDirtyFrameId {
+                state.inFlightDynamic.removeAll { $0.id == evictedId }
+                state.pendingMicroDirtyFrameId = nil
+            } else if clearedFullRecovery {
+                state.pendingMicroDirtyFrameId = nil
+            }
             state.lastCrispBytes = bytes
             if let crispMs {
                 state.lastCrispMs = (crispMs * 10.0).rounded() / 10.0
@@ -644,6 +670,9 @@ final class ClientStreamTracker: @unchecked Sendable {
     func handleAck(frameId: UInt32) {
         let now = Date()
         lock.withLock { state in
+            if state.pendingMicroDirtyFrameId == frameId {
+                state.pendingMicroDirtyFrameId = nil
+            }
             if let idx = state.inFlightDynamic.firstIndex(where: { $0.id == frameId }) {
                 let sentAt = state.inFlightDynamic.remove(at: idx).sentAt
                 let rtt = max(0.5, now.timeIntervalSince(sentAt) * 1000.0)
@@ -1764,6 +1793,7 @@ public final class RemoteEngine: ObservableObject {
                             frameId: frameId,
                             bytes: patchPacket.count,
                             accepted: outcome.accepted,
+                            queuedInPendingCrisp: outcome.queuedInPendingCrisp,
                             overwrotePendingCrisp: outcome.overwrotePendingCrisp,
                             encodeMs: encodeMs
                         ) {
@@ -1912,7 +1942,12 @@ public final class RemoteEngine: ObservableObject {
             let outcome = tracker.session.sendBinaryWithOutcome(packet, priority: .crisp)
             if outcome.accepted {
                 // Full current-viewport crisp tile supersedes any older pending patch and clears recovery!
-                tracker.recordCrispSent(bytes: packet.count, crispMs: crispMs, clearedFullRecovery: true)
+                tracker.recordCrispSent(
+                    bytes: packet.count,
+                    crispMs: crispMs,
+                    clearedFullRecovery: true,
+                    overwrotePendingCrisp: outcome.overwrotePendingCrisp
+                )
             }
         }
     }

@@ -3215,36 +3215,73 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(statsAfterGenuineDrop.droppedFrames, 1, "Genuine send rejection must be counted")
         XCTAssertLessThan(tracker.currentBitrateBps, initialBitrate, "Genuine send rejection must trigger AIMD backoff")
 
-        // 3) Weak-network micro-dirty patch overwrite detection & full crisp recovery lifecycle
+        // 3) Weak-network micro-dirty patch overwrite detection, inFlightDynamic eviction & full crisp recovery lifecycle
+        // Clear prior inFlightDynamic entries cleanly via acks first
+        tracker.handleAck(frameId: f2!)
+        tracker.handleAck(frameId: f3!)
+        tracker.handleAck(frameId: f4!)
+        XCTAssertEqual(tracker.inFlightDynamicCount, 0)
+
         // On an unstarted NWConnection, first .crisp occupies `isSending`, second occupies `pendingCrisp`,
         // and third overwrites `pendingCrisp` (`overwrotePendingCrisp == true`).
+        let p1 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
         let out1 = session.sendBinaryWithOutcome(Data([1, 2, 3]), priority: .crisp)
-        let out2 = session.sendBinaryWithOutcome(Data([4, 5, 6]), priority: .crisp)
-        let out3 = session.sendBinaryWithOutcome(Data([7, 8, 9]), priority: .crisp)
         XCTAssertTrue(out1.accepted)
+        XCTAssertFalse(out1.queuedInPendingCrisp)
         XCTAssertFalse(out1.overwrotePendingCrisp)
+        XCTAssertNil(tracker.recordMicroDirtyPatchSent(
+            frameId: p1,
+            bytes: 2048,
+            accepted: out1.accepted,
+            queuedInPendingCrisp: out1.queuedInPendingCrisp,
+            overwrotePendingCrisp: out1.overwrotePendingCrisp,
+            encodeMs: 0.3
+        ))
+        XCTAssertEqual(tracker.inFlightDynamicCount, 1)
+
+        let p2 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
+        let out2 = session.sendBinaryWithOutcome(Data([4, 5, 6]), priority: .crisp)
         XCTAssertTrue(out2.accepted)
+        XCTAssertTrue(out2.queuedInPendingCrisp)
         XCTAssertFalse(out2.overwrotePendingCrisp)
+        XCTAssertNil(tracker.recordMicroDirtyPatchSent(
+            frameId: p2,
+            bytes: 2048,
+            accepted: out2.accepted,
+            queuedInPendingCrisp: out2.queuedInPendingCrisp,
+            overwrotePendingCrisp: out2.overwrotePendingCrisp,
+            encodeMs: 0.3
+        ))
+        XCTAssertEqual(tracker.inFlightDynamicCount, 2)
+
+        // Third micro-dirty patch overwrites unsent p2 in pendingCrisp: p2 MUST be evicted immediately
+        // from inFlightDynamic (staying at 2 instead of leaking to 3 and stalling for 1.5s!).
+        let p3 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
+        let out3 = session.sendBinaryWithOutcome(Data([7, 8, 9]), priority: .crisp)
         XCTAssertTrue(out3.accepted)
+        XCTAssertTrue(out3.queuedInPendingCrisp)
         XCTAssertTrue(out3.overwrotePendingCrisp, "Overwriting unsent pendingCrisp slot must be reported")
         XCTAssertEqual(session.overwrittenCrispFrames, 1)
 
         XCTAssertFalse(tracker.needsFullCrispRecovery)
         let recoveryToken1 = tracker.recordMicroDirtyPatchSent(
-            frameId: 100,
+            frameId: p3,
             bytes: 4096,
             accepted: true,
+            queuedInPendingCrisp: out3.queuedInPendingCrisp,
             overwrotePendingCrisp: out3.overwrotePendingCrisp,
             encodeMs: 0.4
         )
         XCTAssertNotNil(recoveryToken1, "Overwritten micro-dirty patch must return a full crisp recovery token")
         XCTAssertTrue(tracker.needsFullCrispRecovery)
+        XCTAssertEqual(tracker.inFlightDynamicCount, 2, "Overwritten unsent micro-dirty frameId (p2) must be evicted immediately from inFlightDynamic!")
 
         // Subsequent clean micro-patch must NOT silently clear needsFullCrispRecovery before full viewport crisp heals!
         let recoveryToken2 = tracker.recordMicroDirtyPatchSent(
             frameId: 101,
             bytes: 3200,
             accepted: true,
+            queuedInPendingCrisp: false,
             overwrotePendingCrisp: false,
             encodeMs: 0.3
         )
@@ -3252,9 +3289,12 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertTrue(tracker.needsFullCrispRecovery)
         XCTAssertTrue(tracker.shouldEmitCrisp(forToken: recoveryToken2!))
 
-        // Full current-viewport crisp tile clears recovery cleanly
-        tracker.recordCrispSent(bytes: 95_000, crispMs: 9.2, clearedFullRecovery: true)
+        // Full current-viewport crisp tile overwriting unsent p3 ALSO evicts p3 from inFlightDynamic and clears recovery!
+        tracker.recordCrispSent(bytes: 95_000, crispMs: 9.2, clearedFullRecovery: true, overwrotePendingCrisp: true)
         XCTAssertFalse(tracker.needsFullCrispRecovery)
+        XCTAssertEqual(tracker.inFlightDynamicCount, 1, "Full crisp overwriting unsent p3 must evict p3, leaving only live in-flight p1")
+        tracker.handleAck(frameId: p1)
+        XCTAssertEqual(tracker.inFlightDynamicCount, 0)
     }
 
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {

@@ -365,12 +365,15 @@ public enum BinaryFramePriority: Sendable {
 /// Detailed result of enqueuing a binary frame on `WebSocketClientSession`.
 public struct BinarySendOutcome: Sendable, Equatable {
     public let accepted: Bool
+    /// True when `.crisp` was parked in `pendingCrisp` (instead of dispatched immediately onto the socket).
+    public let queuedInPendingCrisp: Bool
     /// True when `.crisp` replaced an unsent `pendingCrisp` slot under outbound congestion
-    /// (signaling `RemoteEngine` to schedule a full current-viewport crisp recovery tile once settled).
+    /// (signaling `RemoteEngine` to evict any overwritten micro-dirty `frameId` and schedule a full crisp recovery tile).
     public let overwrotePendingCrisp: Bool
 
-    public init(accepted: Bool, overwrotePendingCrisp: Bool = false) {
+    public init(accepted: Bool, queuedInPendingCrisp: Bool = false, overwrotePendingCrisp: Bool = false) {
         self.accepted = accepted
+        self.queuedInPendingCrisp = queuedInPendingCrisp
         self.overwrotePendingCrisp = overwrotePendingCrisp
     }
 }
@@ -564,7 +567,7 @@ public final class WebSocketClientSession: @unchecked Sendable {
                     }
                     // Latest-wins unsealed crisp tile so seq order is ALWAYS strictly monotonic when dequeued!
                     state.pendingCrisp = .appBinary(payload)
-                    return (nil, BinarySendOutcome(accepted: true, overwrotePendingCrisp: overwrote))
+                    return (nil, BinarySendOutcome(accepted: true, queuedInPendingCrisp: true, overwrotePendingCrisp: overwrote))
                 }
                 state.isSending = true
                 state.sentFrameCount += 1

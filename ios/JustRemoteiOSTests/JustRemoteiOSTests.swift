@@ -1023,6 +1023,28 @@ final class JustRemoteiOSTests: XCTestCase {
 
         reloaded.resetCapsuleLayout()
         XCTAssertEqual(reloaded.preferences.capsuleLayout, .defaultLayout)
+
+        // 8. Legacy persisted `.privacy` and `.pip` entries are stripped cleanly on init & JSON decode
+        let normalizedFromInit = CapsuleLayoutConfig(
+            collapsedItems: [.voice, .privacy, .keyboard],
+            expandedItems: [.pip, .audio]
+        )
+        XCTAssertEqual(normalizedFromInit.collapsedItems, [.voice, .keyboard])
+        XCTAssertEqual(normalizedFromInit.expandedItems, [.audio, .settings])
+        XCTAssertFalse(normalizedFromInit.contains(.privacy))
+        XCTAssertFalse(normalizedFromInit.contains(.pip))
+
+        let legacyCapsuleJSON = Data("""
+        {
+            "collapsedItems": [{"voice":{}}, {"privacy":{}}],
+            "expandedItems": [{"pip":{}}, {"paste":{}}, {"settings":{}}]
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(CapsuleLayoutConfig.self, from: legacyCapsuleJSON)
+        XCTAssertEqual(decodedLegacy.collapsedItems, [.voice])
+        XCTAssertEqual(decodedLegacy.expandedItems, [.paste, .settings])
+        XCTAssertFalse(decodedLegacy.contains(.privacy))
+        XCTAssertFalse(decodedLegacy.contains(.pip))
     }
 
     @MainActor

@@ -38,8 +38,12 @@ struct UnifiedFloatingPill: View {
         nonmutating set { anchorRaw = newValue.rawValue }
     }
 
+    private var hasExpandableItems: Bool {
+        !layout.expandedItems.isEmpty
+    }
+
     private var collapsedSlotCount: Int {
-        layout.collapsedItems.count + 1 // 0...3 user items + fixed expand chevron
+        layout.collapsedItems.count + (hasExpandableItems ? 1 : 0)
     }
 
     private var collapsedVisualLength: CGFloat {
@@ -110,6 +114,11 @@ struct UnifiedFloatingPill: View {
                 scheduleAutoHide()
             }
         }
+        .onChange(of: layout.expandedItems.isEmpty) { _, isEmpty in
+            if isEmpty && isExpanded {
+                isExpanded = false
+            }
+        }
         .onChange(of: canvasTouchSignal) { _, _ in
             if isExpanded && !showingTelemetryHUD && !isDragging {
                 isExpanded = false
@@ -161,24 +170,32 @@ struct UnifiedFloatingPill: View {
         return Group {
             if isVertical {
                 VStack(spacing: 0) {
-                    ForEach(layout.collapsedItems) { action in
+                    ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
                         capsuleActionButton(action, compact: true, isVertical: true)
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.16))
-                            .frame(width: 18, height: 0.5)
+                        if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.16))
+                                .frame(width: 18, height: 0.5)
+                        }
                     }
-                    expandButton
+                    if hasExpandableItems {
+                        expandButton
+                    }
                 }
                 .frame(width: 38, height: visualLen)
             } else {
                 HStack(spacing: 0) {
-                    ForEach(layout.collapsedItems) { action in
+                    ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
                         capsuleActionButton(action, compact: true, isVertical: false)
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.16))
-                            .frame(width: 0.5, height: 18)
+                        if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.16))
+                                .frame(width: 0.5, height: 18)
+                        }
                     }
-                    expandButton
+                    if hasExpandableItems {
+                        expandButton
+                    }
                 }
                 .frame(width: visualLen, height: 38)
             }
@@ -416,20 +433,22 @@ struct UnifiedFloatingPill: View {
                 let topThreshold = max(safeArea.top + 80, 80)
 
                 if !isExpanded {
-                    let inwardDelta: CGFloat = {
-                        switch anchor {
-                        case .trailing: return -value.translation.width
-                        case .leading: return value.translation.width
-                        case .top: return value.translation.height
+                    if hasExpandableItems {
+                        let inwardDelta: CGFloat = {
+                            switch anchor {
+                            case .trailing: return -value.translation.width
+                            case .leading: return value.translation.width
+                            case .top: return value.translation.height
+                            }
+                        }()
+                        let orthogonalDelta: CGFloat = (anchor == .top)
+                            ? abs(value.translation.width)
+                            : abs(value.translation.height)
+                        if inwardDelta > 12 && inwardDelta < 65 && orthogonalDelta < 24 {
+                            HapticFeedback.light()
+                            isExpanded = true
+                            return
                         }
-                    }()
-                    let orthogonalDelta: CGFloat = (anchor == .top)
-                        ? abs(value.translation.width)
-                        : abs(value.translation.height)
-                    if inwardDelta > 12 && inwardDelta < 65 && orthogonalDelta < 24 {
-                        HapticFeedback.light()
-                        isExpanded = true
-                        return
                     }
                 } else {
                     let flickedOutward: Bool = {
@@ -678,52 +697,66 @@ struct CustomizeCapsuleView: View {
                 let inOtherLayer = selectedTab == .collapsed
                     ? layout.expandedItems.contains(action)
                     : layout.collapsedItems.contains(action)
-
-                Button {
-                    guard canAddToSelectedTab else { return }
-                    HapticFeedback.selection()
-                    hostStore.updateCapsuleLayout { cfg in
-                        if selectedTab == .collapsed {
-                            _ = cfg.moveToCollapsed(action)
-                        } else {
-                            cfg.moveToExpanded(action)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(canAddToSelectedTab ? Color.green : Color.secondary.opacity(0.35))
-
-                        rowIcon(for: action)
-
-                        Text(verbatim: displayTitle(for: action))
-                            .foregroundStyle(canAddToSelectedTab ? Color.primary : Color.secondary)
-
-                        Spacer(minLength: 8)
-
-                        if inOtherLayer {
-                            Text(
-                                selectedTab == .collapsed
-                                    ? L10n.tr("展开中", "Expanded", language: lang)
-                                    : L10n.tr("收起中", "Collapsed", language: lang)
-                            )
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canAddToSelectedTab)
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                let customShortcutID: String? = {
                     if case .shortcut(let id) = action,
                        hostStore.preferences.customQuickItems.contains(where: { $0.id == id }) {
-                        Button(role: .destructive) {
-                            hostStore.removeCustomQuickItem(id: id)
-                        } label: {
-                            Label(L10n.tr("删除", "Delete", language: lang), systemImage: "trash")
+                        return id
+                    }
+                    return nil
+                }()
+
+                HStack(spacing: 8) {
+                    Button {
+                        guard canAddToSelectedTab else { return }
+                        HapticFeedback.selection()
+                        hostStore.updateCapsuleLayout { cfg in
+                            if selectedTab == .collapsed {
+                                _ = cfg.moveToCollapsed(action)
+                            } else {
+                                cfg.moveToExpanded(action)
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(canAddToSelectedTab ? Color.green : Color.secondary.opacity(0.35))
+
+                            rowIcon(for: action)
+
+                            Text(verbatim: displayTitle(for: action))
+                                .foregroundStyle(canAddToSelectedTab ? Color.primary : Color.secondary)
+
+                            Spacer(minLength: 8)
+
+                            if inOtherLayer {
+                                Text(
+                                    selectedTab == .collapsed
+                                        ? L10n.tr("展开中", "Expanded", language: lang)
+                                        : L10n.tr("收起中", "Collapsed", language: lang)
+                                )
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAddToSelectedTab)
+
+                    if let customShortcutID {
+                        Button(role: .destructive) {
+                            HapticFeedback.selection()
+                            hostStore.removeCustomQuickItem(id: customShortcutID)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.subheadline)
+                                .foregroundStyle(.red.opacity(0.85))
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("删除组合键", "Delete Shortcut", language: lang))
                     }
                 }
             }

@@ -557,11 +557,12 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
     }
 
     private mutating func normalizeInvariants() {
+        let retired: Set<CapsuleActionID> = [.privacy, .pip]
         var seen = Set<CapsuleActionID>()
         var cleanCollapsed: [CapsuleActionID] = []
         var overflow: [CapsuleActionID] = []
 
-        for item in collapsedItems where !seen.contains(item) {
+        for item in collapsedItems where !retired.contains(item) && !seen.contains(item) {
             seen.insert(item)
             if cleanCollapsed.count < Self.maxCollapsedCount {
                 cleanCollapsed.append(item)
@@ -571,7 +572,7 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
         }
 
         var cleanExpanded: [CapsuleActionID] = overflow
-        for item in expandedItems where !seen.contains(item) {
+        for item in expandedItems where !retired.contains(item) && !seen.contains(item) {
             seen.insert(item)
             cleanExpanded.append(item)
         }

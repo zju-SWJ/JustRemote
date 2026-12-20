@@ -147,14 +147,14 @@ struct HoverMacBookDeck: View {
 
                 Spacer()
 
-                // 1-tap instant audio mute toggle (clear high-contrast semantic cue when muted)
+                // 1-tap instant audio mute toggle (neutral when default-muted; accent when active)
                 Button {
                     HapticFeedback.selection()
                     client.toggleAudioMute()
                 } label: {
-                    Image(systemName: client.isAudioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    Image(systemName: client.isAudioMuted ? "speaker.slash" : "speaker.wave.2.fill")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(client.isAudioMuted ? Color.red.opacity(0.85) : Color.secondary)
+                        .foregroundStyle(client.isAudioMuted ? Color.secondary : Color.accentColor)
                         .frame(width: 34, height: 24)
                         .background(
                             isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06),

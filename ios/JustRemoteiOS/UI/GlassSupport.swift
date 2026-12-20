@@ -124,6 +124,129 @@ struct HingePostureObserver: UIViewRepresentable {
     }
 }
 
+// MARK: - Full Dual-Axis Hinge Fold Observer (Horizontal L-Fold & Vertical Book V-Fold + Live Angle)
+
+enum HingeCreaseAxis: Equatable, Sendable {
+    case horizontal // Landscape tabletop / laptop L-fold (top + bottom halves)
+    case vertical   // Portrait book / twin-panel V-fold (left + right halves)
+}
+
+struct HingeFoldState: Equatable, Sendable {
+    var hasHingeHardware: Bool = false
+    var isPartiallyOpen: Bool = false
+    var angleRadians: CGFloat = .pi
+    var creaseAxis: HingeCreaseAxis = .vertical
+    var creaseRatio: CGFloat = 0.5
+}
+
+struct HingeFoldObserver: UIViewRepresentable {
+    var onStateChanged: (HingeFoldState) -> Void
+
+    func makeUIView(context: Context) -> FoldObserverView {
+        let view = FoldObserverView()
+        view.onStateChanged = onStateChanged
+        view.installInteractionIfSupported()
+        return view
+    }
+
+    func updateUIView(_ uiView: FoldObserverView, context: Context) {
+        uiView.onStateChanged = onStateChanged
+    }
+
+    final class FoldObserverView: UIView {
+        var onStateChanged: ((HingeFoldState) -> Void)?
+
+        private var hasHardware: Bool = false
+        private var rawPartiallyOpen: Bool = false
+        private var rawAngle: CGFloat = .pi
+        private var lastReported: HingeFoldState?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            evaluateAndReport()
+        }
+
+        func installInteractionIfSupported() {
+            if #available(iOS 27.1, *) {
+                let interaction = UIHingeInteraction { [weak self] _, update in
+                    guard let self else { return }
+                    guard let hinge = update.hinge else {
+                        self.hasHardware = false
+                        self.rawPartiallyOpen = false
+                        self.rawAngle = .pi
+                        self.evaluateAndReport()
+                        return
+                    }
+                    self.hasHardware = true
+                    self.rawPartiallyOpen = (hinge.status == .partiallyOpen)
+                    let clamped = min(max(hinge.angle, 0.35), .pi)
+                    self.rawAngle = clamped.isFinite ? clamped : .pi
+                    self.evaluateAndReport()
+                }
+                addInteraction(interaction)
+            }
+        }
+
+        private func detectCreaseGeometry() -> (HingeCreaseAxis, CGFloat) {
+            if #available(iOS 27.1, *) {
+                let divisions = reservedRegions(kind: .division)
+                if let division = divisions.first,
+                   division.frame.width > 0 || division.frame.height > 0 {
+                    let isHorizontal = division.frame.width > division.frame.height
+                    if isHorizontal, bounds.height > 1 {
+                        let ratio = min(max(division.frame.midY / bounds.height, 0.3), 0.7)
+                        return (.horizontal, ratio)
+                    } else if !isHorizontal, bounds.width > 1 {
+                        let ratio = min(max(division.frame.midX / bounds.width, 0.3), 0.7)
+                        return (.vertical, ratio)
+                    }
+                    return (isHorizontal ? .horizontal : .vertical, 0.5)
+                }
+            }
+            if let scene = window?.windowScene {
+                return (scene.effectiveGeometry.interfaceOrientation.isLandscape ? .horizontal : .vertical, 0.5)
+            }
+            return (bounds.width > bounds.height ? .horizontal : .vertical, 0.5)
+        }
+
+        private func evaluateAndReport() {
+            let (axis, ratio) = detectCreaseGeometry()
+            let next = HingeFoldState(
+                hasHingeHardware: hasHardware,
+                isPartiallyOpen: rawPartiallyOpen,
+                angleRadians: rawAngle,
+                creaseAxis: axis,
+                creaseRatio: ratio
+            )
+
+            if let prev = lastReported {
+                let sameFlags = prev.hasHingeHardware == next.hasHingeHardware
+                    && prev.isPartiallyOpen == next.isPartiallyOpen
+                    && prev.creaseAxis == next.creaseAxis
+                let smallAngleDelta = abs(prev.angleRadians - next.angleRadians) < 0.008
+                let smallRatioDelta = abs(prev.creaseRatio - next.creaseRatio) < 0.005
+                if sameFlags && smallAngleDelta && smallRatioDelta {
+                    return
+                }
+            }
+
+            lastReported = next
+            onStateChanged?(next)
+        }
+    }
+}
+
 // MARK: - Crisp Retina Vector macOS Cursor Renderer (120Hz Decoupled Cursor)
 
 struct RenderedMacCursor {

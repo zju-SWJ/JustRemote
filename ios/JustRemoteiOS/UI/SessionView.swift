@@ -96,6 +96,17 @@ struct SessionView: View {
                             displayAdaptationVeil
                                 .transition(.opacity)
                         }
+
+                        // Keep transient HUDs, Voice Bar, Lock Input & Zoom Reset strictly inside the active Mac display area
+                        // so they NEVER cover or hijack touches on iPhone Duo's bottom Force Touch Trackpad in Half-Fold.
+                        transientOverlays
+                            .allowsHitTesting(
+                                client.privacyOverrideAlert
+                                || showingTelemetryHUD
+                                || voiceDictation.isListening
+                                || zoomController.isZoomed
+                                || client.isObserveOnly
+                            )
                     }
                     .frame(width: geo.size.width, height: topHeight)
                     .animation(.easeOut(duration: 0.22), value: client.isAdaptingDisplay)
@@ -153,17 +164,6 @@ struct SessionView: View {
         }
         .background(Color.black)
         .ignoresSafeArea(.keyboard)
-        .overlay {
-            // Quiet HUDs, Privacy Override Alert, Live Voice Bar, Observe-Only Pill, Zoom Reset Pill, Gesture Badge & Toasts
-            transientOverlays
-                .allowsHitTesting(
-                    client.privacyOverrideAlert
-                    || showingTelemetryHUD
-                    || voiceDictation.isListening
-                    || zoomController.isZoomed
-                    || client.isObserveOnly
-                )
-        }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
@@ -512,9 +512,23 @@ struct SessionView: View {
 
         case .paste:
             HapticFeedback.light()
-            if let image = UIPasteboard.general.image, let pngData = image.pngData() {
-                client.pasteImageToMac(pngData)
-            } else if let text = UIPasteboard.general.string, !text.isEmpty {
+            let pb = UIPasteboard.general
+            if pb.hasImages {
+                if let rawData = pb.data(forPasteboardType: UTType.png.identifier)
+                    ?? pb.data(forPasteboardType: UTType.jpeg.identifier)
+                    ?? pb.data(forPasteboardType: UTType.image.identifier),
+                   !rawData.isEmpty {
+                    client.pasteImageToMac(rawData)
+                } else if let image = pb.image {
+                    let remoteClient = client
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        guard let pngData = image.pngData(), !pngData.isEmpty else { return }
+                        Task { @MainActor in
+                            remoteClient.pasteImageToMac(pngData)
+                        }
+                    }
+                }
+            } else if pb.hasStrings, let text = pb.string, !text.isEmpty {
                 client.pasteClipboardToMac(text)
             }
 
@@ -774,7 +788,7 @@ struct SessionView: View {
                 }
                 GridRow {
                     telemetryMetric(label: L10n.tr("码率", "Bitrate", language: lang), value: formattedBitrate(client.stats?.bitrateKbps))
-                    telemetryMetric(label: L10n.tr("极清耗时", "Crisp", language: lang), value: formattedMs(client.stats?.crispMs))
+                    telemetryMetric(label: L10n.tr("补清耗时", "Crisp Patch", language: lang), value: formattedMs(client.stats?.crispMs))
                 }
             }
         }
@@ -879,19 +893,19 @@ struct SessionView: View {
     private var videoEngineLabel: String {
         if let codec = client.stats?.codec {
             switch codec {
-            case "videotoolbox-hevc": return "VideoToolbox HEVC"
-            case "videotoolbox-h264": return "VideoToolbox H.264"
-            case "dirty-rect-jpeg": return L10n.tr("局域差分 JPEG", "Dirty-Rect JPEG", language: lang)
-            default: return L10n.tr("动态帧流", "Dynamic Stream", language: lang)
+            case "videotoolbox-hevc": return "HEVC"
+            case "videotoolbox-h264": return "H.264"
+            case "dirty-rect-jpeg": return "JPEG"
+            default: return codec
             }
         }
         if client.isUsingH264Stream {
             if client.hello?.capabilities?.codecs.contains("hevc") == true {
-                return "VideoToolbox HEVC"
+                return "HEVC"
             }
-            return "VideoToolbox H.264"
+            return "H.264"
         }
-        return L10n.tr("画面流", "Stream", language: lang)
+        return "—"
     }
 
     private var formattedFPS: String {

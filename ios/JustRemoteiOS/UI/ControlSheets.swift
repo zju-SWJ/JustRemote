@@ -135,13 +135,18 @@ struct ControlCenterSheet: View {
                     showingBiometricPasswordSheet = true
                 } label: {
                     LabeledContent {
-                        Text(
-                            hasSavedBiometricPassword
-                                ? L10n.tr("已设置", "Set", language: lang)
-                                : L10n.tr("未设置", "Not Set", language: lang)
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(
+                                hasSavedBiometricPassword
+                                    ? L10n.tr("已设置", "Set", language: lang)
+                                    : L10n.tr("未设置", "Not Set", language: lang)
+                            )
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     } label: {
                         Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
                             .foregroundStyle(.primary)
@@ -477,7 +482,7 @@ private struct GesturesReferenceView: View {
         HStack(spacing: 12) {
             Image(systemName: item.symbol)
                 .font(.body)
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(.secondary)
                 .frame(width: 24)
             Text(item.gesture)
                 .foregroundStyle(.primary)
