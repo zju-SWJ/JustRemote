@@ -67,6 +67,10 @@ public struct CrispTileOverlay: @unchecked Sendable {
     public let normalizedRect: CGRect
     public let frameId: UInt32
 
+    public var isPartialViewport: Bool {
+        normalizedRect.width < 0.99 || normalizedRect.height < 0.99
+    }
+
     public init(image: CGImage, normalizedRect: CGRect, frameId: UInt32) {
         self.image = image
         self.normalizedRect = normalizedRect
@@ -1779,16 +1783,19 @@ public final class RemoteClient: ObservableObject {
                     self.recordPresentedFrame(decodeMs: decodeMs)
 
                 case .crispTile(let img, let h, let normRect, let decodeMs):
-                    if h.frameId >= self.lastBaseFrameId {
+                    // Explicit zoom/pan crisp requests (`isForcedCrisp`) must never be dropped
+                    // if a tiny video delta raced ahead over 5G/Tailscale.
+                    if h.isForcedCrisp || h.frameId >= self.lastBaseFrameId {
+                        let effectiveFrameId = max(h.frameId, self.lastBaseFrameId)
                         self.latestCrispTile = CrispTileOverlay(
                             image: img,
                             normalizedRect: normRect,
-                            frameId: h.frameId
+                            frameId: effectiveFrameId
                         )
                         self.hotPathLock.withLockUnchecked { $0.hasActiveCrispTile = true }
                         self.clientDecodeMs = decodeMs
                         self.onFrameImageUpdate?()
-                        self.checkDisplayAdaptationComplete(frameId: h.frameId)
+                        self.checkDisplayAdaptationComplete(frameId: effectiveFrameId)
                     }
 
                 case .crispPatch(let img, let h, let normRect, let decodeMs):

@@ -1773,6 +1773,23 @@ public final class RemoteEngine: ObservableObject {
         }
     }
 
+    /// Computes crisp-tile resolution & lossless PNG byte limits for a given viewport and adaptive link profile.
+    /// When the user pinches in (`viewport.isZoomed`), preserves 100% 1:1 native 2× Retina crop resolution
+    /// (up to 3200px long edge) even over a 5G / Tailscale DERP `.compact` link, since zoomed crops cover only
+    /// a small fraction of the screen (~40–180 KB lossless PNG) and deliver 2×–3× sharper text than full-screen video!
+    public nonisolated static func resolvedCrispLimits(
+        viewport: ViewportRect,
+        profile: AdaptiveLinkController.EncodingProfile
+    ) -> (maxLongEdge: Int, pngBudget: Int) {
+        if viewport.isZoomed {
+            return (
+                maxLongEdge: max(profile.crispMaxLongEdge, 3200),
+                pngBudget: max(profile.crispPNGBudget, 1_200_000)
+            )
+        }
+        return (profile.crispMaxLongEdge, profile.crispPNGBudget)
+    }
+
     nonisolated private func scheduleCrispTile(
         for tracker: ClientStreamTracker,
         delayMs: Int,
@@ -1795,8 +1812,7 @@ public final class RemoteEngine: ObservableObject {
 
             let viewport = (overrideViewport ?? tracker.viewport).clamped()
             let liveProfile = tracker.currentEncodingProfile()
-            let pngBudget = liveProfile.crispPNGBudget
-            let crispMaxLongEdge = liveProfile.crispMaxLongEdge
+            let limits = Self.resolvedCrispLimits(viewport: viewport, profile: liveProfile)
             let frameId = tracker.allocateCrispFrameId()
 
             let t0 = CFAbsoluteTimeGetCurrent()
@@ -1804,8 +1820,8 @@ public final class RemoteEngine: ObservableObject {
                 frame: latest,
                 frameId: frameId,
                 viewport: viewport,
-                maxLongEdge: crispMaxLongEdge,
-                pngByteBudget: pngBudget,
+                maxLongEdge: limits.maxLongEdge,
+                pngByteBudget: limits.pngBudget,
                 jpegFallbackQuality: 0.92,
                 forced: forced
             ) else {
@@ -2018,7 +2034,10 @@ public final class RemoteEngine: ObservableObject {
 
         case .requestCrisp(let vp):
             if let tracker {
-                scheduleCrispTile(for: tracker, delayMs: 0, overrideViewport: vp, forced: true)
+                // Persist zoomed viewport on the tracker so subsequent motion/typing settles refresh
+                // the zoomed native-Retina crop instead of overwriting it with a lower-res full-screen tile!
+                let token: UInt64? = vp.map { tracker.setViewport($0) }
+                scheduleCrispTile(for: tracker, delayMs: 0, expectedToken: token, overrideViewport: vp, forced: true)
             }
 
         case .clipboardSet(let text, let paste):

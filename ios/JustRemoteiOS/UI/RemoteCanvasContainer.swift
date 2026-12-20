@@ -763,6 +763,7 @@ private final class RemoteCanvasSurfaceView: UIView {
     private let contentLayer = CALayer()
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let crispTileLayer = CALayer()
+    private let zoomedCrispLayer = CALayer()
     private let crispPatchContainerLayer = CALayer()
     private let cursorLayer = CALayer()
     private let rippleContainerLayer = CALayer()
@@ -770,6 +771,8 @@ private final class RemoteCanvasSurfaceView: UIView {
     private lazy var videoEnqueueBridge = DirectVideoEnqueueBridge(renderer: videoLayer.sampleBufferRenderer)
     private var activeCrispPatches: [(layer: CALayer, normalizedRect: CGRect)] = []
     private var lastRenderedCrispTileFrameId: UInt32?
+    private var zoomedCrispNormalizedRect: CGRect?
+    private var zoomCrispWorkItem: DispatchWorkItem?
 
     private var videoDimensions: CGSize = CGSize(width: 1920, height: 1200)
     private var zoomScale: CGFloat = 1.0
@@ -853,6 +856,12 @@ private final class RemoteCanvasSurfaceView: UIView {
         crispTileLayer.minificationFilter = .trilinear
         crispTileLayer.isHidden = true
         contentLayer.addSublayer(crispTileLayer)
+
+        zoomedCrispLayer.contentsGravity = .resize
+        zoomedCrispLayer.magnificationFilter = .linear
+        zoomedCrispLayer.minificationFilter = .trilinear
+        zoomedCrispLayer.isHidden = true
+        contentLayer.addSublayer(zoomedCrispLayer)
 
         crispPatchContainerLayer.backgroundColor = UIColor.clear.cgColor
         crispPatchContainerLayer.masksToBounds = true
@@ -1032,6 +1041,10 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     func detachClientCallbacks() {
+        viewportThrottleWorkItem?.cancel()
+        viewportThrottleWorkItem = nil
+        zoomCrispWorkItem?.cancel()
+        zoomCrispWorkItem = nil
         client.setDirectVideoSampleHandler(nil)
         client.onH264SampleBuffer = nil
         client.onCrispPatch = nil
@@ -1057,6 +1070,7 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         let scale = window?.screen.scale ?? 3.0
         crispTileLayer.contentsScale = scale
+        zoomedCrispLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
 
         let geometryChanged = (bounds.size != lastLayoutBoundsSize) || (videoDimensions != lastLayoutVideoDimensions)
@@ -1179,18 +1193,52 @@ private final class RemoteCanvasSurfaceView: UIView {
                 lastRenderedCrispTileFrameId = crisp.frameId
                 clearCrispPatches()
             }
-            crispTileLayer.contents = crisp.image
-            crispTileLayer.isHidden = false
-            layoutCrispTileFrame(normalizedRect: crisp.normalizedRect)
+            if crisp.isPartialViewport {
+                if zoomScale > 1.08 {
+                    zoomedCrispLayer.contents = crisp.image
+                    zoomedCrispLayer.isHidden = false
+                    zoomedCrispNormalizedRect = crisp.normalizedRect
+                    layoutZoomedCrispFrame()
+                } else {
+                    clearZoomedCrispLayer()
+                }
+            } else {
+                crispTileLayer.contents = crisp.image
+                crispTileLayer.isHidden = false
+                layoutCrispTileFrame(normalizedRect: crisp.normalizedRect)
+                if zoomScale <= 1.08 {
+                    clearZoomedCrispLayer()
+                }
+            }
         } else if hasValidVideoFrame || !client.isUsingH264Stream {
-            // Only hide crisp PNG tile & micro-dirty patches once videoLayer is healthy & rendering, preventing black flashes!
+            // Only hide crisp PNG tiles & micro-dirty patches once videoLayer is healthy & rendering, preventing black flashes!
             lastRenderedCrispTileFrameId = nil
             clearCrispPatches()
+            clearZoomedCrispLayer()
             crispTileLayer.contents = nil
             crispTileLayer.isHidden = true
         }
 
         CATransaction.commit()
+    }
+
+    private func clearZoomedCrispLayer() {
+        zoomedCrispNormalizedRect = nil
+        zoomedCrispLayer.contents = nil
+        zoomedCrispLayer.isHidden = true
+    }
+
+    private func layoutZoomedCrispFrame() {
+        guard let normalizedRect = zoomedCrispNormalizedRect else { return }
+        let cw = contentLayer.bounds.width
+        let ch = contentLayer.bounds.height
+        guard cw > 0, ch > 0 else { return }
+        zoomedCrispLayer.frame = CGRect(
+            x: normalizedRect.origin.x * cw,
+            y: normalizedRect.origin.y * ch,
+            width: normalizedRect.size.width * cw,
+            height: normalizedRect.size.height * ch
+        )
     }
 
     private func layoutCrispTileFrame(normalizedRect: CGRect) {
@@ -1352,9 +1400,10 @@ private final class RemoteCanvasSurfaceView: UIView {
             self.crispPatchContainerLayer.frame = fullBounds
             self.rippleContainerLayer.frame = fullBounds
 
-            if let crisp = self.client.latestCrispTile {
+            if let crisp = self.client.latestCrispTile, !crisp.isPartialViewport {
                 self.layoutCrispTileFrame(normalizedRect: crisp.normalizedRect)
             }
+            self.layoutZoomedCrispFrame()
             self.layoutCrispPatches()
             self.updateCursorLayer(self.lastCursorState, allowEdgeFollow: false)
         }
@@ -1377,8 +1426,15 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func setZoom(scale: CGFloat, pan: CGPoint, animated: Bool) {
+        let wasZoomed = zoomScale > 1.08
         zoomScale = min(max(scale, 1.0), 4.0)
         panOffset = clampedPan(pan, forScale: zoomScale)
+        if zoomScale <= 1.08 {
+            clearZoomedCrispLayer()
+            if wasZoomed {
+                client.requestCrisp(viewport: .full)
+            }
+        }
         layoutContentLayer(animated: animated)
         scheduleViewportReport(immediate: true)
     }
@@ -1399,6 +1455,10 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         zoomScale = newScale
         panOffset = clampedPan(newPan, forScale: newScale)
+        if oldScale > 1.08 && newScale <= 1.08 {
+            clearZoomedCrispLayer()
+            client.requestCrisp(viewport: .full)
+        }
         layoutContentLayer(animated: false)
         scheduleViewportReport(immediate: false)
     }
@@ -1483,6 +1543,7 @@ private final class RemoteCanvasSurfaceView: UIView {
             lastViewportSentTime = now
             lastReportedViewport = rect
             client.sendViewport(rect)
+            scheduleZoomedRetinaCrispIfNeeded()
             return
         }
 
@@ -1492,9 +1553,26 @@ private final class RemoteCanvasSurfaceView: UIView {
             self.lastViewportSentTime = CACurrentMediaTime()
             self.lastReportedViewport = latest
             self.client.sendViewport(latest)
+            self.scheduleZoomedRetinaCrispIfNeeded()
         }
         viewportThrottleWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
+    }
+
+    /// Automatically requests a native 1:1 Retina cropped viewport PNG (`~40–100 KB`) 180ms after pinch/pan settles at `zoomScale > 1.15`.
+    private func scheduleZoomedRetinaCrispIfNeeded() {
+        zoomCrispWorkItem?.cancel()
+        zoomCrispWorkItem = nil
+        guard zoomScale > 1.15, client.connectionState.isConnected else { return }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.zoomScale > 1.15, self.client.connectionState.isConnected else { return }
+            let latest = self.currentVisibleViewportRect()
+            self.client.sendViewport(latest)
+            self.client.requestCrisp(viewport: latest)
+        }
+        zoomCrispWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
     }
 
     // MARK: - Direct Multi-Touch (Unified Mac Trackpad) + Non-Locked Indirect Pointer Fallback

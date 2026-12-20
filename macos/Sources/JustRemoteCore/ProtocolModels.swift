@@ -196,6 +196,11 @@ public struct ViewportRect: Codable, Sendable, Equatable {
     public static let full = ViewportRect(x: 0, y: 0, w: 1, h: 1)
 
     /// Returns a clamped rect guaranteed to lie within `[0, 1] x [0, 1]` with positive size.
+    /// True when the client is pinched/zoomed into a sub-region of the Mac display (`w < 0.99 || h < 0.99`).
+    public var isZoomed: Bool {
+        w < 0.99 || h < 0.99
+    }
+
     public func clamped() -> ViewportRect {
         let cx = min(max(x, 0.0), 0.999)
         let cy = min(max(y, 0.0), 0.999)
@@ -959,7 +964,7 @@ public enum ClientControlMessage: Sendable, Equatable {
             if let vpMap = dict["viewport"] as? [String: Any] {
                 return .requestCrisp(viewport: parseViewport(from: vpMap))
             }
-            return .requestCrisp(viewport: nil)
+            return .requestCrisp(viewport: parseViewport(from: dict))
 
         case "clipboardSet":
             guard let text = dict["text"] as? String else { return nil }

@@ -306,10 +306,12 @@ final class JustRemoteiOSTests: XCTestCase {
             timestampMs: 200
         )
         let crispEvent = try XCTUnwrap(decoder.decode(frame: ParsedBinaryFrame(header: crispHeader, payload: pngData)))
-        if case .crispTile(let img, _, let rect, _) = crispEvent {
+        if case .crispTile(let img, let h, let rect, _) = crispEvent {
             XCTAssertEqual(img.width, 64)
             XCTAssertEqual(rect.origin.x, 0.25, accuracy: 1e-6)
             XCTAssertEqual(rect.size.width, 0.5, accuracy: 1e-6)
+            let overlay = CrispTileOverlay(image: img, normalizedRect: rect, frameId: h.frameId)
+            XCTAssertTrue(overlay.isPartialViewport)
         } else {
             XCTFail("Expected .crispTile")
         }

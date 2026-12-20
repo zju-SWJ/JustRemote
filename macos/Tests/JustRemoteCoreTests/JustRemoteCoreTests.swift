@@ -3006,6 +3006,158 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(eventLog.filter { $0 == "BS" }.count, 13)
     }
 
+    // MARK: - 38. Pinch-Zoom 1:1 Native Retina Viewport Crisp Over 5G / Tailscale DERP + Sticky Settle
+
+    @MainActor
+    func testZoomedViewportRetina1to1CrispCropOverDERPLinkAndStickyMotionSettle() async throws {
+        // 1) Verify AdaptiveLinkController DERP compact profile caps full-screen crisp at 1600px,
+        //    while zoomed sub-viewports unlock 1:1 native Retina (up to 3200px) & lossless PNG headroom!
+        let derpProfile = AdaptiveLinkController(hint: .tailscaleDERP).encodingProfile(quality: .auto)
+        XCTAssertEqual(derpProfile.videoMaxLongEdge, 1440)
+        XCTAssertEqual(derpProfile.crispMaxLongEdge, 1600)
+
+        let fullLimits = RemoteEngine.resolvedCrispLimits(viewport: .full, profile: derpProfile)
+        XCTAssertEqual(fullLimits.maxLongEdge, 1600)
+        XCTAssertEqual(fullLimits.pngBudget, 500_000)
+
+        let zoom25x = ViewportRect(x: 0.25, y: 0.25, w: 0.4, h: 0.4)
+        XCTAssertTrue(zoom25x.isZoomed)
+        let zoomLimits = RemoteEngine.resolvedCrispLimits(viewport: zoom25x, profile: derpProfile)
+        XCTAssertGreaterThanOrEqual(zoomLimits.maxLongEdge, 3200)
+        XCTAssertGreaterThanOrEqual(zoomLimits.pngBudget, 1_200_000)
+
+        // 2) Encode zoomed crops directly from a native 2x Retina 2672×1880 CVPixelBuffer under DERP limits
+        let provider = MockCaptureProvider()
+        let vd = try XCTUnwrap(provider.setMockVirtualDisplay(enabled: true, logicalWidth: 1336, logicalHeight: 940))
+        XCTAssertEqual(vd.width, 2672)
+        XCTAssertEqual(vd.height, 1880)
+        _ = try await provider.start(target: ActiveTarget(type: .display, id: MockCaptureProvider.mockVirtualDisplayID))
+        defer { Task { await provider.stop() } }
+        let frame = try XCTUnwrap(provider.latestFrame())
+
+        let encoder = ImageIOFrameEncoder()
+        let packet25x = try XCTUnwrap(encoder.encodeViewportCrisp(
+            frame: frame,
+            frameId: 42,
+            viewport: zoom25x,
+            maxLongEdge: zoomLimits.maxLongEdge,
+            pngByteBudget: zoomLimits.pngBudget,
+            forced: true
+        ))
+        let decoded25x = try FrameCodec.unpack(packet25x)
+        XCTAssertEqual(decoded25x.header.frameType, .viewportCrisp)
+        XCTAssertEqual(decoded25x.header.encoding, .png)
+        XCTAssertTrue(decoded25x.header.flags.contains(.retinaNativeCrop))
+        XCTAssertEqual(decoded25x.header.displayW, 2672)
+        XCTAssertEqual(decoded25x.header.displayH, 1880)
+        XCTAssertEqual(decoded25x.header.tileX, 668)
+        XCTAssertEqual(decoded25x.header.tileY, 470)
+        XCTAssertTrue((1068...1069).contains(Int(decoded25x.header.tileW)))
+        XCTAssertEqual(decoded25x.header.tileH, 752)
+
+        // Verify actual decoded PNG dimensions match 1:1 native Retina crop pixels (NEVER downscaled to 1440px-derived pixels!)
+        let src25x = try XCTUnwrap(CGImageSourceCreateWithData(decoded25x.payload as CFData, nil))
+        let img25x = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src25x, 0, nil))
+        XCTAssertEqual(img25x.width, Int(decoded25x.header.tileW))
+        XCTAssertEqual(img25x.height, Int(decoded25x.header.tileH))
+
+        // Also verify a 1.4x zoom (0.70 × 2672 = 1870px, larger than DERP's 1600px full-screen cap!) stays 1:1 native Retina!
+        let zoom14x = ViewportRect(x: 0.15, y: 0.15, w: 0.70, h: 0.70)
+        let limits14x = RemoteEngine.resolvedCrispLimits(viewport: zoom14x, profile: derpProfile)
+        let packet14x = try XCTUnwrap(encoder.encodeViewportCrisp(
+            frame: frame,
+            frameId: 43,
+            viewport: zoom14x,
+            maxLongEdge: limits14x.maxLongEdge,
+            pngByteBudget: limits14x.pngBudget,
+            forced: true
+        ))
+        let decoded14x = try FrameCodec.unpack(packet14x)
+        XCTAssertTrue(decoded14x.header.flags.contains(.retinaNativeCrop))
+        let src14x = try XCTUnwrap(CGImageSourceCreateWithData(decoded14x.payload as CFData, nil))
+        let img14x = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src14x, 0, nil))
+        XCTAssertGreaterThan(img14x.width, 1800, "Zoomed crop must NOT be shrunk to DERP's 1600px full-screen limit")
+        XCTAssertEqual(img14x.width, Int(decoded14x.header.tileW))
+        XCTAssertEqual(img14x.height, Int(decoded14x.header.tileH))
+
+        // 3) Live RemoteEngine loopback: requestCrisp(viewport:) persists zoomed viewport across subsequent motion settles!
+        let mockSource = MockCaptureProvider()
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "zoom-crisp-tok",
+            captureSource: mockSource,
+            allowLegacyPlaintextAuth: true
+        )
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=zoom-crisp-tok&transport=tailscale")!)
+        ws.maximumMessageSize = 16 * 1024 * 1024
+        ws.resume()
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        var sentSetup = false
+        var sentZoomCrisp = false
+        var sawFirstZoomCrisp = false
+        var triggeredMotionAfterZoom = false
+        var sawPostMotionZoomCrisp = false
+        var sawUnwantedFullScreenCrispAfterZoom = false
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline {
+            let msg = try await ws.receive()
+            switch msg {
+            case .string(let text):
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                      let type = obj["type"] as? String else { continue }
+                if type == "hello" && !sentSetup {
+                    sentSetup = true
+                    try await ws.send(.string(#"{"type":"clientHello","capabilities":{"webcodecs":true,"hevc":true,"decoupledCursor":true,"dirtyRects":true}}"#))
+                    try await ws.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":true,"width":1336,"height":940}}"#))
+                } else if type == "targetsUpdate" && !sentZoomCrisp {
+                    if let active = obj["activeTarget"] as? [String: Any],
+                       (active["id"] as? Int) == Int(MockCaptureProvider.mockVirtualDisplayID) {
+                        sentZoomCrisp = true
+                        try await ws.send(.string(#"{"type":"requestCrisp","viewport":{"x":0.25,"y":0.25,"w":0.4,"h":0.4}}"#))
+                    }
+                }
+            case .data(let data):
+                let decoded = try FrameCodec.unpack(data)
+                try await ws.send(.string(#"{"type":"ack","frameId":\#(decoded.header.frameId),"frameType":\#(decoded.header.frameType.rawValue)}"#))
+                if decoded.header.frameType == .viewportCrisp && decoded.header.displayW == 2672 && decoded.header.displayH == 1880 {
+                    let isExpectedZoomCrop = decoded.header.tileX == 668
+                        && decoded.header.tileY == 470
+                        && (1068...1069).contains(Int(decoded.header.tileW))
+                        && decoded.header.tileH == 752
+                        && decoded.header.flags.contains(.retinaNativeCrop)
+                    if !sawFirstZoomCrisp && isExpectedZoomCrop {
+                        sawFirstZoomCrisp = true
+                        triggeredMotionAfterZoom = true
+                        // Trigger a full-frame update while zoomed; subsequent settle MUST keep refreshing the zoomed crop!
+                        mockSource.recordMockPrompt("验证放大后滚动/输入自动刷新高清局部瓦片")
+                    } else if triggeredMotionAfterZoom {
+                        if isExpectedZoomCrop {
+                            sawPostMotionZoomCrisp = true
+                            break
+                        } else if decoded.header.tileW == decoded.header.displayW {
+                            sawUnwantedFullScreenCrispAfterZoom = true
+                        }
+                    }
+                }
+            @unknown default:
+                break
+            }
+            if sawPostMotionZoomCrisp { break }
+        }
+
+        XCTAssertTrue(sawFirstZoomCrisp, "Expected immediate 1:1 native Retina zoomed viewportCrisp tile (1068×752)")
+        XCTAssertTrue(sawPostMotionZoomCrisp, "Expected post-motion settle to keep refreshing the zoomed viewportCrisp tile")
+        XCTAssertFalse(sawUnwantedFullScreenCrispAfterZoom, "Post-motion settle must NOT overwrite zoomed viewport with full-screen tile")
+    }
+
     private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {
         var types: [UInt8] = []
         let bytes = Array(data)
