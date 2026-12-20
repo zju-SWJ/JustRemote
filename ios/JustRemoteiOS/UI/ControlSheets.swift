@@ -1,13 +1,11 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// Ultra-clean Apple native control sheet (Always-On Adaptive Virtual Display — zero redundant display toggles).
+/// Pure Apple-native Settings sheet (strictly low-frequency configuration & connection status; all actions live on the Edge Capsule).
 struct ControlCenterSheet: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showingFileImporter = false
     @State private var showingBiometricPasswordSheet = false
 
     private var lang: AppLanguage { hostStore.preferences.language }
@@ -34,29 +32,16 @@ struct ControlCenterSheet: View {
                 if selectableDisplays.count > 1 {
                     displaysSection
                 }
-                clipboardAndFilesSection
-                sessionToolsSection
                 preferencesSection
                 disconnectSection
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(client.hello?.hostName ?? client.activeHost?.hostName ?? L10n.tr("控制", "Controls", language: lang))
+            .navigationTitle(client.hello?.hostName ?? client.activeHost?.hostName ?? L10n.tr("设置", "Settings", language: lang))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(L10n.tr("完成", "Done", language: lang)) { dismiss() }
                         .fontWeight(.semibold)
-                }
-            }
-            .fileImporter(
-                isPresented: $showingFileImporter,
-                allowedContentTypes: [.item]
-            ) { result in
-                if case .success(let url) = result {
-                    dismiss()
-                    Task { @MainActor in
-                        await client.sendFileToMac(url: url)
-                    }
                 }
             }
             .sheet(isPresented: $showingBiometricPasswordSheet) {
@@ -121,141 +106,10 @@ struct ControlCenterSheet: View {
         }
     }
 
-    // MARK: - Universal Image + Text Clipboard & Remote AirDrop File Drop
-
-    private var clipboardAndFilesSection: some View {
-        Section {
-            HStack(spacing: 12) {
-                Label(L10n.tr("粘贴到 Mac", "Paste to Mac", language: lang), systemImage: "doc.on.clipboard")
-                    .foregroundStyle(.primary)
-
-                Spacer(minLength: 12)
-
-                PasteButton(supportedContentTypes: [.image, .utf8PlainText]) { providers in
-                    handlePastedProviders(providers)
-                }
-                .buttonBorderShape(.capsule)
-            }
-
-            Button {
-                HapticFeedback.light()
-                showingFileImporter = true
-            } label: {
-                HStack(spacing: 12) {
-                    Label(L10n.tr("发送文件到 Mac", "Send File to Mac", language: lang), systemImage: "arrow.up.doc")
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    if let progress = client.fileTransferProgress {
-                        ProgressView(value: progress)
-                            .progressViewStyle(.circular)
-                            .controlSize(.small)
-                    }
-                }
-            }
-            .disabled(client.fileTransferProgress != nil)
-        } header: {
-            Text(L10n.tr("剪贴板与文件", "Clipboard & Files", language: lang))
-        }
-    }
-
-    // MARK: - Dynamic Touch ID / Face ID Mac Unlock & Observe-Only Mode
-
-    private var sessionToolsSection: some View {
-        Section {
-            if client.activeHost != nil {
-                HStack(spacing: 10) {
-                    Button {
-                        HapticFeedback.light()
-                        if hasSavedBiometricPassword {
-                            dismiss()
-                            Task { @MainActor in
-                                await client.sendBiometricPassword(submit: false)
-                            }
-                        } else {
-                            showingBiometricPasswordSheet = true
-                        }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
-                                .foregroundStyle(.primary)
-                            Spacer()
-                            if !hasSavedBiometricPassword {
-                                Text(L10n.tr("设置", "Set Up", language: lang))
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if hasSavedBiometricPassword {
-                        Menu {
-                            Button {
-                                showingBiometricPasswordSheet = true
-                            } label: {
-                                Label(L10n.tr("更改密码", "Change Password", language: lang), systemImage: "key")
-                            }
-                            if let hostID = client.activeHost?.id {
-                                Button(role: .destructive) {
-                                    HapticFeedback.selection()
-                                    hostStore.deleteBiometricPassword(for: hostID)
-                                } label: {
-                                    Label(L10n.tr("移除密码", "Remove Password", language: lang), systemImage: "trash")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.body)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel(L10n.tr("管理解锁密码", "Manage Unlock Password", language: lang))
-                    }
-                }
-            }
-
-            Toggle(isOn: $client.isObserveOnly) {
-                Label(L10n.tr("锁定输入", "Lock Input", language: lang), systemImage: client.isObserveOnly ? "lock.fill" : "lock")
-            }
-        }
-    }
-
-    private func handlePastedProviders(_ providers: [NSItemProvider]) {
-        guard !providers.isEmpty else { return }
-
-        if let imageProvider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
-            let typeID = imageProvider.hasItemConformingToTypeIdentifier(UTType.png.identifier)
-                ? UTType.png.identifier
-                : UTType.image.identifier
-            let remoteClient = client
-            _ = imageProvider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
-                guard let data, !data.isEmpty else { return }
-                Task { @MainActor in
-                    remoteClient.pasteImageToMac(data)
-                }
-            }
-            dismiss()
-            return
-        }
-
-        if let textProvider = providers.first(where: { $0.canLoadObject(ofClass: NSString.self) }) {
-            let remoteClient = client
-            _ = textProvider.loadObject(ofClass: NSString.self) { reading, _ in
-                guard let text = reading as? String, !text.isEmpty else { return }
-                Task { @MainActor in
-                    remoteClient.pasteClipboardToMac(text)
-                }
-            }
-            dismiss()
-        }
-    }
-
-    // MARK: - Preferences
+    // MARK: - Low-Frequency Preferences & Status
 
     private var preferencesSection: some View {
-        Section(L10n.tr("偏好", "Preferences", language: lang)) {
+        Section {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text(L10n.tr("触控灵敏度", "Tracking Speed", language: lang))
@@ -272,6 +126,28 @@ struct ControlCenterSheet: View {
             } label: {
                 Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
                     .foregroundStyle(.primary)
+            }
+
+            if client.activeHost != nil {
+                Button {
+                    HapticFeedback.light()
+                    showingBiometricPasswordSheet = true
+                } label: {
+                    LabeledContent {
+                        Text(
+                            hasSavedBiometricPassword
+                                ? L10n.tr("已设置", "Set", language: lang)
+                                : L10n.tr("未设置", "Not Set", language: lang)
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    } label: {
+                        Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
+                            .foregroundStyle(.primary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
 
             NavigationLink {
