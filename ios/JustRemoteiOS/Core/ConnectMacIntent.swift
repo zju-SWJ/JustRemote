@@ -10,8 +10,8 @@ public extension Notification.Name {
 /// Invoked explicitly by the user via Siri, Shortcuts, Control Center, Lock Screen, or Action Button.
 /// Never triggers on normal manual app launch.
 public struct ConnectMacIntent: AppIntent {
-    public static let title: LocalizedStringResource = "连接我的 Mac"
-    public static let description = IntentDescription("立即打开轻远控并连接到最近使用的 Mac。")
+    public static let title: LocalizedStringResource = "Connect to My Mac"
+    public static let description = IntentDescription("Open JustRemote and connect to your most recent Mac.")
     public static let openAppWhenRun: Bool = true
 
     @MainActor
@@ -44,11 +44,10 @@ public struct JustRemoteAppShortcuts: AppShortcutsProvider {
         AppShortcut(
             intent: ConnectMacIntent(),
             phrases: [
-                "用 \(.applicationName) 连接 Mac",
-                "打开 \(.applicationName) 连接我的 Mac",
-                "Connect to my Mac with \(.applicationName)"
+                "Connect to my Mac with \(.applicationName)",
+                "Open \(.applicationName) and connect to my Mac"
             ],
-            shortTitle: "连接我的 Mac",
+            shortTitle: "Connect to My Mac",
             systemImageName: "desktopcomputer"
         )
     }

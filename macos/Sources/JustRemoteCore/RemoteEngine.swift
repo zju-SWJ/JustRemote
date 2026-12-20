@@ -764,7 +764,7 @@ public final class RemoteEngine: ObservableObject {
 
     @Published public private(set) var isRunning: Bool = false
     @Published public private(set) var isPaused: Bool = false
-    @Published public private(set) var statusMessage: String = "未启动"
+    @Published public private(set) var statusMessage: String = HostLanguage.text("未启动", "Stopped")
     @Published public private(set) var lastError: String? = nil
     @Published public private(set) var port: UInt16
     @Published public private(set) var pairingToken: String
@@ -956,18 +956,21 @@ public final class RemoteEngine: ObservableObject {
 
     public var statusSummary: String {
         if !isRunning {
-            return isPaused ? "已暂停" : "未启动"
+            return isPaused ? HostLanguage.text("已暂停", "Paused") : HostLanguage.text("未启动", "Stopped")
         }
         if connectedClients.isEmpty {
-            return "等待连接"
+            return HostLanguage.text("等待连接", "Ready")
         }
-        return "已连接 \(connectedClients.count) 台"
+        return HostLanguage.text("已连接 \(connectedClients.count) 台", "\(connectedClients.count) Connected")
     }
 
     public var activeTargetLabel: String {
         switch activeTarget.type {
         case .display:
-            return displays.first(where: { $0.id == activeTarget.id })?.name ?? "显示器 #\(activeTarget.id)"
+            if let display = displays.first(where: { $0.id == activeTarget.id }) {
+                return HostNotice.displayName(display.name, isChinese: HostLanguage.isChinese())
+            }
+            return HostLanguage.text("显示器 #\(activeTarget.id)", "Display #\(activeTarget.id)")
         case .window:
             if let win = windows.first(where: { $0.id == activeTarget.id }) {
                 if win.title.lowercased().hasPrefix(win.appName.lowercased()) {
@@ -975,7 +978,7 @@ public final class RemoteEngine: ObservableObject {
                 }
                 return "\(win.appName) · \(win.title)"
             }
-            return "窗口 #\(activeTarget.id)"
+            return HostLanguage.text("窗口 #\(activeTarget.id)", "Window #\(activeTarget.id)")
         }
     }
 
@@ -1006,7 +1009,7 @@ public final class RemoteEngine: ObservableObject {
             self.port = boundPort
             self.isRunning = true
             self.isPaused = false
-            self.statusMessage = "等待连接"
+            self.statusMessage = HostLanguage.text("等待连接", "Ready")
 
             await refreshNetwork()
 
@@ -1019,7 +1022,7 @@ public final class RemoteEngine: ObservableObject {
         } catch {
             self.lastError = error.localizedDescription
             self.isRunning = false
-            self.statusMessage = "启动失败"
+            self.statusMessage = HostLanguage.text("启动失败", "Failed to start")
             throw error
         }
     }
@@ -1060,7 +1063,7 @@ public final class RemoteEngine: ObservableObject {
         self.lastCrispMs = nil
         self.isRunning = false
         self.isPaused = true
-        self.statusMessage = "已暂停"
+        self.statusMessage = HostLanguage.text("已暂停", "Paused")
     }
 
     public func pause() async {
@@ -1152,7 +1155,7 @@ public final class RemoteEngine: ObservableObject {
         } catch {
             if !isMockMode {
                 // Screen Recording permission might not yet be granted; fail gracefully without crashing UI.
-                self.lastError = "等待屏幕录制权限以获取显示器列表"
+                self.lastError = HostNotice.waitingForPermission.rawValue
             }
         }
     }
@@ -1167,7 +1170,7 @@ public final class RemoteEngine: ObservableObject {
                 emitImmediateFrameAndCrisp(latest)
             }
         } catch {
-            self.lastError = "无法切换目标：\(error.localizedDescription)"
+            self.lastError = HostNotice.switchFailed.rawValue + "：\(error.localizedDescription)"
         }
     }
 
@@ -1315,7 +1318,7 @@ public final class RemoteEngine: ObservableObject {
                 let notice = ActionResultMessage(
                     name: "setPrivacyMode",
                     ok: true,
-                    message: "已在 Mac 本机退出隐私模式",
+                    message: HostNotice.privacyDisabled.rawValue,
                     keepAwake: self.isSleepPreventionActive,
                     audioEnabled: self.isAudioEnabled,
                     privacyModeEnabled: false
@@ -1346,7 +1349,7 @@ public final class RemoteEngine: ObservableObject {
                 emitImmediateFrameAndCrisp(latest)
             }
         } catch {
-            self.lastError = "捕获流中断且无法恢复：\(error.localizedDescription)"
+            self.lastError = HostNotice.streamInterrupted.rawValue + "：\(error.localizedDescription)"
         }
     }
 
@@ -1441,7 +1444,7 @@ public final class RemoteEngine: ObservableObject {
                 guard lifecycleGeneration == connectGen else { return }
                 applyCatalog(catalog, broadcast: false)
             } catch {
-                let errMsg = ErrorMessage(code: "capture_failed", message: "无法启动屏幕捕获：请检查屏幕录制权限")
+                let errMsg = ErrorMessage(code: "capture_failed", message: HostNotice.captureFailed.rawValue)
                 sendEncodable(errMsg, to: session)
             }
         }
@@ -2140,7 +2143,7 @@ public final class RemoteEngine: ObservableObject {
 
     nonisolated private func handleIncomingText(session: WebSocketClientSession, text: String) {
         guard let message = ClientControlMessage.parse(jsonText: text) else {
-            sendEncodable(ErrorMessage(code: "invalid_message", message: "无法解析控制消息"), to: session)
+            sendEncodable(ErrorMessage(code: "invalid_message", message: HostNotice.invalidMessage.rawValue), to: session)
             return
         }
 
@@ -2238,7 +2241,7 @@ public final class RemoteEngine: ObservableObject {
         case .promptInject(let promptText, let submit, let deleteCount):
             if !isMockMode && !AXIsProcessTrusted() {
                 sendEncodable(
-                    ErrorMessage(code: "permission_denied", message: "需要开启辅助功能权限以注入键盘和文本"),
+                    ErrorMessage(code: "permission_denied", message: HostNotice.keyboardPermission.rawValue),
                     to: session
                 )
                 sendEncodable(PromptAckMessage(ok: false, length: promptText.count, submitted: false), to: session)
@@ -2262,7 +2265,7 @@ public final class RemoteEngine: ObservableObject {
         case .typePassword(let password, let submit):
             if !isMockMode && !AXIsProcessTrusted() {
                 sendEncodable(
-                    ErrorMessage(code: "permission_denied", message: "需要开启辅助功能权限以直接输入密码"),
+                    ErrorMessage(code: "permission_denied", message: HostNotice.passwordPermission.rawValue),
                     to: session
                 )
                 return
@@ -2282,7 +2285,7 @@ public final class RemoteEngine: ObservableObject {
                     }
                 } catch {
                     self.sendEncodable(
-                        ErrorMessage(code: "target_not_found", message: "目标不存在或已关闭"),
+                        ErrorMessage(code: "target_not_found", message: HostNotice.targetNotFound.rawValue),
                         to: session
                     )
                 }
@@ -2338,7 +2341,7 @@ public final class RemoteEngine: ObservableObject {
             } catch let err as FileDropReceiver.FileDropError {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: err.userMessage), to: session)
             } catch {
-                sendEncodable(FileDropResultMessage(id: id, ok: false, message: error.localizedDescription), to: session)
+                sendEncodable(FileDropResultMessage(id: id, ok: false, message: HostNotice.saveFailed.rawValue), to: session)
             }
 
         case .fileDropChunk(let id, let index, let dataBase64):
@@ -2347,7 +2350,7 @@ public final class RemoteEngine: ObservableObject {
             } catch let err as FileDropReceiver.FileDropError {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: err.userMessage), to: session)
             } catch {
-                sendEncodable(FileDropResultMessage(id: id, ok: false, message: error.localizedDescription), to: session)
+                sendEncodable(FileDropResultMessage(id: id, ok: false, message: HostNotice.saveFailed.rawValue), to: session)
             }
 
         case .fileDropFinish(let id, let revealInFinder, let sha256):
@@ -2362,7 +2365,7 @@ public final class RemoteEngine: ObservableObject {
             } catch let err as FileDropReceiver.FileDropError {
                 sendEncodable(FileDropResultMessage(id: id, ok: false, message: err.userMessage), to: session)
             } catch {
-                sendEncodable(FileDropResultMessage(id: id, ok: false, message: error.localizedDescription), to: session)
+                sendEncodable(FileDropResultMessage(id: id, ok: false, message: HostNotice.saveFailed.rawValue), to: session)
             }
 
         case .fileFetchRequest(let id):
@@ -2386,7 +2389,7 @@ public final class RemoteEngine: ObservableObject {
                 ActionResultMessage(
                     name: name,
                     ok: ok,
-                    message: ok ? "" : "唤醒请求失败",
+                    message: ok ? "" : HostNotice.wakeFailed.rawValue,
                     keepAwake: isSleepPreventionActive
                 ),
                 to: session
@@ -2444,7 +2447,7 @@ public final class RemoteEngine: ObservableObject {
         case "spaceLeft":
             guard isMockMode || AXIsProcessTrusted() else {
                 sendEncodable(
-                    ActionResultMessage(name: name, ok: false, message: "请在系统设置中开启辅助功能权限", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: name, ok: false, message: HostNotice.accessibilityPermission.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2458,7 +2461,7 @@ public final class RemoteEngine: ObservableObject {
         case "spaceRight":
             guard isMockMode || AXIsProcessTrusted() else {
                 sendEncodable(
-                    ActionResultMessage(name: name, ok: false, message: "请在系统设置中开启辅助功能权限", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: name, ok: false, message: HostNotice.accessibilityPermission.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2503,7 +2506,7 @@ public final class RemoteEngine: ObservableObject {
         case "zoomIn":
             guard isMockMode || AXIsProcessTrusted() else {
                 sendEncodable(
-                    ActionResultMessage(name: name, ok: false, message: "请在系统设置中开启辅助功能权限", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: name, ok: false, message: HostNotice.accessibilityPermission.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2517,7 +2520,7 @@ public final class RemoteEngine: ObservableObject {
         case "zoomOut":
             guard isMockMode || AXIsProcessTrusted() else {
                 sendEncodable(
-                    ActionResultMessage(name: name, ok: false, message: "请在系统设置中开启辅助功能权限", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: name, ok: false, message: HostNotice.accessibilityPermission.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2531,7 +2534,7 @@ public final class RemoteEngine: ObservableObject {
         case "lockScreen":
             guard isMockMode || AXIsProcessTrusted() else {
                 sendEncodable(
-                    ActionResultMessage(name: name, ok: false, message: "请在系统设置中开启辅助功能权限", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: name, ok: false, message: HostNotice.accessibilityPermission.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2622,7 +2625,7 @@ public final class RemoteEngine: ObservableObject {
                 ActionResultMessage(
                     name: name,
                     ok: false,
-                    message: "不支持的操作：\(name)",
+                    message: HostNotice.unsupportedAction.rawValue + "：\(name)",
                     keepAwake: isSleepPreventionActive
                 ),
                 to: session
@@ -2674,7 +2677,7 @@ public final class RemoteEngine: ObservableObject {
             guard let mock = captureSource as? MockCaptureProvider,
                   let vd = mock.setMockVirtualDisplay(enabled: true, logicalWidth: reqW, logicalHeight: reqH) else {
                 sendEncodable(
-                    ActionResultMessage(name: "setVirtualDisplay", ok: false, message: "无法创建虚拟屏", keepAwake: isSleepPreventionActive),
+                    ActionResultMessage(name: "setVirtualDisplay", ok: false, message: HostNotice.virtualDisplayFailed.rawValue, keepAwake: isSleepPreventionActive),
                     to: session
                 )
                 return
@@ -2748,7 +2751,7 @@ public final class RemoteEngine: ObservableObject {
         guard let result = virtualDisplayManager.enableOrResize(logicalWidth: reqW, logicalHeight: reqH) else {
             // Graceful fallback: keep streaming the normal physical display without interrupting the user.
             sendEncodable(
-                ActionResultMessage(name: "setVirtualDisplay", ok: false, message: "当前系统无法创建虚拟显示器，已保持原显示器", keepAwake: isSleepPreventionActive),
+                ActionResultMessage(name: "setVirtualDisplay", ok: false, message: HostNotice.virtualDisplayUnavailable.rawValue, keepAwake: isSleepPreventionActive),
                 to: session
             )
             return
@@ -2864,7 +2867,7 @@ public final class RemoteEngine: ObservableObject {
             // Graceful fallback: tear down un-capturable virtual display so user keeps their normal display cleanly.
             disableVirtualDisplayIfActive()
             sendEncodable(
-                ActionResultMessage(name: "setVirtualDisplay", ok: false, message: "虚拟显示器注册超时，已回退原显示器", keepAwake: isSleepPreventionActive),
+                ActionResultMessage(name: "setVirtualDisplay", ok: false, message: HostNotice.virtualDisplayTimeout.rawValue, keepAwake: isSleepPreventionActive),
                 to: session
             )
         }
@@ -3063,7 +3066,7 @@ public final class RemoteEngine: ObservableObject {
     private func handleFileFetchRequest(id: String, session: WebSocketClientSession) {
         guard let offered = offeredClipboardFiles[id] else {
             sendEncodable(
-                FileFetchResultMessage(id: id, ok: false, message: "文件已失效，请在 Mac 上重新复制"),
+                FileFetchResultMessage(id: id, ok: false, message: HostNotice.expiredOffer.rawValue),
                 to: session
             )
             return
@@ -3088,14 +3091,14 @@ public final class RemoteEngine: ObservableObject {
                       size > 0,
                       size <= maxBytes else {
                     self?.sendEncodable(
-                        FileFetchResultMessage(id: id, ok: false, message: "文件不可用或超过 50 MB 限制"),
+                        FileFetchResultMessage(id: id, ok: false, message: HostNotice.unavailableFile.rawValue),
                         to: session
                     )
                     return
                 }
                 guard size == offered.totalBytes else {
                     self?.sendEncodable(
-                        FileFetchResultMessage(id: id, ok: false, message: "文件在复制后发生变化，请在 Mac 上重新复制"),
+                        FileFetchResultMessage(id: id, ok: false, message: HostNotice.changedAfterCopy.rawValue),
                         to: session
                     )
                     return
@@ -3118,7 +3121,7 @@ public final class RemoteEngine: ObservableObject {
                         guard !Task.isCancelled else { return }
                         if waitedMs >= 15_000 {
                             self.sendEncodable(
-                                FileFetchResultMessage(id: id, ok: false, message: "网络拥塞导致文件发送超时，请重试"),
+                                FileFetchResultMessage(id: id, ok: false, message: HostNotice.sendTimeout.rawValue),
                                 to: session
                             )
                             return
@@ -3150,7 +3153,7 @@ public final class RemoteEngine: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 guard sentBytes == size && index == totalChunks else {
                     self.sendEncodable(
-                        FileFetchResultMessage(id: id, ok: false, message: "文件在传输过程中发生变化，请重试"),
+                        FileFetchResultMessage(id: id, ok: false, message: HostNotice.changedDuringTransfer.rawValue),
                         to: session
                     )
                     return
@@ -3160,7 +3163,7 @@ public final class RemoteEngine: ObservableObject {
             } catch {
                 guard !Task.isCancelled, let self else { return }
                 self.sendEncodable(
-                    FileFetchResultMessage(id: id, ok: false, message: error.localizedDescription),
+                    FileFetchResultMessage(id: id, ok: false, message: HostNotice.readFailed.rawValue),
                     to: session
                 )
             }

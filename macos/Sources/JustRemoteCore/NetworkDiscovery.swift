@@ -9,10 +9,10 @@ public enum ClientTransport: String, Sendable, Codable, Equatable {
 
     public var displayLabel: String {
         switch self {
-        case .lan: return "局域网"
+        case .lan: return HostLanguage.text("局域网", "LAN")
         case .tailscale: return "Tailscale"
-        case .loopback: return "本机"
-        case .unknown: return "未知"
+        case .loopback: return HostLanguage.text("本机", "Local")
+        case .unknown: return HostLanguage.text("未知", "Unknown")
         }
     }
 }

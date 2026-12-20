@@ -21,14 +21,7 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 
     var isChinese: Bool {
-        switch self {
-        case .zhHans:
-            return true
-        case .en:
-            return false
-        case .system:
-            return Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
-        }
+        HostLanguage.isChinese(storedLanguage: rawValue)
     }
 
     func t(_ zh: String, _ en: String) -> String {
@@ -73,21 +66,7 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 
     func displayName(_ display: DisplayInfo) -> String {
-        if display.name.contains("JustRemote") || display.name.contains("轻远控") {
-            return t("虚拟显示器", "Virtual Display")
-        }
-        guard !isChinese else { return display.name }
-        if display.name == "内建显示器" {
-            return "Built-in Display"
-        }
-        if display.name.hasPrefix("外接显示器 · ") {
-            let suffix = display.name.dropFirst("外接显示器 · ".count)
-            return "External · \(suffix)"
-        }
-        if display.name.hasPrefix("外接显示器") {
-            return display.name.replacingOccurrences(of: "外接显示器", with: "External Display")
-        }
-        return display.name
+        HostNotice.displayName(display.name, isChinese: isChinese)
     }
 
     func activeTargetLabel(

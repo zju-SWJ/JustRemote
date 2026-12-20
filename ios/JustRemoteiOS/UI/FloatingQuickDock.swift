@@ -798,7 +798,7 @@ private enum CapsuleShortcutFormatter {
             let result = combo + glyph
             if !result.isEmpty { return result }
         }
-        return String(item.title.prefix(4))
+        return String(item.localizedTitle(in: preferences.language).prefix(4))
     }
 }
 

@@ -157,7 +157,7 @@ struct MenuBarView: View {
                         .foregroundStyle(.orange)
                         .accessibilityHidden(true)
 
-                    Text(verbatim: error)
+                    Text(verbatim: HostNotice.localized(error, isChinese: lang.isChinese))
                         .font(.caption)
                         .foregroundStyle(.red)
                         .lineLimit(2)

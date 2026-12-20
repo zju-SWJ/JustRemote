@@ -22,15 +22,16 @@ public final class FileDropReceiver: @unchecked Sendable {
 
         public var userMessage: String {
             switch self {
-            case .invalidTransferID: return "无效的传输标识"
-            case .tooManyTransfers: return "并发文件传输过多，请稍后再试"
-            case .fileTooLarge: return "文件超过 50 MB 上限"
-            case .transferNotFound: return "文件传输不存在或已取消"
-            case .invalidChunkIndex: return "文件分片顺序无效"
-            case .invalidBase64: return "文件数据解码失败"
-            case .emptyFile: return "文件内容为空"
-            case .integrityMismatch: return "文件传输不完整或校验失败，请重试"
-            case .ioFailed(let detail): return "保存文件失败：\(detail)"
+            case .invalidTransferID: return HostNotice.invalidTransferID.rawValue
+            case .tooManyTransfers: return HostNotice.tooManyTransfers.rawValue
+            case .fileTooLarge: return HostNotice.fileTooLarge.rawValue
+            case .transferNotFound: return HostNotice.transferNotFound.rawValue
+            case .invalidChunkIndex: return HostNotice.invalidChunkIndex.rawValue
+            case .invalidBase64: return HostNotice.invalidBase64.rawValue
+            case .emptyFile: return HostNotice.emptyFile.rawValue
+            case .integrityMismatch: return HostNotice.integrityMismatch.rawValue
+            case .ioFailed(let detail):
+                return detail == HostNotice.temporaryFile.rawValue ? detail : HostNotice.saveFailed.rawValue
             }
         }
     }
@@ -150,7 +151,7 @@ public final class FileDropReceiver: @unchecked Sendable {
             .appendingPathComponent("JustRemote-drop-\(UUID().uuidString).tmp", isDirectory: false)
 
         guard FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw FileDropError.ioFailed("无法创建临时文件")
+            throw FileDropError.ioFailed(HostNotice.temporaryFile.rawValue)
         }
 
         let handle: FileHandle

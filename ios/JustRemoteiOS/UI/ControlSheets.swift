@@ -87,7 +87,7 @@ struct ControlCenterSheet: View {
                             .frame(width: 24)
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: display.name)
+                            Text(verbatim: HostNotice.displayName(display.name, isChinese: lang.isChinese))
                                 .font(.body)
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)

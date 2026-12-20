@@ -6,6 +6,10 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		AE250F01937A9BB276F9004D /* HostNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000040000000000000001 /* HostNotice.swift */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		A10000010000000000000001 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -20,6 +24,7 @@
 		A30000010000000000000001 /* JustRemoteiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JustRemoteiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30000020000000000000001 /* JustRemoteiOSTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = JustRemoteiOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30000030000000000000001 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
+		A30000040000000000000001 /* HostNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../macos/Sources/JustRemoteCore/HostNotice.swift; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -70,6 +75,7 @@
 			isa = PBXGroup;
 			children = (
 				A30000030000000000000001 /* Config.xcconfig */,
+				A30000040000000000000001 /* HostNotice.swift */,
 				A50000010000000000000001 /* JustRemoteiOS */,
 				A50000020000000000000001 /* JustRemoteiOSTests */,
 				A70000020000000000000001 /* Products */,
@@ -195,6 +201,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AE250F01937A9BB276F9004D /* HostNotice.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

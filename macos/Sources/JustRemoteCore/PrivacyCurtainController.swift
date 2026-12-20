@@ -198,14 +198,7 @@ public final class PrivacyCurtainController {
         storedLanguage: String? = UserDefaults.standard.string(forKey: "JustRemote.appLanguage"),
         preferredLanguages: [String] = Locale.preferredLanguages
     ) -> Bool {
-        switch storedLanguage {
-        case "zh-Hans":
-            return true
-        case "en":
-            return false
-        default:
-            return preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
-        }
+        HostLanguage.isChinese(storedLanguage: storedLanguage, preferredLanguages: preferredLanguages)
     }
 
     /// Renders an offscreen 2× Retina PNG preview of the OLED Privacy Curtain (for visual QA without locking real monitors).

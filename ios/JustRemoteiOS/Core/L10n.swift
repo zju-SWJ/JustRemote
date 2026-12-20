@@ -46,6 +46,21 @@ public enum L10n {
         currentLanguage.isChinese
     }
 
+    static func hostMessage(_ message: String, language: AppLanguage? = nil) -> String {
+        HostNotice.localized(message, isChinese: (language ?? currentLanguage).isChinese)
+    }
+
+    static func serverError(_ error: ServerErrorMessage, language: AppLanguage? = nil) -> String {
+        switch error.code {
+        case "unauthorized":
+            return tr("配对令牌已失效，请重新扫描 Mac 二维码", "Pairing expired. Scan the QR code on your Mac again.", language: language)
+        case "rate_limited":
+            return tr("验证失败过多，请稍后重试", "Too many failed attempts. Try again later.", language: language)
+        default:
+            return hostMessage(error.message, language: language)
+        }
+    }
+
     public static func tr(_ zh: String, _ en: String, language: AppLanguage? = nil) -> String {
         (language ?? currentLanguage).isChinese ? zh : en
     }

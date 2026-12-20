@@ -1278,7 +1278,7 @@ public final class RemoteClient: ObservableObject {
             baseURL: candidate.baseURL,
             transportHint: candidate.transport.wireTransportHint
         ) else {
-            handleConnectionFailure(reason: "WebSocket 地址格式错误", nonce: nonce)
+            handleConnectionFailure(reason: L10n.tr("WebSocket 地址格式错误", "Invalid WebSocket address."), nonce: nonce)
             return
         }
 
@@ -1463,14 +1463,14 @@ public final class RemoteClient: ObservableObject {
                     } catch {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.sessionNonce == nonce else { return }
-                            self.handleConnectionFailure(reason: "端到端加密校验失败，连接已重置", nonce: nonce)
+                            self.handleConnectionFailure(reason: L10n.tr("端到端加密校验失败，连接已重置", "Couldn’t verify the encrypted message. The connection was reset."), nonce: nonce)
                         }
                     }
                 } else if opcode == .text {
                     // Reject unencrypted plaintext frames once E2EE is established.
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.sessionNonce == nonce else { return }
-                        self.handleConnectionFailure(reason: "检测到未加密报文，已中断连接", nonce: nonce)
+                        self.handleConnectionFailure(reason: L10n.tr("检测到未加密报文，已中断连接", "Disconnected after receiving an unencrypted message."), nonce: nonce)
                     }
                 } else {
                     self.receiveNextNWMessage(connection: connection, nonce: nonce)
@@ -1485,7 +1485,7 @@ public final class RemoteClient: ObservableObject {
                 if opcode == .text, let text = String(data: payload, encoding: .utf8) {
                     self.handleHandshakeTextMessage(text, nonce: nonce)
                 } else if opcode == .binary {
-                    self.handleConnectionFailure(reason: "握手阶段收到非法二进制数据", nonce: nonce)
+                    self.handleConnectionFailure(reason: L10n.tr("握手阶段收到非法二进制数据", "Received invalid data while establishing the connection."), nonce: nonce)
                     return
                 }
                 if self.sessionNonce == nonce {
@@ -1524,13 +1524,13 @@ public final class RemoteClient: ObservableObject {
                 sendPlaintextHandshake(result.responseMessage)
             } catch {
                 shouldMaintainConnection = false
-                handleConnectionFailure(reason: "端到端加密握手初始化失败", nonce: nonce)
+                handleConnectionFailure(reason: L10n.tr("端到端加密握手初始化失败", "Couldn’t start an encrypted connection."), nonce: nonce)
             }
 
         case .authOk(let ok):
             guard let pending = pendingE2EESession else {
                 shouldMaintainConnection = false
-                handleConnectionFailure(reason: "无效的加密握手状态", nonce: nonce)
+                handleConnectionFailure(reason: L10n.tr("无效的加密握手状态", "Unexpected state during encrypted connection setup."), nonce: nonce)
                 return
             }
             do {
@@ -1558,20 +1558,21 @@ public final class RemoteClient: ObservableObject {
                 sendViewport(lastSentViewport)
             } catch {
                 shouldMaintainConnection = false
-                handleConnectionFailure(reason: "服务端身份校验失败，请重新配对", nonce: nonce)
+                handleConnectionFailure(reason: L10n.tr("服务端身份校验失败，请重新配对", "Couldn’t verify your Mac. Pair it again."), nonce: nonce)
             }
 
         case .error(let err):
-            showToast(.error, err.message)
+            let message = L10n.serverError(err)
+            showToast(.error, message)
             if err.code == "unauthorized" || err.code == "rate_limited" {
                 shouldMaintainConnection = false
-                connectionState = .failed(err.message)
+                connectionState = .failed(message)
                 tearDownSocket(clearState: false)
             }
 
         default:
             shouldMaintainConnection = false
-            handleConnectionFailure(reason: "服务端未启用 v1.3 端到端加密协议", nonce: nonce)
+            handleConnectionFailure(reason: L10n.tr("服务端未启用 v1.3 端到端加密协议", "Your Mac doesn’t support the v1.3 encrypted connection. Update JustRemote on your Mac."), nonce: nonce)
         }
     }
 
@@ -1717,7 +1718,7 @@ public final class RemoteClient: ObservableObject {
                     expectedDisplayAspectRatio = nil
                     finishDisplayAdaptationImmediately()
                 }
-                showToast(.warning, res.message)
+                showToast(.warning, L10n.hostMessage(res.message))
             }
 
         case .privacyState(let state):
@@ -1735,7 +1736,7 @@ public final class RemoteClient: ObservableObject {
                 showToast(.success, L10n.tr("已传至 Mac 下载文件夹：\(name)", "Saved to Mac Downloads: \(name)"))
                 HapticFeedback.trigger(.success)
             } else {
-                showToast(.warning, res.message.isEmpty ? L10n.tr("文件传输失败", "File transfer failed") : res.message)
+                showToast(.warning, res.message.isEmpty ? L10n.tr("文件传输失败", "File transfer failed") : L10n.hostMessage(res.message))
             }
 
         case .clipboardFileOffer(let offer):
@@ -1748,10 +1749,11 @@ public final class RemoteClient: ObservableObject {
             handleIncomingFileResult(result)
 
         case .error(let err):
-            showToast(.error, err.message)
+            let message = L10n.serverError(err)
+            showToast(.error, message)
             if err.code == "unauthorized" {
                 shouldMaintainConnection = false
-                connectionState = .failed("配对令牌已失效，请重新扫描 Mac 二维码")
+                connectionState = .failed(message)
                 tearDownSocket(clearState: false)
             }
 
@@ -2466,7 +2468,7 @@ public final class RemoteClient: ObservableObject {
         guard result.ok else {
             transfer.cleanupFiles()
             HapticFeedback.trigger(.warning)
-            showToast(.warning, result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : result.message)
+            showToast(.warning, result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : L10n.hostMessage(result.message))
             return
         }
 
