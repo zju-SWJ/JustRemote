@@ -53,7 +53,9 @@ struct UnifiedFloatingPill: View {
     }
 
     private var collapsedVisualLength: CGFloat {
-        max(CGFloat(collapsedSlotCount) * 42, 44)
+        let count = collapsedSlotCount
+        let dividerOverhead = CGFloat(max(count - 1, 0)) * 0.5
+        return max(CGFloat(count) * 42 + dividerOverhead, 44)
     }
 
     private var naturalExpandedLength: CGFloat {
@@ -140,8 +142,8 @@ struct UnifiedFloatingPill: View {
         }
     }
 
-    /// Sleek `34pt`-wide Liquid Glass edge capsule rendering `collapsedItems` (0–3 user-ordered items) + fixed expand anchor (`● <`),
-    /// backed by generous `44×42pt` Apple HIG tap targets and strict `4pt` physical edge flush.
+    /// Sleek `38pt`-thick Liquid Glass edge capsule rendering `collapsedItems` (0–3 user-ordered items) + fixed expand anchor (`● <`).
+    /// Applies `.adaptiveGlass` directly on the stack container so icons render INSIDE the iOS 26/27 Liquid Glass content layer with full crisp contrast.
     private var tuckedEdgeSliver: some View {
         let isVertical = (anchor != .top)
         let visualLen = collapsedVisualLength
@@ -164,8 +166,8 @@ struct UnifiedFloatingPill: View {
                             .fill(statusDotColor)
                             .frame(width: 6.5, height: 6.5)
                         Image(systemName: chevronName)
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.72))
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.primary.opacity(0.82))
                     }
                 } else {
                     HStack(spacing: 4) {
@@ -173,50 +175,45 @@ struct UnifiedFloatingPill: View {
                             .fill(statusDotColor)
                             .frame(width: 6.5, height: 6.5)
                         Image(systemName: chevronName)
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(.primary.opacity(0.72))
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.primary.opacity(0.82))
                     }
                 }
             }
-            .frame(width: isVertical ? 44 : 42, height: isVertical ? 42 : 44)
+            .frame(width: isVertical ? 38 : 42, height: isVertical ? 42 : 38)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(L10n.tr("展开控制条", "Show Controls", language: lang))
         .contextMenu { capsuleContextMenu }
 
-        return ZStack {
-            Capsule()
-                .fill(.clear)
-                .frame(width: isVertical ? 34 : visualLen, height: isVertical ? visualLen : 34)
-                .adaptiveGlass(in: Capsule(), interactive: true)
-                .modifier(LegacyEdgeTabChrome(isDark: colorScheme == .dark))
-                .allowsHitTesting(false)
-
+        return Group {
             if isVertical {
                 VStack(spacing: 0) {
                     ForEach(layout.collapsedItems) { action in
                         capsuleActionButton(action, compact: true, isVertical: true)
                         Rectangle()
-                            .fill(Color.primary.opacity(0.14))
-                            .frame(width: 16, height: 0.5)
+                            .fill(Color.primary.opacity(0.16))
+                            .frame(width: 18, height: 0.5)
                     }
                     expandButton
                 }
-                .frame(width: 44, height: visualLen)
+                .frame(width: 38, height: visualLen)
             } else {
                 HStack(spacing: 0) {
                     ForEach(layout.collapsedItems) { action in
                         capsuleActionButton(action, compact: true, isVertical: false)
                         Rectangle()
-                            .fill(Color.primary.opacity(0.14))
-                            .frame(width: 0.5, height: 16)
+                            .fill(Color.primary.opacity(0.16))
+                            .frame(width: 0.5, height: 18)
                     }
                     expandButton
                 }
-                .frame(width: visualLen, height: 44)
+                .frame(width: visualLen, height: 38)
             }
         }
+        .adaptiveGlass(in: Capsule(), interactive: true)
+        .modifier(LegacyEdgeTabChrome(isDark: colorScheme == .dark))
     }
 
     private func expandedLength(for containerSize: CGSize) -> CGFloat {
@@ -324,8 +321,8 @@ struct UnifiedFloatingPill: View {
 
     @ViewBuilder
     private func capsuleActionButton(_ action: CapsuleActionID, compact: Bool, isVertical: Bool) -> some View {
-        let hitW: CGFloat = compact ? (isVertical ? 44 : 42) : 44
-        let hitH: CGFloat = compact ? (isVertical ? 42 : 44) : 44
+        let hitW: CGFloat = compact ? (isVertical ? 38 : 42) : 44
+        let hitH: CGFloat = compact ? (isVertical ? 42 : 38) : 44
         let title = action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
 
         if case .paste = action {
@@ -359,7 +356,7 @@ struct UnifiedFloatingPill: View {
 
     @ViewBuilder
     private func actionIconContent(for action: CapsuleActionID, compact: Bool) -> some View {
-        let iconSize: CGFloat = compact ? 14.5 : 17.5
+        let iconSize: CGFloat = compact ? 15.5 : 17.5
 
         switch action {
         case .voice:
@@ -377,7 +374,7 @@ struct UnifiedFloatingPill: View {
 
         case .audio:
             Image(systemName: action.systemImage(isActive: !client.isAudioMuted))
-                .font(.system(size: compact ? 14 : 17, weight: .semibold))
+                .font(.system(size: compact ? 15 : 17, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(client.isAudioMuted ? Color.red.opacity(0.85) : Color.primary)
 
@@ -578,7 +575,7 @@ struct UnifiedFloatingPill: View {
                 return CGPoint(x: x, y: topPad + 28)
             }
         } else {
-            let halfW: CGFloat = 17
+            let halfW: CGFloat = 19
             switch anchor {
             case .trailing:
                 let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
@@ -588,7 +585,7 @@ struct UnifiedFloatingPill: View {
                 return CGPoint(x: leadingPad + halfW, y: y)
             case .top:
                 let x = clampedX(size.width * clampedRatio, in: size.width, safeArea: safeArea)
-                return CGPoint(x: x, y: topPad + 17)
+                return CGPoint(x: x, y: topPad + 19)
             }
         }
     }
@@ -599,7 +596,7 @@ struct UnifiedFloatingPill: View {
         let maxExpandedW = max(min(width * 0.78, width - 20), 120)
         let desiredHalfW: CGFloat = isExpanded
             ? (anchor == .top ? min(naturalExpandedLength, maxExpandedW) * 0.5 : 24)
-            : (anchor == .top ? collapsedVisualLength * 0.5 : 17)
+            : (anchor == .top ? collapsedVisualLength * 0.5 : 19)
         let minX = min(leadingPad + desiredHalfW, width * 0.5)
         let maxX = max(width - trailingPad - desiredHalfW, width * 0.5)
         return min(max(x, minX), maxX)
@@ -610,7 +607,7 @@ struct UnifiedFloatingPill: View {
         let maxExpandedH = max(min(height * 0.78, height - 20), 88)
         let desiredHalfH: CGFloat = isExpanded
             ? (anchor == .top ? 24 : min(naturalExpandedLength, maxExpandedH) * 0.5)
-            : (anchor == .top ? 17 : collapsedVisualLength * 0.5)
+            : (anchor == .top ? 19 : collapsedVisualLength * 0.5)
         let minY = min(topPad + desiredHalfH, height * 0.5)
         let maxY = max(height - desiredHalfH - 4, height * 0.5)
         return min(max(y, minY), maxY)
