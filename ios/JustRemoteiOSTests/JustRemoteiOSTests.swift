@@ -899,6 +899,29 @@ final class JustRemoteiOSTests: XCTestCase {
     }
 
     @MainActor
+    func testVoiceDictationEngineLocaleSanitizationAndLifecycle() {
+        // Locale mapping matches AppLanguage cleanly
+        XCTAssertEqual(VoiceDictationEngine.locale(for: .zhHans).identifier, "zh-CN")
+        XCTAssertEqual(VoiceDictationEngine.locale(for: .en).identifier, "en-US")
+
+        // Transcript sanitization trims surrounding whitespace/newlines while preserving internal punctuation
+        XCTAssertEqual(VoiceDictationEngine.sanitizeTranscript("  帮我把今天的会议纪要发给团队。 \n"), "帮我把今天的会议纪要发给团队。")
+        XCTAssertEqual(VoiceDictationEngine.sanitizeTranscript("   \n\t "), "")
+
+        // Idle stopAndCommit() / cancel() remain safe no-ops without spurious audio session restore
+        let engine = VoiceDictationEngine()
+        var restoreCount = 0
+        engine.onAudioSessionNeedsRestore = { restoreCount += 1 }
+        XCTAssertFalse(engine.isListening)
+        XCTAssertEqual(engine.audioLevel, 0)
+        XCTAssertEqual(engine.stopAndCommit(), "")
+        engine.cancel()
+        XCTAssertFalse(engine.isListening)
+        XCTAssertEqual(engine.liveTranscript, "")
+        XCTAssertEqual(restoreCount, 0)
+    }
+
+    @MainActor
     func testPrivacyStateLocalOverrideAlertAndLegacyQuickDockMigration() throws {
         // 1. Decode S2C privacyState with reason = localOverride -> sets privacyOverrideAlert = true
         let overrideJSON = #"{"type":"privacyState","enabled":false,"reason":"localOverride"}"#

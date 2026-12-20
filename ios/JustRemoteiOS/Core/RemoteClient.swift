@@ -407,6 +407,17 @@ public final class RemoteClient: ObservableObject {
         }
     }
 
+    /// Restores `.playback` (`.moviePlayback`) audio session & Mac audio engine cleanly
+    /// immediately after keyboard-free `VoiceDictationEngine` finishes recording.
+    public func restoreAudioAfterDictation() {
+        guard shouldMaintainConnection else { return }
+        preparePiPAudioSession()
+        if connectionState.isConnected && audioEnabled {
+            audioPlayer.setMuted(isAudioMuted)
+            audioPlayer.start()
+        }
+    }
+
     public func disconnect() {
         isManualDisconnect = true
         shouldMaintainConnection = false

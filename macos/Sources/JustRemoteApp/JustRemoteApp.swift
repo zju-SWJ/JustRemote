@@ -429,29 +429,24 @@ final class JustRemoteStatusBarController: NSObject, NSApplicationDelegate, NSPo
         guard let button = statusItem?.button else { return }
 
         let lang = AppLanguage.current
-        let titleText: String
         let accessibilityValue: String
         let iconAlpha: CGFloat
         let showPermissionWarning: Bool
 
         if !engine.isRunning {
-            titleText = ""
             accessibilityValue = lang.statusSummary(isRunning: false, isPaused: engine.isPaused, clientCount: 0)
             iconAlpha = 0.42
             showPermissionWarning = false
         } else if !engine.isMockMode && !engine.permissions.allGranted {
-            titleText = ""
             accessibilityValue = lang.t("需要系统权限", "Permissions Required")
             iconAlpha = 1.0
             showPermissionWarning = true
-        } else if !engine.connectedClients.isEmpty {
-            titleText = " \(engine.connectedClients.count)"
-            accessibilityValue = lang.statusSummary(isRunning: true, isPaused: false, clientCount: engine.connectedClients.count)
-            iconAlpha = 1.0
-            showPermissionWarning = false
         } else {
-            titleText = ""
-            accessibilityValue = lang.statusSummary(isRunning: true, isPaused: false, clientCount: 0)
+            accessibilityValue = lang.statusSummary(
+                isRunning: true,
+                isPaused: false,
+                clientCount: engine.connectedClients.count
+            )
             iconAlpha = 1.0
             showPermissionWarning = false
         }
@@ -481,11 +476,9 @@ final class JustRemoteStatusBarController: NSObject, NSApplicationDelegate, NSPo
             let attr = NSMutableAttributedString(string: " ")
             attr.append(NSAttributedString(attachment: attachment))
             button.attributedTitle = attr
-        } else if titleText.isEmpty {
-            button.title = ""
         } else {
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            button.attributedTitle = NSAttributedString(string: titleText, attributes: [.font: font])
+            // Pure separated two-wing icon only — never clutter the Menu Bar with a client count.
+            button.title = ""
         }
         button.setAccessibilityLabel(lang.brandName)
         button.setAccessibilityValue(accessibilityValue)

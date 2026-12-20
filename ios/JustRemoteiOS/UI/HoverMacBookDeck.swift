@@ -7,7 +7,9 @@ import UIKit
 struct HoverMacBookDeck: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
+    var isVoiceListening: Bool = false
     let onOpenNativeKeyboard: () -> Void
+    let onToggleVoiceDictation: () -> Void
     let onToggleTelemetryHUD: () -> Void
     let onOpenControlSheet: () -> Void
 
@@ -97,7 +99,7 @@ struct HoverMacBookDeck: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.tr("连接状态与性能详情", "Connection & Performance", language: lang))
 
-                // Native iOS keyboard / IME / dictation trigger
+                // Native iOS keyboard / IME trigger
                 Button {
                     HapticFeedback.light()
                     onOpenNativeKeyboard()
@@ -119,6 +121,29 @@ struct HoverMacBookDeck: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+
+                // Keyboard-free direct Voice-to-Text trigger
+                Button {
+                    onToggleVoiceDictation()
+                } label: {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isVoiceListening ? Color.red : Color.secondary)
+                        .symbolEffect(.pulse, isActive: isVoiceListening)
+                        .frame(width: 34, height: 24)
+                        .background(
+                            isVoiceListening
+                                ? Color.red.opacity(0.16)
+                                : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)),
+                            in: Capsule()
+                        )
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isVoiceListening
+                                    ? L10n.tr("完成语音输入并发送", "Finish Voice Input & Send", language: lang)
+                                    : L10n.tr("语音转文字", "Voice to Text", language: lang))
 
                 Spacer()
 

@@ -15,6 +15,8 @@ struct UnifiedFloatingPill: View {
     @Binding var showingTelemetryHUD: Bool
     let canvasTouchSignal: Int
     var keyboardHeight: CGFloat = 0
+    var isVoiceListening: Bool = false
+    let onToggleVoiceDictation: () -> Void
     let onOpenControlSheet: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -130,9 +132,10 @@ struct UnifiedFloatingPill: View {
         }
     }
 
-    /// Crisp, 1-tap-instant Liquid Glass edge tab (`32×68pt` vertical / `68×32pt` top, `4pt` outer edge inset):
-    /// - Primary zone (`⌨️`): single tap immediately toggles native iOS keyboard (zero extra expansion step!).
-    /// - Secondary zone (live status dot + inward chevron) OR short inward swipe (`> 12pt`): springs open the full `48pt` pill!
+    /// Crisp, 3-zone 1-tap Liquid Glass edge tab (`34×98pt` vertical / `98×34pt` top, `4pt` outer edge inset):
+    /// - Zone 1 (`🎤`): 1-tap keyboard-free Voice-to-Text (zero Mac screen shrink!).
+    /// - Zone 2 (`⌨️`): 1-tap native iOS keyboard toggle.
+    /// - Zone 3 (`● <`) OR short inward flick: springs open the full `48pt` tool pill!
     private var tuckedEdgeSliver: some View {
         let isVertical = (anchor != .top)
         let chevronName: String = {
@@ -143,15 +146,31 @@ struct UnifiedFloatingPill: View {
             }
         }()
 
+        let voiceButton = Button {
+            onToggleVoiceDictation()
+        } label: {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(isVoiceListening ? Color.red : Color.primary)
+                .symbolEffect(.pulse, isActive: isVoiceListening)
+                .frame(width: isVertical ? 34 : 34, height: isVertical ? 34 : 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isVoiceListening
+                            ? L10n.tr("完成语音输入并发送", "Finish Voice Input & Send", language: lang)
+                            : L10n.tr("语音转文字", "Voice to Text", language: lang))
+
         let keyboardButton = Button {
             HapticFeedback.light()
             isNativeKeyboardActive.toggle()
         } label: {
             Image(systemName: isNativeKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard")
-                .font(.system(size: 14.5, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(isNativeKeyboardActive ? Color.accentColor : Color.primary)
-                .frame(width: isVertical ? 32 : 38, height: isVertical ? 38 : 32)
+                .frame(width: isVertical ? 34 : 33, height: isVertical ? 33 : 34)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -184,7 +203,7 @@ struct UnifiedFloatingPill: View {
                     }
                 }
             }
-            .frame(width: isVertical ? 32 : 29, height: isVertical ? 29 : 32)
+            .frame(width: isVertical ? 34 : 30, height: isVertical ? 30 : 34)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -193,22 +212,30 @@ struct UnifiedFloatingPill: View {
         return Group {
             if isVertical {
                 VStack(spacing: 0) {
+                    voiceButton
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(width: 16, height: 0.5)
                     keyboardButton
                     Rectangle()
                         .fill(Color.primary.opacity(0.14))
                         .frame(width: 16, height: 0.5)
                     expandButton
                 }
-                .frame(width: 32, height: 68)
+                .frame(width: 34, height: 98)
             } else {
                 HStack(spacing: 0) {
+                    voiceButton
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(width: 0.5, height: 16)
                     keyboardButton
                     Rectangle()
                         .fill(Color.primary.opacity(0.14))
                         .frame(width: 0.5, height: 16)
                     expandButton
                 }
-                .frame(width: 68, height: 32)
+                .frame(width: 98, height: 34)
             }
         }
         .adaptiveGlass(in: Capsule(), interactive: true)
@@ -518,8 +545,8 @@ struct UnifiedFloatingPill: View {
                 return CGPoint(x: x, y: topPad + 28)
             }
         } else {
-            // Crisp 32×68pt / 68×32pt 1-tap-keyboard Liquid Glass edge tab (strict 4pt physical edge inset!)
-            let halfW: CGFloat = 16
+            // Crisp 34×98pt / 98×34pt 3-zone Liquid Glass edge tab (strict 4pt physical edge inset!)
+            let halfW: CGFloat = 17
             switch anchor {
             case .trailing:
                 let y = clampedY(size.height * clampedRatio, in: size.height, safeArea: safeArea)
@@ -529,7 +556,7 @@ struct UnifiedFloatingPill: View {
                 return CGPoint(x: leadingPad + halfW, y: y)
             case .top:
                 let x = clampedX(size.width * clampedRatio, in: size.width, safeArea: safeArea)
-                return CGPoint(x: x, y: topPad + 16)
+                return CGPoint(x: x, y: topPad + 17)
             }
         }
     }
@@ -540,7 +567,7 @@ struct UnifiedFloatingPill: View {
         let maxExpandedW = max(min(width * 0.78, width - 20), 120)
         let desiredHalfW: CGFloat = isExpanded
             ? (anchor == .top ? min(naturalExpandedLength, maxExpandedW) * 0.5 : 24)
-            : (anchor == .top ? 34 : 16)
+            : (anchor == .top ? 49 : 17)
         let minX = min(leadingPad + desiredHalfW, width * 0.5)
         let maxX = max(width - trailingPad - desiredHalfW, width * 0.5)
         return min(max(x, minX), maxX)
@@ -551,7 +578,7 @@ struct UnifiedFloatingPill: View {
         let maxExpandedH = max(min(height * 0.78, height - 20), 88)
         let desiredHalfH: CGFloat = isExpanded
             ? (anchor == .top ? 24 : min(naturalExpandedLength, maxExpandedH) * 0.5)
-            : (anchor == .top ? 16 : 34)
+            : (anchor == .top ? 17 : 49)
         let minY = min(topPad + desiredHalfH, height * 0.5)
         let maxY = max(height - desiredHalfH - 4, height * 0.5)
         return min(max(y, minY), maxY)

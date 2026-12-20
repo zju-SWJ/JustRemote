@@ -5,6 +5,7 @@ struct SessionView: View {
     @ObservedObject var hostStore: HostStore
 
     @StateObject private var zoomController = RemoteCanvasZoomController()
+    @StateObject private var voiceDictation = VoiceDictationEngine()
     @State private var hardwarePartiallyOpen = false
     @State private var isNativeKeyboardActive = false
     @State private var keyboardHeight: CGFloat = 0
@@ -14,6 +15,8 @@ struct SessionView: View {
     @State private var didApplyDebugLaunchFlags = false
     @State private var virtualDisplayResizeTask: Task<Void, Never>?
     @State private var lastSyncedViewportAspect: Double?
+    @State private var voiceErrorMessage: String?
+    @State private var voiceErrorClearTask: Task<Void, Never>?
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
     private var pillEdgeRaw: String = PillEdgeAnchor.trailing.rawValue
 
@@ -93,12 +96,19 @@ struct SessionView: View {
                     .animation(.easeOut(duration: 0.22), value: client.isAdaptingDisplay)
 
                     if isHoverActive {
-                        // Bottom Half: Authentic MacBook Deck with integrated Status + Text + Keyboard + More in hinge strip
+                        // Bottom Half: Authentic MacBook Deck with integrated Status + Text + Voice + Keyboard + More in hinge strip
                         HoverMacBookDeck(
                             client: client,
                             hostStore: hostStore,
+                            isVoiceListening: voiceDictation.isListening,
                             onOpenNativeKeyboard: {
+                                if voiceDictation.isListening {
+                                    voiceDictation.cancel()
+                                }
                                 isNativeKeyboardActive = true
+                            },
+                            onToggleVoiceDictation: {
+                                toggleVoiceDictation()
                             },
                             onToggleTelemetryHUD: {
                                 showingTelemetryHUD.toggle()
@@ -127,6 +137,10 @@ struct SessionView: View {
                     showingTelemetryHUD: $showingTelemetryHUD,
                     canvasTouchSignal: canvasTouchSignal,
                     keyboardHeight: keyboardHeight,
+                    isVoiceListening: voiceDictation.isListening,
+                    onToggleVoiceDictation: {
+                        toggleVoiceDictation()
+                    },
                     onOpenControlSheet: {
                         showingControlSheet = true
                     }
@@ -142,19 +156,41 @@ struct SessionView: View {
         .background(Color.black)
         .ignoresSafeArea(.keyboard)
         .overlay {
-            // Quiet HUDs, Privacy Override Alert, Observe-Only Pill, Zoom Reset Pill, Gesture Badge & Toasts (isolated overlay)
+            // Quiet HUDs, Privacy Override Alert, Live Voice Bar, Observe-Only Pill, Zoom Reset Pill, Gesture Badge & Toasts
             transientOverlays
-                .allowsHitTesting(client.privacyOverrideAlert || showingTelemetryHUD || zoomController.isZoomed || client.isObserveOnly)
+                .allowsHitTesting(
+                    client.privacyOverrideAlert
+                    || showingTelemetryHUD
+                    || voiceDictation.isListening
+                    || zoomController.isZoomed
+                    || client.isObserveOnly
+                )
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onAppear {
             applyOptionalVerificationFlags()
+            let remoteClient = client
+            voiceDictation.onAudioSessionNeedsRestore = { [weak remoteClient] in
+                remoteClient?.restoreAudioAfterDictation()
+            }
             scheduleAdaptiveVirtualDisplaySync(immediate: true)
         }
         .onChange(of: client.connectionState.isConnected) { _, isConnected in
             if isConnected {
                 scheduleAdaptiveVirtualDisplaySync(immediate: true)
+            } else if voiceDictation.isListening {
+                voiceDictation.cancel()
+            }
+        }
+        .onChange(of: client.isObserveOnly) { _, observing in
+            if observing && voiceDictation.isListening {
+                voiceDictation.cancel()
+            }
+        }
+        .onChange(of: isNativeKeyboardActive) { _, active in
+            if active && voiceDictation.isListening {
+                voiceDictation.cancel()
             }
         }
         .onChange(of: zoomController.viewportSize) { _, _ in
@@ -165,7 +201,16 @@ struct SessionView: View {
         }
         .onDisappear {
             virtualDisplayResizeTask?.cancel()
+            voiceErrorClearTask?.cancel()
+            if voiceDictation.isListening {
+                voiceDictation.cancel()
+            }
             isNativeKeyboardActive = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if voiceDictation.isListening {
+                voiceDictation.cancel()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
@@ -232,8 +277,25 @@ struct SessionView: View {
 
             Spacer()
 
-            // Center-bottom unobtrusive gesture badge, toast, or whisper-quiet one-tap zoom reset pill
-            if let badge = client.activeGestureBadge {
+            // Center-bottom Live Voice Bar (ZERO screen shrink!), gesture badge, toast, file progress, observe-only, or zoom reset
+            if voiceDictation.isListening {
+                liveVoiceBar
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let voiceErr = voiceErrorMessage {
+                HStack(spacing: 7) {
+                    Image(systemName: "mic.slash.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption.weight(.semibold))
+                    Text(voiceErr)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .adaptiveGlass(in: Capsule())
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            } else if let badge = client.activeGestureBadge {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.point.up.left.fill")
                         .font(.caption.weight(.semibold))
@@ -324,6 +386,102 @@ struct SessionView: View {
         .animation(.easeOut(duration: 0.2), value: client.isObserveOnly)
         .animation(.easeOut(duration: 0.2), value: client.fileTransferProgress != nil)
         .animation(.easeOut(duration: 0.2), value: zoomController.isZoomed)
+        .animation(.snappy(duration: 0.22), value: voiceDictation.isListening)
+        .animation(.easeOut(duration: 0.2), value: voiceErrorMessage)
+    }
+
+    // MARK: - Floating Zero-Shrink Live Voice-to-Text Bar
+
+    private var liveVoiceBar: some View {
+        let trimmed = voiceDictation.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let levelScale = 1.0 + CGFloat(min(max(voiceDictation.audioLevel, 0), 1)) * 0.75
+
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Color.red.opacity(0.24))
+                    .frame(width: 14, height: 14)
+                    .scaleEffect(levelScale)
+                    .animation(.easeOut(duration: 0.1), value: voiceDictation.audioLevel)
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 8, height: 8)
+            }
+            .frame(width: 20, height: 20)
+
+            Text(trimmed.isEmpty ? L10n.tr("正在聆听…", "Listening…", language: lang) : trimmed)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(trimmed.isEmpty ? .secondary : .primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: 260, alignment: .leading)
+
+            Button {
+                HapticFeedback.selection()
+                voiceDictation.cancel()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("取消语音输入", "Cancel Voice Input", language: lang))
+
+            Button {
+                commitVoiceDictation()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 24))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(trimmed.isEmpty ? Color.secondary.opacity(0.45) : Color.accentColor)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(trimmed.isEmpty)
+            .accessibilityLabel(L10n.tr("发送语音文字", "Send Voice Text", language: lang))
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .adaptiveGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: true)
+    }
+
+    private func toggleVoiceDictation() {
+        if voiceDictation.isListening {
+            commitVoiceDictation()
+            return
+        }
+        guard client.connectionState.isConnected, !client.isObserveOnly else { return }
+        isNativeKeyboardActive = false
+        voiceErrorMessage = nil
+        HapticFeedback.light()
+        voiceDictation.start(language: lang) { message in
+            showVoiceError(message)
+        }
+    }
+
+    private func commitVoiceDictation() {
+        let text = voiceDictation.stopAndCommit()
+        if !text.isEmpty {
+            HapticFeedback.trigger(.success)
+            client.sendText(text)
+        } else {
+            HapticFeedback.selection()
+        }
+    }
+
+    private func showVoiceError(_ message: String) {
+        voiceErrorMessage = message
+        voiceErrorClearTask?.cancel()
+        voiceErrorClearTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            voiceErrorMessage = nil
+        }
     }
 
     // MARK: - Responsive Mac Local-Override Privacy Alert Banner (1-Row Wide / 2-Row Portrait — Zero Truncation!)
