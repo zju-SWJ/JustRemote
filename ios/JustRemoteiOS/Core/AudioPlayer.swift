@@ -90,63 +90,30 @@ public final class AudioPlayer: @unchecked Sendable {
     private var aacFormat: AVAudioFormat?
     private var pcmFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
-    private var interruptionObserver: NSObjectProtocol?
-    private var routeChangeObserver: NSObjectProtocol?
-    private var configChangeObserver: NSObjectProtocol?
+    private let observerBag = AudioSessionLifecycle.ObserverBag()
 
     /// Tracks in-flight scheduled 21.3ms PCM buffers with generation counter for race-free drop-oldest flush.
     private let scheduledStateLock = OSAllocatedUnfairLock(initialState: (generation: UInt64(0), count: 0))
     private let maxScheduledBuffers = 6
 
     public init() {
-        let session = AVAudioSession.sharedInstance()
-        interruptionObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: session,
-            queue: nil
-        ) { [weak self] notification in
-            guard let userInfo = notification.userInfo,
-                  let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
-                return
+        observerBag.observe(
+            engine: engine,
+            queue: nil,
+            onInterruption: { [weak self] type, options in
+                self?.handleAudioSessionInterruption(type: type, options: options)
+            },
+            onRouteChange: { [weak self] reason in
+                self?.handleAudioRouteChange(reason: reason)
+            },
+            onEngineConfigChange: { [weak self] in
+                self?.handleEngineConfigurationChange()
             }
-            let optionsRaw = (userInfo[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            self?.handleAudioSessionInterruption(type: type, options: options)
-        }
-
-        routeChangeObserver = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: session,
-            queue: nil
-        ) { [weak self] notification in
-            guard let userInfo = notification.userInfo,
-                  let reasonRaw = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
-                return
-            }
-            self?.handleAudioRouteChange(reason: reason)
-        }
-
-        configChangeObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.handleEngineConfigurationChange()
-        }
+        )
     }
 
     deinit {
-        if let observer = interruptionObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = routeChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = configChangeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        observerBag.removeAll()
         // Capture engine/node directly (never `[weak self]` inside `deinit`, which is always nil).
         let capturedEngine = engine
         let capturedNode = playerNode
@@ -162,9 +129,12 @@ public final class AudioPlayer: @unchecked Sendable {
     /// Activates `.playback` (`.moviePlayback`, NO `.mixWithOthers`) so iOS enables automatic
     /// `AVPictureInPictureController` even when audio is muted or Mac audio forwarding is off.
     /// Invokes `completion` strictly after `AVAudioSession.setActive(true)` has completed.
-    public func activatePiPAudioSession(completion: (@Sendable () -> Void)? = nil) {
+    public func activatePiPAudioSession(
+        forcePlaybackCategory: Bool = false,
+        completion: (@Sendable () -> Void)? = nil
+    ) {
         queue.async { [weak self] in
-            self?.configureAudioSessionLocked(active: true)
+            self?.configureAudioSessionLocked(active: true, forcePlaybackCategory: forcePlaybackCategory)
             completion?()
         }
     }
@@ -234,12 +204,7 @@ public final class AudioPlayer: @unchecked Sendable {
                 self.configureAudioSessionLocked(active: true)
                 if self.isStarted {
                     self.engine.mainMixerNode.outputVolume = self.isMuted ? 0.0 : 1.0
-                    if !self.engine.isRunning {
-                        try? self.engine.start()
-                    }
-                    if !self.playerNode.isPlaying {
-                        self.playerNode.play()
-                    }
+                    _ = self.ensurePlayingLocked()
                 }
             @unknown default:
                 break
@@ -248,16 +213,39 @@ public final class AudioPlayer: @unchecked Sendable {
     }
 
     private func handleAudioRouteChange(reason: AVAudioSession.RouteChangeReason) {
-        switch reason {
-        case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange:
+        if AudioSessionLifecycle.isRecoverableRouteChange(reason) {
             recoverEngineAfterRouteOrConfigChange()
-        default:
-            break
         }
     }
 
     private func handleEngineConfigurationChange() {
         recoverEngineAfterRouteOrConfigChange()
+    }
+
+    /// Safely starts `AVAudioEngine` (if needed) and only calls `playerNode.play()` once the engine
+    /// is verified running, preventing `NSInternalInconsistencyException` crashes after failed starts.
+    public nonisolated static func canStartPlayerNode(engineRunning: Bool, isGraphConfigured: Bool) -> Bool {
+        engineRunning && isGraphConfigured
+    }
+
+    @discardableResult
+    private func ensurePlayingLocked() -> Bool {
+        guard isGraphConfigured else { return false }
+        if !engine.isRunning {
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                return false
+            }
+        }
+        guard Self.canStartPlayerNode(engineRunning: engine.isRunning, isGraphConfigured: isGraphConfigured) else {
+            return false
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        return playerNode.isPlaying
     }
 
     /// Safely recovers `AVAudioEngine` + `AVAudioPlayerNode` after AirPods / Bluetooth headphone
@@ -279,13 +267,7 @@ public final class AudioPlayer: @unchecked Sendable {
                 self.engine.connect(self.playerNode, to: self.engine.mainMixerNode, format: pcmFormat)
             }
             self.engine.mainMixerNode.outputVolume = self.isMuted ? 0.0 : 1.0
-            self.engine.prepare()
-            do {
-                try self.engine.start()
-                self.playerNode.play()
-            } catch {
-                // Will retry cleanly on the next incoming ADTS frame.
-            }
+            _ = self.ensurePlayingLocked()
         }
     }
 
@@ -301,19 +283,8 @@ public final class AudioPlayer: @unchecked Sendable {
         }
         engine.mainMixerNode.outputVolume = isMuted ? 0.0 : 1.0
 
-        if !engine.isRunning {
-            engine.prepare()
-            do {
-                try engine.start()
-            } catch {
-                return
-            }
-        }
-
-        if !playerNode.isPlaying {
-            playerNode.play()
-        }
         isStarted = true
+        _ = ensurePlayingLocked()
     }
 
     private func stopLocked(deactivateSession: Bool) {
@@ -370,11 +341,8 @@ public final class AudioPlayer: @unchecked Sendable {
             playerNode.stop()
             engine.disconnectNodeOutput(playerNode)
             engine.connect(playerNode, to: engine.mainMixerNode, format: outFormat)
-            if isStarted && !engine.isRunning {
-                try? engine.start()
-            }
             if isStarted {
-                playerNode.play()
+                _ = ensurePlayingLocked()
             }
         }
     }
@@ -391,7 +359,7 @@ public final class AudioPlayer: @unchecked Sendable {
                 state.count = 0
             }
             playerNode.stop()
-            playerNode.play()
+            _ = ensurePlayingLocked()
         }
 
         let byteCount = frame.payload.count
@@ -436,12 +404,7 @@ public final class AudioPlayer: @unchecked Sendable {
             return
         }
 
-        if !engine.isRunning {
-            try? engine.start()
-        }
-        if !playerNode.isPlaying {
-            playerNode.play()
-        }
+        guard ensurePlayingLocked() else { return }
 
         let activeGen = scheduledStateLock.withLock { state -> UInt64 in
             state.count += 1
@@ -456,13 +419,27 @@ public final class AudioPlayer: @unchecked Sendable {
         }
     }
 
-    private func configureAudioSessionLocked(active: Bool) {
+    /// Preserves an active `.playAndRecord` session (used by Phone Mic + hardware AEC) during
+    /// routine route/engine recovery so Mac playback and Phone Mic coexist without stomping the mic.
+    public static func shouldPreserveRecordCategory(
+        currentCategory: AVAudioSession.Category,
+        forcePlaybackCategory: Bool
+    ) -> Bool {
+        !forcePlaybackCategory && currentCategory == .playAndRecord
+    }
+
+    private func configureAudioSessionLocked(active: Bool, forcePlaybackCategory: Bool = false) {
         let session = AVAudioSession.sharedInstance()
         do {
             if active {
-                // Apple requires `.playback` WITHOUT `.mixWithOthers` for automatic inline PiP.
-                try session.setCategory(.playback, mode: .moviePlayback, options: [])
-                try session.setPreferredIOBufferDuration(0.01)
+                if !Self.shouldPreserveRecordCategory(
+                    currentCategory: session.category,
+                    forcePlaybackCategory: forcePlaybackCategory
+                ) {
+                    // Apple requires `.playback` WITHOUT `.mixWithOthers` for automatic inline PiP.
+                    try session.setCategory(.playback, mode: .moviePlayback, options: [])
+                    try session.setPreferredIOBufferDuration(0.01)
+                }
                 try session.setActive(true)
                 isAudioSessionActive = true
             } else {

@@ -94,13 +94,15 @@ struct JustStatusBadge: View {
 /// Aligned two-column Control Center metadata row with consistent label width.
 struct JustKeyValueRow<ValueContent: View>: View {
     let label: String
+    var labelColor: Color = .secondary
+    var alignment: VerticalAlignment = .firstTextBaseline
     @ViewBuilder let value: () -> ValueContent
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        HStack(alignment: alignment, spacing: 8) {
             Text(verbatim: label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(labelColor)
                 .frame(minWidth: 54, alignment: .leading)
 
             Spacer(minLength: 6)
@@ -223,39 +225,6 @@ struct JustMenuFooterButton: View {
         }
         .buttonStyle(JustTactilePlainButtonStyle(reduceMotion: reduceMotion))
         .disabled(isDisabled)
-        .onHover { hovering in
-            withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
-                isHovered = hovering
-            }
-        }
-    }
-}
-
-/// Full-width native macOS menu-panel action row (matches Apple Control Center footer rows).
-struct JustMenuFooterRow: View {
-    let title: String
-    let action: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered: Bool = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack {
-                Text(verbatim: title)
-                    .font(.subheadline)
-                    .foregroundStyle(isHovered ? .primary : .secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: JustDesignTokens.cornerRadiusSmall, style: .continuous)
-                    .fill(isHovered ? Color.primary.opacity(0.08) : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(JustTactilePlainButtonStyle(reduceMotion: reduceMotion))
         .onHover { hovering in
             withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
                 isHovered = hovering

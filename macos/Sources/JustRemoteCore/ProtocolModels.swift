@@ -13,6 +13,9 @@ public enum JustRemoteProtocol {
     public static let defaultPort: UInt16 = 9876
     public static let binaryHeaderSize: Int = 32
     public static let magicBytes: (UInt8, UInt8) = (0x4A, 0x52) // "JR"
+    public static let maxFileTransferBytes: Int = 50 * 1024 * 1024 // 50 MiB
+    public static let fileTransferChunkBytes: Int = 512 * 1024     // 512 KiB
+    public static let maxClipboardImageBytes: Int = 6 * 1024 * 1024 // 6 MiB
 }
 
 // MARK: - Domain Models (Shared Across Engine & Wire Protocol)
@@ -66,10 +69,10 @@ public struct WindowInfo: Codable, Sendable, Equatable, Identifiable {
     public let displayId: UInt32
     public let width: Int
     public let height: Int
-    /// Optional internal metadata (not required on wire, kept for window focusing & coordinate mapping).
-    public let originX: Int?
-    public let originY: Int?
-    public let ownerPID: Int32?
+    /// Optional internal metadata (omitted from wire CodingKeys, kept for window focusing & coordinate mapping).
+    public private(set) var originX: Int? = nil
+    public private(set) var originY: Int? = nil
+    public private(set) var ownerPID: Int32? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, appName, bundleId, displayId, width, height
@@ -97,31 +100,6 @@ public struct WindowInfo: Codable, Sendable, Equatable, Identifiable {
         self.originX = originX
         self.originY = originY
         self.ownerPID = ownerPID
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UInt32.self, forKey: .id)
-        title = try c.decode(String.self, forKey: .title)
-        appName = try c.decode(String.self, forKey: .appName)
-        bundleId = try c.decode(String.self, forKey: .bundleId)
-        displayId = try c.decode(UInt32.self, forKey: .displayId)
-        width = try c.decode(Int.self, forKey: .width)
-        height = try c.decode(Int.self, forKey: .height)
-        originX = nil
-        originY = nil
-        ownerPID = nil
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id)
-        try c.encode(title, forKey: .title)
-        try c.encode(appName, forKey: .appName)
-        try c.encode(bundleId, forKey: .bundleId)
-        try c.encode(displayId, forKey: .displayId)
-        try c.encode(width, forKey: .width)
-        try c.encode(height, forKey: .height)
     }
 
     public var logicalBounds: CGRect {
@@ -321,6 +299,7 @@ public protocol CaptureSource: AnyObject, Sendable {
     var onFrame: (@Sendable (CapturedFrame) -> Void)? { get set }
     var onAudio: (@Sendable (CMSampleBuffer) -> Void)? { get set }
     var onStreamInterrupted: (@Sendable (ActiveTarget, Error?) -> Void)? { get set }
+    var onDiagnosticEvent: (@Sendable (String, String) -> Void)? { get set }
 
     func refreshTargets() async throws -> TargetCatalog
     func start(target: ActiveTarget?) async throws -> TargetCatalog
@@ -332,6 +311,16 @@ public protocol CaptureSource: AnyObject, Sendable {
     func setShowsCursor(_ shows: Bool) async
     func setAudioEnabled(_ enabled: Bool) async
     func setExcludedWindowIDs(_ ids: Set<CGWindowID>) async
+    func noteUserInput()
+}
+
+public extension CaptureSource {
+    var onDiagnosticEvent: (@Sendable (String, String) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func noteUserInput() {}
 }
 
 public protocol FrameEncoder: Sendable {
@@ -342,26 +331,17 @@ public protocol FrameEncoder: Sendable {
         maxLongEdge: Int,
         pngByteBudget: Int,
         jpegFallbackQuality: Double,
-        forced: Bool
+        forced: Bool,
+        preferQOILZFSE: Bool
     ) -> Data?
 
     func encodeLosslessDirtyRectPatch(
         frame: CapturedFrame,
         frameId: UInt32,
         dirtyRect: CGRect,
-        maxBytes: Int
+        maxBytes: Int,
+        preferQOILZFSE: Bool
     ) -> Data?
-}
-
-public extension FrameEncoder {
-    func encodeLosslessDirtyRectPatch(
-        frame: CapturedFrame,
-        frameId: UInt32,
-        dirtyRect: CGRect,
-        maxBytes: Int
-    ) -> Data? {
-        nil
-    }
 }
 
 public protocol InputHandler: AnyObject, Sendable {
@@ -382,50 +362,12 @@ public protocol InputHandler: AnyObject, Sendable {
     func keyDown(code: String, modifiers: KeyModifiers)
     func keyUp(code: String, modifiers: KeyModifiers)
     func keyCombo(code: String, modifiers: KeyModifiers)
-    func injectPrompt(text: String, submit: Bool)
-    func injectPrompt(text: String, submit: Bool, deleteCount: Int)
+    func injectPrompt(text: String, submit: Bool, deleteCount: Int, onComplete: (@Sendable () -> Void)?)
     func typePassword(_ password: String, submit: Bool)
     func releaseAllInputs()
-    func readClipboard() async -> String?
-    func writeClipboard(_ text: String) async
     func writeClipboard(_ text: String, paste: Bool) async
     func writeClipboardImage(_ pngData: Data, paste: Bool) async -> Bool
     func isInternalClipboardChangeCount(_ changeCount: Int) -> Bool
-}
-
-public extension InputHandler {
-    func injectPrompt(text: String, submit: Bool, deleteCount: Int) {
-        let clamped = max(0, min(512, deleteCount))
-        if clamped > 0 {
-            for _ in 0..<clamped {
-                keyCombo(code: "Backspace", modifiers: [])
-            }
-        }
-        if !text.isEmpty {
-            injectPrompt(text: text, submit: submit)
-        } else if submit {
-            keyCombo(code: "Enter", modifiers: [])
-        }
-    }
-
-    func typePassword(_ password: String, submit: Bool) {
-        injectPrompt(text: password, submit: submit)
-    }
-
-    func writeClipboard(_ text: String, paste: Bool) async {
-        await writeClipboard(text)
-        if paste {
-            keyCombo(code: "KeyV", modifiers: [.command])
-        }
-    }
-
-    func writeClipboardImage(_ pngData: Data, paste: Bool) async -> Bool {
-        false
-    }
-
-    func isInternalClipboardChangeCount(_ changeCount: Int) -> Bool {
-        false
-    }
 }
 
 // MARK: - Server -> Client Wire Messages
@@ -451,6 +393,9 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
             "multiDisplay",
             "singleWindow",
             "windowAutoFocus",
+            "windowFocus",
+            "windowFocusMode",
+            "appSwitcher",
             "clipboardSync",
             "clipboardImage",
             "typePassword",
@@ -458,6 +403,10 @@ public struct ServerCapabilities: Codable, Sendable, Equatable {
             "fileFetch",
             "wolMacAddress",
             "promptInject",
+            "inputFocus",
+            "autoLockOnDisconnect",
+            "cursorVisibility",
+            "micForwarding",
             "hostActions",
             "keepAwake",
             "bonjour"
@@ -493,6 +442,10 @@ public struct HelloPayload: Codable, Sendable {
     public let macNaturalScroll: Bool?
     public let macThreeFingerDrag: Bool?
     public let screenLocked: Bool?
+    public let wireProtocol: String?
+    public let autoLockOnDisconnect: Bool?
+    public let micDriverInstalled: Bool?
+    public let micEnabled: Bool?
 
     public init(
         includeType: Bool = true,
@@ -518,7 +471,11 @@ public struct HelloPayload: Codable, Sendable {
         privacyModeEnabled: Bool? = nil,
         macNaturalScroll: Bool? = nil,
         macThreeFingerDrag: Bool? = nil,
-        screenLocked: Bool? = nil
+        screenLocked: Bool? = nil,
+        wireProtocol: String? = nil,
+        autoLockOnDisconnect: Bool? = nil,
+        micDriverInstalled: Bool? = nil,
+        micEnabled: Bool? = nil
     ) {
         self.type = includeType ? "hello" : nil
         self.protocolVersion = protocolVersion
@@ -544,6 +501,10 @@ public struct HelloPayload: Codable, Sendable {
         self.macNaturalScroll = macNaturalScroll
         self.macThreeFingerDrag = macThreeFingerDrag
         self.screenLocked = screenLocked
+        self.wireProtocol = wireProtocol
+        self.autoLockOnDisconnect = autoLockOnDisconnect
+        self.micDriverInstalled = micDriverInstalled
+        self.micEnabled = micEnabled
     }
 }
 
@@ -554,6 +515,25 @@ public struct ScreenLockStateMessage: Codable, Sendable, Equatable {
     public init(locked: Bool) {
         self.type = "screenLockState"
         self.locked = locked
+    }
+}
+
+public enum InputFocusTrigger: String, Codable, Sendable, Equatable {
+    case click
+    case poll
+}
+
+public struct InputFocusMessage: Codable, Sendable, Equatable {
+    public let type: String
+    public let editable: Bool
+    public let secure: Bool
+    public let trigger: InputFocusTrigger
+
+    public init(editable: Bool, secure: Bool, trigger: InputFocusTrigger) {
+        self.type = "inputFocus"
+        self.editable = editable
+        self.secure = secure
+        self.trigger = trigger
     }
 }
 
@@ -586,9 +566,10 @@ public struct StatsMessage: Encodable, Sendable {
     public let codec: String
     public let encodeMs: Double?
     public let crispMs: Double?
+    public let wireProtocol: String?
 
     enum CodingKeys: String, CodingKey {
-        case type, fps, rttMs, bitrateKbps, lastFrameBytes, lastCrispBytes, droppedFrames, transport, tailscaleRelay, qualityMode, keepAwake, codec, encodeMs, crispMs
+        case type, fps, rttMs, bitrateKbps, lastFrameBytes, lastCrispBytes, droppedFrames, transport, tailscaleRelay, qualityMode, keepAwake, codec, encodeMs, crispMs, wireProtocol
     }
 
     public init(
@@ -604,7 +585,8 @@ public struct StatsMessage: Encodable, Sendable {
         keepAwake: Bool,
         codec: String,
         encodeMs: Double?,
-        crispMs: Double?
+        crispMs: Double?,
+        wireProtocol: String? = nil
     ) {
         self.fps = fps
         self.rttMs = rttMs
@@ -619,6 +601,7 @@ public struct StatsMessage: Encodable, Sendable {
         self.codec = codec
         self.encodeMs = encodeMs
         self.crispMs = crispMs
+        self.wireProtocol = wireProtocol
     }
 
     // Explicitly encode nil as JSON `null` per PROTOCOL.md Section 4.2 (data honesty rule).
@@ -638,6 +621,7 @@ public struct StatsMessage: Encodable, Sendable {
         try c.encode(codec, forKey: .codec)
         try c.encode(encodeMs, forKey: .encodeMs)
         try c.encode(crispMs, forKey: .crispMs)
+        try c.encodeIfPresent(wireProtocol, forKey: .wireProtocol)
     }
 }
 
@@ -672,6 +656,9 @@ public struct PrivacyStateMessage: Codable, Sendable, Equatable {
 public struct ClientHelloCapabilities: Sendable, Equatable {
     public let webcodecs: Bool
     public let hevc: Bool
+    public let hevc444: Bool
+    public let hevc42210: Bool
+    public let crispQoiLzfse: Bool
     public let h264Profiles: [String]
     public let decoupledCursor: Bool
     public let dirtyRects: Bool
@@ -679,12 +666,18 @@ public struct ClientHelloCapabilities: Sendable, Equatable {
     public init(
         webcodecs: Bool = false,
         hevc: Bool = false,
+        hevc444: Bool = false,
+        hevc42210: Bool = false,
+        crispQoiLzfse: Bool = false,
         h264Profiles: [String] = [],
         decoupledCursor: Bool = false,
         dirtyRects: Bool = false
     ) {
         self.webcodecs = webcodecs
         self.hevc = hevc
+        self.hevc444 = hevc444
+        self.hevc42210 = hevc42210
+        self.crispQoiLzfse = crispQoiLzfse
         self.h264Profiles = h264Profiles
         self.decoupledCursor = decoupledCursor
         self.dirtyRects = dirtyRects
@@ -714,18 +707,6 @@ public struct PromptAckMessage: Codable, Sendable {
         self.ok = ok
         self.length = length
         self.submitted = submitted
-    }
-}
-
-public struct ClipboardSyncMessage: Codable, Sendable {
-    public let type: String
-    public let text: String
-    public let ts: Int64
-
-    public init(text: String, ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
-        self.type = "clipboardSync"
-        self.text = text
-        self.ts = ts
     }
 }
 
@@ -794,6 +775,17 @@ public struct FileFetchResultMessage: Codable, Sendable, Equatable {
     }
 }
 
+struct AppsUpdateMessage: Codable {
+    private(set) var type = "appsUpdate"
+    let apps: [SwitchableApp]
+}
+
+public struct SwitchableApp: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int32
+    public let name: String
+    public let icon: Data?
+}
+
 public struct ActionResultMessage: Codable, Sendable {
     public let type: String
     public let name: String
@@ -802,6 +794,9 @@ public struct ActionResultMessage: Codable, Sendable {
     public let keepAwake: Bool
     public let audioEnabled: Bool?
     public let privacyModeEnabled: Bool?
+    public let autoLockOnDisconnect: Bool?
+    public let micDriverInstalled: Bool?
+    public let micEnabled: Bool?
 
     public init(
         name: String,
@@ -809,7 +804,10 @@ public struct ActionResultMessage: Codable, Sendable {
         message: String,
         keepAwake: Bool,
         audioEnabled: Bool? = nil,
-        privacyModeEnabled: Bool? = nil
+        privacyModeEnabled: Bool? = nil,
+        autoLockOnDisconnect: Bool? = nil,
+        micDriverInstalled: Bool? = nil,
+        micEnabled: Bool? = nil
     ) {
         self.type = "actionResult"
         self.name = name
@@ -818,6 +816,9 @@ public struct ActionResultMessage: Codable, Sendable {
         self.keepAwake = keepAwake
         self.audioEnabled = audioEnabled
         self.privacyModeEnabled = privacyModeEnabled
+        self.autoLockOnDisconnect = autoLockOnDisconnect
+        self.micDriverInstalled = micDriverInstalled
+        self.micEnabled = micEnabled
     }
 }
 
@@ -853,7 +854,7 @@ public struct FileDropResultMessage: Codable, Sendable, Equatable {
 
 public enum ClientControlMessage: Sendable, Equatable {
     case clientHello(ClientHelloCapabilities)
-    case ack(frameId: UInt32, frameType: UInt8?, receivedAt: Int64?, decodeMs: Double?)
+    case ack(frameId: UInt32, frameType: UInt8?, receivedAt: Int64?, decodeMs: Double?, recvTimeUs: UInt64? = nil)
     case ping(ts: Int64)
     case viewport(ViewportRect)
     case mouseMove(x: Double, y: Double)
@@ -932,12 +933,18 @@ public enum ClientControlMessage: Sendable, Equatable {
             let capsDict = (dict["capabilities"] as? [String: Any]) ?? dict
             let webcodecs = (capsDict["webcodecs"] as? Bool) ?? false
             let hevc = (capsDict["hevc"] as? Bool) ?? false
+            let hevc444 = (capsDict["hevc444"] as? Bool) ?? false
+            let hevc42210 = (capsDict["hevc42210"] as? Bool) ?? false
+            let crispQoiLzfse = (capsDict["crispQoiLzfse"] as? Bool) ?? false
             let profiles = (capsDict["h264Profiles"] as? [String]) ?? []
             let decoupledCursor = (capsDict["decoupledCursor"] as? Bool) ?? false
             let dirtyRects = (capsDict["dirtyRects"] as? Bool) ?? false
             return .clientHello(ClientHelloCapabilities(
                 webcodecs: webcodecs,
                 hevc: hevc,
+                hevc444: hevc444,
+                hevc42210: hevc42210,
+                crispQoiLzfse: crispQoiLzfse,
                 h264Profiles: profiles,
                 decoupledCursor: decoupledCursor,
                 dirtyRects: dirtyRects
@@ -947,7 +954,18 @@ public enum ClientControlMessage: Sendable, Equatable {
             guard let frameId = intVal("frameId"), frameId >= 0 else { return nil }
             let ft = intVal("frameType").map { UInt8(clamping: $0) }
             let recv = (dict["receivedAt"] as? NSNumber)?.int64Value
-            return .ack(frameId: UInt32(clamping: frameId), frameType: ft, receivedAt: recv, decodeMs: doubleVal("decodeMs"))
+            let recvTimeUs: UInt64? = {
+                guard let num = dict["recvTimeUs"] as? NSNumber else { return nil }
+                let val = num.int64Value
+                return val > 0 ? UInt64(val) : nil
+            }()
+            return .ack(
+                frameId: UInt32(clamping: frameId),
+                frameType: ft,
+                receivedAt: recv,
+                decodeMs: doubleVal("decodeMs"),
+                recvTimeUs: recvTimeUs
+            )
 
         case "ping":
             let ts = (dict["ts"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
@@ -1017,7 +1035,7 @@ public enum ClientControlMessage: Sendable, Equatable {
                let idNum = (nested["id"] as? NSNumber)?.uint32Value {
                 return .selectTarget(ActiveTarget(type: targetType, id: idNum))
             }
-            if let rawType = (dict["targetType"] as? String) ?? (dict["kind"] as? String),
+            if let rawType = dict["targetType"] as? String,
                let targetType = CaptureTargetType(rawValue: rawType),
                let idNum = (dict["id"] as? NSNumber)?.uint32Value {
                 return .selectTarget(ActiveTarget(type: targetType, id: idNum))
@@ -1067,9 +1085,9 @@ public enum ClientControlMessage: Sendable, Equatable {
             return .fileFetchRequest(id: id)
 
         case "action":
-            guard let name = (dict["name"] as? String) ?? (dict["action"] as? String) else { return nil }
+            guard let name = dict["name"] as? String else { return nil }
             var params: [String: String] = [:]
-            if let rawParams = (dict["params"] as? [String: Any]) ?? (dict["payload"] as? [String: Any]) {
+            if let rawParams = dict["params"] as? [String: Any] {
                 for (k, v) in rawParams {
                     if let b = v as? Bool {
                         params[k] = b ? "true" : "false"

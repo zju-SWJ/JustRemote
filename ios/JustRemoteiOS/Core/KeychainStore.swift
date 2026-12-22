@@ -36,6 +36,14 @@ public enum BiometricKind: Equatable, Sendable {
         }
     }
 
+    public func setupUnlockTitle(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .faceID: return L10n.tr("设置面容 ID 解锁", "Set Up Face ID Unlock", language: language)
+        case .touchID: return L10n.tr("设置触控 ID 解锁", "Set Up Touch ID Unlock", language: language)
+        case .passcode: return L10n.tr("设置快捷解锁", "Set Up Quick Unlock", language: language)
+        }
+    }
+
     public func keychainNotice(in language: AppLanguage? = nil) -> String {
         switch self {
         case .faceID:

@@ -4,10 +4,6 @@ import Foundation
 import os
 @preconcurrency import Speech
 
-public extension Notification.Name {
-    static let justRemoteSuspendAudioForDictation = Notification.Name("com.sunwujie.justremote.suspendAudioForDictation")
-}
-
 // MARK: - Apple-Native Keyboard-Free Voice-to-Text Engine (`SFSpeechRecognizer` + `AVAudioEngine`)
 
 /// Streams live microphone audio into Apple's native `SFSpeechRecognizer` without summoning
@@ -19,6 +15,10 @@ public final class VoiceDictationEngine: ObservableObject {
     @Published public private(set) var isListening: Bool = false
     @Published public private(set) var liveTranscript: String = ""
     @Published public private(set) var audioLevel: Float = 0
+
+    /// Invoked immediately before switching `AVAudioSession` to `.playAndRecord` so `RemoteClient`
+    /// suspends its playback engine without colliding with the microphone session.
+    public var onAudioSessionWillActivate: (() -> Void)?
 
     /// Invoked immediately after stopping/cancelling dictation so `RemoteClient` can restore
     /// `.playback` (`.moviePlayback`, no `.mixWithOthers`) for Mac audio forwarding & PiP.
@@ -85,7 +85,8 @@ public final class VoiceDictationEngine: ObservableObject {
     private var taskGeneration: UInt64 = 0
     private var transcriptAccumulator = VoiceTranscriptAccumulator()
     private var startTask: Task<Void, Never>?
-    private var sessionObservers: [NSObjectProtocol] = []
+    private let observerBag = AudioSessionLifecycle.ObserverBag()
+    private var sessionLease = AudioSessionLifecycle.RecordSessionLease()
 
     public init() {}
 
@@ -217,18 +218,15 @@ public final class VoiceDictationEngine: ObservableObject {
 
         // Synchronously suspend Mac AudioPlayer engine BEFORE switching AVAudioSession to .playAndRecord
         // so AudioPlayer's AVAudioEngineConfigurationChange observer never fights the microphone session!
-        NotificationCenter.default.post(name: .justRemoteSuspendAudioForDictation, object: nil)
+        sessionLease.markActivated()
+        onAudioSessionWillActivate?()
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(
-                .playAndRecord,
-                mode: .measurement,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
-            )
-            try session.setActive(true, options: [.notifyOthersOnDeactivation])
+            try AudioSessionLifecycle.activateRecordSession()
         } catch {
-            onAudioSessionNeedsRestore?()
+            if sessionLease.consumeRestoreNeeded(restoreAudioSession: true) {
+                onAudioSessionNeedsRestore?()
+            }
             onError(L10n.tr(
                 "无法启动麦克风音频会话",
                 "Could not activate microphone audio session",
@@ -260,7 +258,9 @@ public final class VoiceDictationEngine: ObservableObject {
             try engine.start()
         } catch {
             inputNode.removeTap(onBus: 0)
-            onAudioSessionNeedsRestore?()
+            if sessionLease.consumeRestoreNeeded(restoreAudioSession: true) {
+                onAudioSessionNeedsRestore?()
+            }
             onError(L10n.tr("无法启动语音录制引擎", "Failed to start audio engine", language: language))
             return
         }
@@ -285,60 +285,31 @@ public final class VoiceDictationEngine: ObservableObject {
     }
 
     private func registerSessionObservers(for sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
-        removeSessionObservers()
-        let nc = NotificationCenter.default
-        let interruptObs = nc.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] note in
-            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
-            Task { @MainActor [weak self] in
-                guard let self, self.sessionGeneration == generation, self.isListening else { return }
-                if type == .began {
+        observerBag.observe(
+            engine: sessionBox.audioEngine,
+            queue: .main,
+            onInterruption: { [weak self] type, _ in
+                guard type == .began else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == generation, self.isListening else { return }
                     // Phone call / Siri / WeChat call took microphone: tear down cleanly so red mic UI never freezes.
                     self.tearDownSession(clearTranscript: true)
                 }
-            }
-        }
-        let routeObs = nc.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] note in
-            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
-            Task { @MainActor [weak self] in
-                guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
-                switch reason {
-                case .newDeviceAvailable, .oldDeviceUnavailable, .override, .routeConfigurationChange:
+            },
+            onRouteChange: { [weak self] reason in
+                guard AudioSessionLifecycle.isRecoverableRouteChange(reason) else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
                     self.recoverAudioEngineAfterRouteChange(sessionBox: sessionBox, sessionGeneration: generation)
-                default:
-                    break
+                }
+            },
+            onEngineConfigChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
+                    self.recoverAudioEngineAfterRouteChange(sessionBox: sessionBox, sessionGeneration: generation)
                 }
             }
-        }
-        let configObs = nc.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: sessionBox.audioEngine,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.sessionGeneration == generation, self.isListening, !self.isFinishingGracefully else { return }
-                self.recoverAudioEngineAfterRouteChange(sessionBox: sessionBox, sessionGeneration: generation)
-            }
-        }
-        sessionObservers = [interruptObs, routeObs, configObs]
-    }
-
-    private func removeSessionObservers() {
-        guard !sessionObservers.isEmpty else { return }
-        let nc = NotificationCenter.default
-        for observer in sessionObservers {
-            nc.removeObserver(observer)
-        }
-        sessionObservers.removeAll()
+        )
     }
 
     private func recoverAudioEngineAfterRouteChange(sessionBox: ActiveRecognitionSession, sessionGeneration generation: UInt64) {
@@ -488,7 +459,7 @@ public final class VoiceDictationEngine: ObservableObject {
         startTask?.cancel()
         startTask = nil
         resumeFinalWaiterIfNeeded()
-        removeSessionObservers()
+        observerBag.removeAll()
 
         activeSession?.invalidate()
         activeSession = nil
@@ -503,7 +474,7 @@ public final class VoiceDictationEngine: ObservableObject {
             liveTranscript = ""
         }
 
-        if wasActive {
+        if sessionLease.consumeRestoreNeeded(restoreAudioSession: true) || wasActive {
             onAudioSessionNeedsRestore?()
         }
     }
@@ -522,16 +493,7 @@ public final class VoiceDictationEngine: ObservableObject {
     }
 
     private nonisolated static func requestMicrophoneAuthorization() async -> Bool {
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted:
-            return true
-        case .denied:
-            return false
-        case .undetermined:
-            return await AVAudioApplication.requestRecordPermission()
-        @unknown default:
-            return false
-        }
+        await PhoneMicStreamer.requestMicrophonePermission()
     }
 }
 
@@ -604,20 +566,11 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
             }()
 
             let wallClockGap = lastUpdateWallTime.map { now - $0 } ?? 0
-            let disjointRollover: Bool = {
-                let oldCount = currentUtterance.count
-                let newCount = cleaned.count
-                if oldCount >= 2 && wallClockGap >= 1.0 && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
-                    return true
-                }
-                if oldCount >= 4 && newCount <= max(2, oldCount / 2) && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
-                    return true
-                }
-                if oldCount >= 6 && !Self.sharesOpeningAnchor(currentUtterance, cleaned) {
-                    return true
-                }
-                return false
-            }()
+            let disjointRollover = !Self.isLikelyRevision(
+                older: currentUtterance,
+                newer: cleaned,
+                wallClockGap: wallClockGap
+            )
 
             if timestampRolledOver || disjointRollover {
                 commitCurrent()
@@ -650,23 +603,72 @@ public struct VoiceTranscriptAccumulator: Sendable, Equatable {
         return a + " " + b
     }
 
-    private static func sharesOpeningAnchor(_ older: String, _ newer: String) -> Bool {
+    /// Distinguishes an in-place ASR refinement/extension of the current utterance from a silent
+    /// post-pause buffer rollover into a brand-new sentence (even when both sentences start with a
+    /// common Chinese character or starter like "我" / "这个").
+    private static func isLikelyRevision(older: String, newer: String, wallClockGap: CFAbsoluteTime) -> Bool {
         let a = older.lowercased()
         let b = newer.lowercased()
-        if let firstA = a.first, let firstB = b.first, firstA == firstB {
+        if b.hasPrefix(a) {
             return true
         }
-        let charsA = Array(a)
-        let searchLimit = min(charsA.count, max(4, charsA.count / 2 + 1))
-        if searchLimit >= 2 {
-            for i in 0..<(searchLimit - 1) {
-                let bigram = String(charsA[i...(i + 1)])
-                if !bigram.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, b.contains(bigram) {
-                    return true
-                }
+
+        let sentenceTerminators: Set<Character> = ["。", "！", "？", ".", "!", "?"]
+        let endedWithSentenceTerminator = a.last.map { sentenceTerminators.contains($0) } ?? false
+
+        let charsA = Array(a.filter { !$0.isWhitespace && !$0.isPunctuation })
+        let charsB = Array(b.filter { !$0.isWhitespace && !$0.isPunctuation })
+        guard !charsA.isEmpty else { return true }
+        guard !charsB.isEmpty else { return false }
+
+        // Exact LCS length (capped to 64 chars) avoids greedy traps when an early homophone char recurs late.
+        let prefixA = Array(charsA.prefix(64))
+        let prefixB = Array(charsB.prefix(64))
+        let matched = Self.lcsLength(prefixA, prefixB)
+        let overlapRatio = Double(matched) / Double(prefixA.count)
+
+        if endedWithSentenceTerminator && wallClockGap >= 0.8 {
+            // Allow Apple Speech's `addsPunctuation` in-place period->comma continuation (e.g. "居中对齐。" -> "居中对齐，然后再测试"),
+            // while still banking genuinely new sentences after a terminator + pause (e.g. "好的。" -> "好吧。").
+            let isPunctuationContinuation = (prefixA.count >= 2 && prefixB.starts(with: prefixA)) || overlapRatio >= 0.75
+            if !isPunctuationContinuation {
+                return false
             }
         }
-        return false
+
+        if wallClockGap >= 1.0 {
+            return overlapRatio >= 0.55
+        }
+        if prefixA.count <= 2 && wallClockGap < 0.8 && !endedWithSentenceTerminator {
+            // Rapid initial 1–2 char homophone revisions (e.g. "再" -> "在吗", "青元" -> "轻远控", "eye" -> "I think")
+            return true
+        }
+        if prefixA.count <= 3 {
+            // Fast initial homophone/expansion revisions (e.g. "帮我吧" -> "帮我把胶囊", "我想" -> "我像")
+            if overlapRatio >= 0.5 {
+                return true
+            }
+            return prefixA.first == prefixB.first && prefixB.count >= prefixA.count && wallClockGap < 0.8
+        }
+        return overlapRatio >= 0.45
+    }
+
+    private static func lcsLength(_ a: [Character], _ b: [Character]) -> Int {
+        guard !a.isEmpty, !b.isEmpty else { return 0 }
+        var prev = [Int](repeating: 0, count: b.count + 1)
+        var curr = [Int](repeating: 0, count: b.count + 1)
+        for chA in a {
+            for j in 0..<b.count {
+                if chA == b[j] {
+                    curr[j + 1] = prev[j] + 1
+                } else {
+                    curr[j + 1] = max(prev[j + 1], curr[j])
+                }
+            }
+            swap(&prev, &curr)
+            for j in 0...b.count { curr[j] = 0 }
+        }
+        return prev[b.count]
     }
 }
 

@@ -1,6 +1,6 @@
 "CFBundleDisplayName" = "JustRemote";
 "NSCameraUsageDescription" = "JustRemote uses the camera to scan your Mac's pairing QR code.";
 "NSFaceIDUsageDescription" = "JustRemote uses Face ID to protect your Mac unlock password stored in Keychain.";
-"NSMicrophoneUsageDescription" = "JustRemote uses the microphone for keyboard-free voice-to-text input.";
+"NSMicrophoneUsageDescription" = "JustRemote uses the microphone for keyboard-free voice-to-text input and Phone Mic audio forwarding.";
 "NSSpeechRecognitionUsageDescription" = "JustRemote uses Speech Recognition to transcribe your voice directly to your Mac without opening the keyboard.";
 "NSLocalNetworkUsageDescription" = "JustRemote uses your local network to discover and connect directly to your Mac with low latency.";

@@ -7,6 +7,40 @@ import Network
 import os
 import UIKit
 
+// MARK: - iOS Privacy-Safe DiagnosticLog Extensions (Core Ring Buffer Shared with macOS)
+
+public extension DiagnosticLog {
+    private static let sanitizeRules: [(regex: NSRegularExpression, template: String)] = [
+        (#"\?[^\s]+"#, "?<redacted>"),
+        (#"(?i)\b(token|password|passwd|secret|proof|authorization)\s*[:=]\s*[^\s,;]+"#, "$1=<redacted>"),
+        (#"(?i)\bBearer\s+\S+"#, "Bearer <redacted>")
+    ].compactMap { pattern, template in
+        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+    }
+
+    static func sanitize(_ raw: String, maxLength: Int = 180) -> String {
+        var text = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        for rule in sanitizeRules {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = rule.regex.stringByReplacingMatches(in: text, range: range, withTemplate: rule.template)
+        }
+        let collapsed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return collapsed.count > maxLength ? String(collapsed.prefix(maxLength)) + "…" : collapsed
+    }
+
+    func snapshot() -> [String] {
+        formattedEntries()
+    }
+
+    func formattedTimeline() -> String {
+        let lines = formattedEntries()
+        return lines.isEmpty ? "(empty)" : lines.joined(separator: "\n")
+    }
+}
+
 // MARK: - Supporting UI State Models
 
 public enum ConnectionState: Equatable, Sendable {
@@ -42,25 +76,11 @@ public enum ConnectionState: Equatable, Sendable {
 }
 
 public struct CursorState: Equatable, Sendable {
-    public var x: Double
-    public var y: Double
-    public var shape: CursorShape
-    public var visible: Bool
-    public var isLocalOverride: Bool
-
-    public init(
-        x: Double = 0.5,
-        y: Double = 0.5,
-        shape: CursorShape = .arrow,
-        visible: Bool = true,
-        isLocalOverride: Bool = false
-    ) {
-        self.x = x
-        self.y = y
-        self.shape = shape
-        self.visible = visible
-        self.isLocalOverride = isLocalOverride
-    }
+    public var x: Double = 0.5
+    public var y: Double = 0.5
+    public var shape: CursorShape = .arrow
+    public var visible: Bool = true
+    public var isLocalOverride: Bool = false
 }
 
 public struct CrispTileOverlay: @unchecked Sendable {
@@ -68,14 +88,14 @@ public struct CrispTileOverlay: @unchecked Sendable {
     public let normalizedRect: CGRect
     public let frameId: UInt32
 
-    public var isPartialViewport: Bool {
-        normalizedRect.width < 0.99 || normalizedRect.height < 0.99
+    // Frame numbers restart at 1 on every socket. The previous image can
+    // bridge a reconnect but must yield to the first accepted video frame.
+    var reconnectPlaceholder: Self {
+        Self(image: image, normalizedRect: normalizedRect, frameId: 0)
     }
 
-    public init(image: CGImage, normalizedRect: CGRect, frameId: UInt32) {
-        self.image = image
-        self.normalizedRect = normalizedRect
-        self.frameId = frameId
+    public var isPartialViewport: Bool {
+        normalizedRect.width < 0.99 || normalizedRect.height < 0.99
     }
 }
 
@@ -83,12 +103,6 @@ public struct CrispPatch: @unchecked Sendable {
     public let image: CGImage
     public let normalizedRect: CGRect
     public let frameId: UInt32
-
-    public init(image: CGImage, normalizedRect: CGRect, frameId: UInt32) {
-        self.image = image
-        self.normalizedRect = normalizedRect
-        self.frameId = frameId
-    }
 }
 
 public struct ClientToast: Identifiable, Equatable, Sendable {
@@ -97,17 +111,29 @@ public struct ClientToast: Identifiable, Equatable, Sendable {
         case success
         case warning
         case error
+
+        public var systemImage: String {
+            switch self {
+            case .info: return "info.circle.fill"
+            case .success: return "checkmark.circle.fill"
+            case .warning: return "exclamationmark.triangle.fill"
+            case .error: return "xmark.octagon.fill"
+            }
+        }
     }
 
-    public let id: UUID
-    public let kind: Kind
+    public var id: UUID = UUID()
+    public var kind: Kind = .info
     public let message: String
+}
 
-    public init(id: UUID = UUID(), kind: Kind = .info, message: String) {
-        self.id = id
-        self.kind = kind
-        self.message = message
-    }
+public struct MacInputFocusState: Equatable, Sendable {
+    public let editable: Bool
+    public let secure: Bool
+    public let trigger: String
+    public let sequence: UInt64
+
+    public static let idle = MacInputFocusState(editable: false, secure: false, trigger: "", sequence: 0)
 }
 
 public enum DisplayAdaptationReason: Equatable, Sendable {
@@ -131,9 +157,13 @@ public final class RemoteClient: ObservableObject {
     @Published public private(set) var connectionState: ConnectionState = .disconnected
     @Published public private(set) var activeHost: SavedMacHost?
     @Published public private(set) var activeTransport: TransportRoute?
+    @Published public private(set) var activeWireProtocol: String?
+    @Published public private(set) var helloEpoch: UInt64 = 0
     @Published public private(set) var hello: HelloMessage?
     @Published public private(set) var displays: [DisplayInfo] = []
     @Published public private(set) var windows: [WindowInfo] = []
+    @Published private(set) var switchableApps: [SwitchableApp] = []
+    private(set) var appIcons: [Int32: UIImage] = [:]
     @Published public private(set) var activeTarget: ActiveTarget?
     @Published public private(set) var stats: StatsMessage?
     /// Non-`@Published` to avoid 60Hz SwiftUI diffing; Telemetry HUD reads it alongside 1Hz `clientFps`/`stats`.
@@ -147,18 +177,20 @@ public final class RemoteClient: ObservableObject {
     public private(set) var cursorState: CursorState = CursorState()
     @Published public private(set) var videoDimensions: CGSize = CGSize(width: 1920, height: 1200)
     @Published public private(set) var latestCrispTile: CrispTileOverlay?
-    @Published public private(set) var latestClipboardText: String?
     @Published public private(set) var lastToast: ClientToast?
     @Published public private(set) var activeGestureBadge: String?
     @Published public private(set) var isUsingH264Stream: Bool = false
     @Published public private(set) var isEncrypted: Bool = false
     @Published public private(set) var hasConfirmedVideoFrame: Bool = false
-    @Published public private(set) var virtualDisplayActive: Bool = false
     @Published public private(set) var audioEnabled: Bool = false
     @Published public private(set) var isAudioMuted: Bool = true
+    @Published public private(set) var isMicDriverInstalled: Bool = false
+    @Published public private(set) var isPhoneMicEnabled: Bool = false
     @Published public private(set) var privacyModeEnabled: Bool = false
     @Published public var privacyOverrideAlert: Bool = false
     @Published public private(set) var isMacScreenLocked: Bool = false
+    @Published public private(set) var autoLockOnDisconnect: Bool = false
+    @Published public private(set) var macInputFocus: MacInputFocusState = .idle
     @Published public var isPiPActive: Bool = false
     @Published public private(set) var isAudioSessionReadyForPiP: Bool = false
     @Published public private(set) var isAdaptingDisplay: Bool = false
@@ -189,8 +221,6 @@ public final class RemoteClient: ObservableObject {
 
     // MARK: High-Frequency Direct Video / Cursor Callbacks (60–120Hz zero SwiftUI diffing)
 
-    /// Fallback MainActor callback when `setDirectVideoSampleHandler` is not registered.
-    public var onH264SampleBuffer: ((CMSampleBuffer, BinaryFrameHeader) -> Void)?
     /// Delivered on MainActor whenever `latestCrispTile` updates (full Retina tile or cleared).
     public var onFrameImageUpdate: (() -> Void)?
     /// Delivered on MainActor whenever a zero-COW micro-dirty lossless PNG patch (`frameType = 4`) arrives.
@@ -203,15 +233,16 @@ public final class RemoteClient: ObservableObject {
     public var onVisualRipple: ((Double, Double, Bool) -> Void)?
     /// Local canvas pinch. A nil center uses the Mac cursor for indirect input.
     public var onCanvasPinch: ((Double, CGPoint?) -> Void)?
+    /// Local canvas pan (used when 2-finger dragging a zoomed canvas in Direct Touch mode).
+    public var onCanvasPan: ((Double, Double) -> Void)?
     var cancelTrackpadInput: (() -> Void)?
     var cancelCanvasInput: (() -> Void)?
+    var onSendControlForTesting: ((String) -> Void)?
 
     public func cancelAllTouchInput() {
         cancelTrackpadInput?()
         cancelCanvasInput?()
     }
-    /// Invoked on a clean 3-finger tap anywhere on canvas to toggle the native keyboard.
-    public var onToggleKeyboard: (() -> Void)?
     /// Delivered on MainActor strictly after `AVAudioSession` `.playback` (`.moviePlayback`, no `.mixWithOthers`)
     /// is activated so `RemoteCanvasViewController` can initialize / re-invalidate `AVPictureInPictureController`.
     public var onPiPAudioSessionActivated: (() -> Void)?
@@ -225,19 +256,72 @@ public final class RemoteClient: ObservableObject {
 
     private struct HotPathState: @unchecked Sendable {
         var sessionNonce: UInt64 = 0
-        var e2ee: E2EESession?
-        var connection: NWConnection?
+        var transport: (any RemoteTransportClient)?
         var directVideoHandler: (@Sendable (CMSampleBuffer, BinaryFrameHeader) -> Bool)?
         var lastNetworkActivityTime: CFAbsoluteTime = 0
         var lastKeyframeRequestTime: CFAbsoluteTime = 0
+        var latestRTTMs: Int? = nil
         var lastVideoWidth: Int = 1920
         var lastVideoHeight: Int = 1200
+        var lastVideoFrameId: UInt32 = 0
         var hasActiveCrispTile: Bool = false
         var isAdaptingDisplay: Bool = false
         var isUsingH264Stream: Bool = false
         var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
         var fpsWindowFrames: Int = 0
         var latestDecodeMs: Double = 0
+
+        mutating func recordFrameForFPS(now: CFAbsoluteTime) -> Double? {
+            fpsWindowFrames += 1
+            let elapsed = now - fpsWindowStart
+            guard elapsed >= 1.0 else { return nil }
+            let fps = Double(fpsWindowFrames) / elapsed
+            fpsWindowFrames = 0
+            fpsWindowStart = now
+            return fps
+        }
+    }
+
+    private enum TaskKey: Hashable {
+        case connect
+        case wsConnectTimeout
+        case quicConnectTimeout
+        case quicUpgrade
+        case ping
+        case reconnect
+        case livenessWatchdog
+        case displayAdaptationTimeout
+        case displayAdaptationSettle
+        case toastClear
+        case badgeClear
+        case fileOfferDismiss
+        case incomingFileTimeout
+        case outgoingFileResultTimeout
+        case diagnosticsTimeout
+        case autoUnlock
+    }
+
+    private struct TaskBag<Key: Hashable> {
+        private var storage: [Key: Task<Void, Never>] = [:]
+
+        mutating func replace(_ key: Key, operation: @escaping @MainActor () async -> Void) {
+            storage[key]?.cancel()
+            storage[key] = Task { await operation() }
+        }
+
+        mutating func cancel(_ key: Key) {
+            storage.removeValue(forKey: key)?.cancel()
+        }
+
+        mutating func cancelAll(excluding excluded: Set<Key> = []) {
+            for key in Array(storage.keys) where !excluded.contains(key) {
+                storage.removeValue(forKey: key)?.cancel()
+            }
+        }
+
+        func contains(_ key: Key) -> Bool {
+            storage[key] != nil
+        }
     }
 
     private let hotPathLock = OSAllocatedUnfairLock(initialState: HotPathState())
@@ -251,30 +335,21 @@ public final class RemoteClient: ObservableObject {
         hotPathLock.withLockUnchecked { $0.directVideoHandler = handler }
     }
 
+    public let diagnosticLog = DiagnosticLog()
     private let probeSession: URLSession
-    private let wsQueue = DispatchQueue(label: "com.sunwujie.justremote.ios.ws", qos: .userInteractive)
-    private var wsConnection: NWConnection?
-    private var wsConnectTimeoutTask: Task<Void, Never>?
+    private var activeTransportClient: (any RemoteTransportClient)?
+    private var tasks = TaskBag<TaskKey>()
+    private var attemptedQUICForCurrentConnect: Bool = false
+    private var activeCandidate: SavedMacHost.ProbeCandidate?
     private var activePairingToken: String = ""
     private var pendingUnpersistedHost: SavedMacHost?
-    private var pendingE2EESession: E2EESession?
-    private var activeE2EESession: E2EESession?
-    private var connectTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
-    private var reconnectTask: Task<Void, Never>?
-    private var livenessWatchdogTask: Task<Void, Never>?
-    private var lanUpgradeProbeTask: Task<Void, Never>?
-    private var displayAdaptationTimeoutTask: Task<Void, Never>?
-    private var displayAdaptationSettleTask: Task<Void, Never>?
-    private var toastClearTask: Task<Void, Never>?
-    private var badgeClearTask: Task<Void, Never>?
-    private var fileOfferDismissTask: Task<Void, Never>?
-    private var incomingFileTimeoutTask: Task<Void, Never>?
-    private var outgoingFileResultTimeoutTask: Task<Void, Never>?
+    private var pendingDiagnosticsContinuation: CheckedContinuation<String?, Never>?
     private var activeIncomingFile: IncomingFileTransfer?
     /// Per-chunk inactivity timeout for Mac -> iPhone file fetch (reset on every chunk so slow 5G works smoothly).
     public var incomingFileIdleTimeoutSeconds: TimeInterval = 15.0
     private var lockEpoch: Int = 0
+    private var lastSentCursorVisible: Bool?
+    private var smoothedRttMs: Double?
 
     private final class IncomingFileTransfer {
         let id: String
@@ -308,7 +383,6 @@ public final class RemoteClient: ObservableObject {
         }
     }
     private var autoUnlockEpochTriggered: Int = 0
-    private var autoUnlockTask: Task<Void, Never>?
 
     private var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "com.sunwujie.justremote.ios.netpath", qos: .utility)
@@ -316,11 +390,13 @@ public final class RemoteClient: ObservableObject {
     private var lastNetworkSatisfied: Bool = true
     private var lastInterfaceTypes: Set<NWInterface.InterfaceType> = []
     private nonisolated(unsafe) var intentObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var dictationSuspendObserver: NSObjectProtocol?
 
     private var sessionNonce: UInt64 = 0
     private var reconnectAttempt: Int = 0
     private var shouldMaintainConnection: Bool = false
+    /// True while the user's session is active (including temporary auto-reconnect attempts);
+    /// becomes false on explicit disconnect or unrecoverable auth/session teardown.
+    public var isMaintainingConnection: Bool { shouldMaintainConnection }
     private var isManualDisconnect: Bool = false
     private var isAppInForeground: Bool = true
     private var hasHandledAutoLaunch: Bool = false
@@ -329,15 +405,12 @@ public final class RemoteClient: ObservableObject {
     private var lastBaseFrameId: UInt32 = 0
     private var allowHEVCForSession: Bool = true
     private var hevcFailureCount: Int = 0
-    private var lastRecoveryRequestTime: CFAbsoluteTime = 0
     private var lastLocalMoveTimestamp: CFAbsoluteTime = 0
     private var desiredVirtualDisplaySize: (width: Int, height: Int, scale: Int)?
     private var appliedVirtualDisplayOnSession: (width: Int, height: Int, scale: Int)?
-    private var hasCompletedInitialDisplaySync: Bool = false
+    @Published public private(set) var hasCompletedInitialDisplaySync: Bool = false
     private var expectedDisplayAspectRatio: Double?
     private var adaptationStartFrameId: UInt32 = 0
-    private var fpsWindowStart: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-    private var fpsWindowFrames: Int = 0
     private var lastSentViewport: ViewportRect = .full
 
     public init(hostStore: HostStore = HostStore(), processArguments: [String] = ProcessInfo.processInfo.arguments) {
@@ -345,9 +418,10 @@ public final class RemoteClient: ObservableObject {
 
         let pConfig = URLSessionConfiguration.ephemeral
         pConfig.waitsForConnectivity = false
-        pConfig.timeoutIntervalForRequest = 2.5
-        pConfig.timeoutIntervalForResource = 3.0
+        pConfig.timeoutIntervalForRequest = 4.0
+        pConfig.timeoutIntervalForResource = 4.5
         self.probeSession = URLSession(configuration: pConfig)
+        HardwareVideoDecoder.warmUpHardwareDecodeCapabilities()
 
         self.launchAutoConnectURL = Self.parseArgument("-JRAutoConnectURL", from: processArguments)
         if let hoverVal = Self.parseArgument("-JRMockHover", from: processArguments) {
@@ -357,7 +431,6 @@ public final class RemoteClient: ObservableObject {
         }
 
         self.isAudioMuted = hostStore.preferences.audioMuted
-        HapticFeedback.isEnabled = hostStore.preferences.hapticsEnabled
         startNetworkPathMonitor()
 
         self.intentObserver = NotificationCenter.default.addObserver(
@@ -369,26 +442,14 @@ public final class RemoteClient: ObservableObject {
                 self?.connectPrimaryHostFromIntent()
             }
         }
-
-        let playerForDictation = self.audioPlayer
-        self.dictationSuspendObserver = NotificationCenter.default.addObserver(
-            forName: .justRemoteSuspendAudioForDictation,
-            object: nil,
-            queue: nil
-        ) { _ in
-            playerForDictation.suspendSynchronouslyForDictation()
-        }
     }
 
     deinit {
         if let observer = intentObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        if let observer = dictationSuspendObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
         pathMonitor?.cancel()
-        wsConnection?.cancel()
+        activeTransportClient?.cancel()
         probeSession.invalidateAndCancel()
     }
 
@@ -471,7 +532,7 @@ public final class RemoteClient: ObservableObject {
         hasCompletedInitialDisplaySync = false
         preparePiPAudioSession()
         startConnectionAttempt(for: host, isReconnect: false)
-        armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: nil, timeoutSeconds: 3.0)
+        armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: nil)
     }
 
     /// Persists the user's settled reading zoom scale for the active Mac host (`1.0×` clears saved zoom).
@@ -484,8 +545,8 @@ public final class RemoteClient: ObservableObject {
 
     /// Activates the `.playback` (`moviePlayback`, no `.mixWithOthers`) audio session before
     /// `AVPictureInPictureController` initializes so automatic inline PiP is immediately eligible.
-    public func preparePiPAudioSession() {
-        audioPlayer.activatePiPAudioSession { [weak self] in
+    public func preparePiPAudioSession(forcePlaybackCategory: Bool = false) {
+        audioPlayer.activatePiPAudioSession(forcePlaybackCategory: forcePlaybackCategory) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.shouldMaintainConnection else { return }
                 self.isAudioSessionReadyForPiP = true
@@ -500,22 +561,37 @@ public final class RemoteClient: ObservableObject {
         audioPlayer.suspendSynchronouslyForDictation()
     }
 
+    /// Resumes Mac playback inside the active `.playAndRecord` session after `PhoneMicStreamer` starts,
+    /// preserving `.playAndRecord` (`AudioPlayer.shouldPreserveRecordCategory`).
+    public func resumeAudioAfterPhoneMicStart() {
+        guard connectionState.isConnected, audioEnabled, !isAudioMuted else { return }
+        audioPlayer.setMuted(false)
+        audioPlayer.start()
+    }
+
     /// Restores `.playback` (`.moviePlayback`) audio session & Mac audio engine cleanly
-    /// immediately after keyboard-free `VoiceDictationEngine` finishes recording.
+    /// immediately after `VoiceDictationEngine` or `PhoneMicStreamer` finishes recording.
     public func restoreAudioAfterDictation() {
         guard shouldMaintainConnection else { return }
-        preparePiPAudioSession()
+        preparePiPAudioSession(forcePlaybackCategory: true)
         if connectionState.isConnected && audioEnabled {
             audioPlayer.setMuted(isAudioMuted)
             audioPlayer.start()
         }
     }
 
+    public nonisolated func logDiagnostic(_ category: String, _ message: String) {
+        let cleanCategory = DiagnosticLog.sanitize(category, maxLength: 24)
+        let cleanMessage = DiagnosticLog.sanitize(message, maxLength: 180)
+        guard !cleanCategory.isEmpty, !cleanMessage.isEmpty else { return }
+        diagnosticLog.record(cleanCategory, cleanMessage)
+    }
+
     public func disconnect() {
+        diagnosticLog.record("session", "disconnect userRequested")
         isManualDisconnect = true
         shouldMaintainConnection = false
         reconnectAttempt = 0
-        sessionNonce &+= 1
         tearDownSocket(clearState: true)
         connectionState = .disconnected
         pendingUnpersistedHost = nil
@@ -539,11 +615,10 @@ public final class RemoteClient: ObservableObject {
                     // Re-arm `.playback` audio session so automatic inline PiP stays ready even if another app took audio focus.
                     preparePiPAudioSession()
                     // Recover hardware AVSampleBufferVideoRenderer cleanly after iOS background suspension,
-                    // and verify socket liveness within 1.2s so stale TCP connections trigger instant reconnect.
+                    // then check whether the existing socket is still receiving data.
                     videoDecoder.reset(clearParameterSets: false)
                     onRequiresDisplayLayerFlush?()
                     sendAction(.requestKeyframe)
-                    requestCrisp(viewport: lastSentViewport)
                     armLivenessWatchdog(reason: L10n.tr("网络已恢复，正在重连", "Connection stale after resume"))
                 }
                 if audioEnabled {
@@ -559,8 +634,7 @@ public final class RemoteClient: ObservableObject {
             // Keep AVAudioSession + audioPlayer alive while connected so iOS automatic PiP
             // starts smoothly when switching to WeChat / Home Screen and streams live in background.
             if !isPiPActive {
-                livenessWatchdogTask?.cancel()
-                livenessWatchdogTask = nil
+                tasks.cancel(.livenessWatchdog)
             }
             if !connectionState.isConnected {
                 audioPlayer.stop(deactivateSession: true)
@@ -568,12 +642,28 @@ public final class RemoteClient: ObservableObject {
         }
     }
 
-    /// Call when `AVSampleBufferVideoRenderer` reports `requiresFlushToResumeDecoding` or `.failed`.
-    /// Preserves the last rendered crisp tile during recovery (zero black flash) and automatically
-    /// falls back from HEVC to H.264 if hardware HEVC decode fails on the device.
+    /// RTT-adaptive cooldown for recovery keyframe requests so high-latency DERP links don't stack
+    /// duplicate IDR requests before the first keyframe can finish flying back.
+    public nonisolated static func recoveryKeyframeCooldownSeconds(rttMs: Int?) -> TimeInterval {
+        let rttSec = Double(max(0, rttMs ?? 0)) / 1000.0
+        return min(2.5, max(0.35, rttSec * 1.5))
+    }
+
+    // A renderer reset and the deltas already in flight can signal the same missing keyframe.
+    private nonisolated func shouldRequestRecoveryKeyframe(nonce: UInt64) -> Bool {
+        hotPathLock.withLockUnchecked { state in
+            let now = CFAbsoluteTimeGetCurrent()
+            let cooldown = Self.recoveryKeyframeCooldownSeconds(rttMs: state.latestRTTMs)
+            guard state.sessionNonce == nonce, now - state.lastKeyframeRequestTime >= cooldown else { return false }
+            state.lastKeyframeRequestTime = now
+            return true
+        }
+    }
+
+    /// Keep the last crisp tile during recovery. A hardware HEVC failure triggers H.264 fallback.
     public func reportVideoRendererFailure(encoding: BinaryFrameEncoding? = nil) {
+        diagnosticLog.record("video", "rendererFailure enc=\(encoding?.rawValue ?? 0)")
         hasConfirmedVideoFrame = false
-        let now = CFAbsoluteTimeGetCurrent()
 
         if encoding == .hevcAnnexB && allowHEVCForSession {
             hevcFailureCount += 1
@@ -586,13 +676,8 @@ public final class RemoteClient: ObservableObject {
         videoDecoder.reset(clearParameterSets: false)
         onRequiresDisplayLayerFlush?()
 
-        guard connectionState.isConnected, (now - lastRecoveryRequestTime) >= 0.35 else { return }
-        lastRecoveryRequestTime = now
+        guard connectionState.isConnected, shouldRequestRecoveryKeyframe(nonce: sessionNonce) else { return }
         sendAction(.requestKeyframe)
-    }
-
-    public func recoverVideoPipeline() {
-        reportVideoRendererFailure(encoding: nil)
     }
 
     /// Called by `RemoteCanvasContainer` strictly AFTER `AVSampleBufferVideoRenderer.enqueue` succeeds
@@ -615,33 +700,66 @@ public final class RemoteClient: ObservableObject {
         guard connectionState.isConnected else { return }
         armDisplayAdaptation(
             reason: hasCompletedInitialDisplaySync ? .layoutChange : .initialConnect,
-            expectedAspectRatio: expectedAspectRatio,
-            timeoutSeconds: 2.0
+            expectedAspectRatio: expectedAspectRatio
         )
+    }
+
+    private var latestVideoFrameId: UInt32 {
+        let hotId = hotPathLock.withLockUnchecked { $0.lastVideoFrameId }
+        return max(lastBaseFrameId, hotId)
+    }
+
+    public nonisolated static func shouldAcceptCrispTile(
+        tileFrameId: UInt32,
+        isForced: Bool,
+        lastBaseFrameId: UInt32,
+        lastVideoFrameId: UInt32,
+        hasActiveCrispTile: Bool = false,
+        rttMs: Int? = nil
+    ) -> Bool {
+        if isForced { return true }
+        let latest = max(lastBaseFrameId, lastVideoFrameId)
+        if !hasActiveCrispTile {
+            // While showing a lossy video frame (no crisp overlay yet), tolerate up to 1 RTT of
+            // 60fps video frames (clamped 1...4) emitted concurrently while the crisp tile encodes/transits.
+            let maxLag = UInt32(min(4, max(1, Int(ceil(Double(max(0, rttMs ?? 30)) / 16.7)))))
+            return latest <= tileFrameId || (latest - tileFrameId) <= maxLag
+        }
+        return tileFrameId >= latest
+    }
+
+    public nonisolated static func displayAdaptationTimeoutSeconds(rttMs: Int?) -> Double {
+        let rttSec = Double(max(0, rttMs ?? 30)) / 1_000.0
+        return min(5.0, max(2.0, rttSec * 4.0 + 1.5))
     }
 
     private func armDisplayAdaptation(
         reason: DisplayAdaptationReason,
         expectedAspectRatio: Double?,
-        timeoutSeconds: Double = 2.0
+        timeoutSeconds: Double? = nil
     ) {
-        displayAdaptationSettleTask?.cancel()
-        displayAdaptationSettleTask = nil
+        let resolvedTimeout = timeoutSeconds ?? Self.displayAdaptationTimeoutSeconds(rttMs: rttMs)
+        tasks.cancel(.displayAdaptationSettle)
         adaptingDisplayReason = reason
         isAdaptingDisplay = true
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = true }
         if let expectedAspectRatio, expectedAspectRatio > 0 {
             expectedDisplayAspectRatio = expectedAspectRatio
         }
-        adaptationStartFrameId = lastBaseFrameId
+        adaptationStartFrameId = latestVideoFrameId
 
         let armedNonce = sessionNonce
-        displayAdaptationTimeoutTask?.cancel()
-        displayAdaptationTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
+        tasks.replace(.displayAdaptationTimeout) { [weak self] in
+            try? await Task.sleep(for: .seconds(resolvedTimeout))
             guard !Task.isCancelled, let self, self.sessionNonce == armedNonce else { return }
             self.finishDisplayAdaptationImmediately()
         }
+    }
+
+    var videoMatchesExpectedAspect: Bool {
+        guard let expected = expectedDisplayAspectRatio, videoDimensions.height > 0 else { return false }
+        let actual = videoDimensions.width / videoDimensions.height
+        return abs(actual - expected) <= expected * 0.08
     }
 
     private func checkDisplayAdaptationComplete(frameId: UInt32) {
@@ -653,17 +771,15 @@ public final class RemoteClient: ObservableObject {
             return
         }
 
-        if activeTarget?.type != .window, let expected = expectedDisplayAspectRatio, expected > 0 {
-            let actual = Double(videoDimensions.width) / Double(videoDimensions.height)
-            let relativeDiff = abs(actual - expected) / max(expected, 0.01)
-            guard relativeDiff <= 0.08 else { return }
+        if activeTarget?.type != .window, expectedDisplayAspectRatio != nil {
+            guard videoMatchesExpectedAspect else { return }
         }
 
         // Start the 60ms CoreAnimation commit lift timer ONCE on the very first aspect-matched frame;
         // never cancel/reset it on subsequent 60fps video frames!
-        guard displayAdaptationSettleTask == nil else { return }
+        guard !tasks.contains(.displayAdaptationSettle) else { return }
         let armedNonce = sessionNonce
-        displayAdaptationSettleTask = Task { [weak self] in
+        tasks.replace(.displayAdaptationSettle) { [weak self] in
             try? await Task.sleep(for: .milliseconds(60))
             guard !Task.isCancelled, let self, self.sessionNonce == armedNonce else { return }
             self.finishDisplayAdaptationImmediately()
@@ -671,14 +787,31 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func finishDisplayAdaptationImmediately() {
-        displayAdaptationTimeoutTask?.cancel()
-        displayAdaptationTimeoutTask = nil
-        displayAdaptationSettleTask?.cancel()
-        displayAdaptationSettleTask = nil
+        tasks.cancel(.displayAdaptationTimeout)
+        tasks.cancel(.displayAdaptationSettle)
         isAdaptingDisplay = false
         hotPathLock.withLockUnchecked { $0.isAdaptingDisplay = false }
         hasCompletedInitialDisplaySync = true
         expectedDisplayAspectRatio = nil
+    }
+
+    private func makeClientHelloMessage(
+        hevc: Bool,
+        hevc444: Bool = false,
+        hevc42210: Bool = false
+    ) -> ClientMessageEncoder.ClientHelloMessage {
+        ClientMessageEncoder.ClientHelloMessage(
+            capabilities: ClientHelloCapabilitiesPayload(
+                webcodecs: true,
+                hevc: hevc,
+                hevc444: hevc444,
+                hevc42210: hevc42210,
+                crispQoiLzfse: true,
+                h264Profiles: ["avc1.640032", "avc1.640028"],
+                decoupledCursor: true,
+                dirtyRects: true
+            )
+        )
     }
 
     private func negotiateH264Fallback() {
@@ -687,25 +820,47 @@ public final class RemoteClient: ObservableObject {
         videoDecoder.reset(clearParameterSets: true)
         onRequiresDisplayLayerFlush?()
         guard connectionState.isConnected else { return }
-        lastRecoveryRequestTime = CFAbsoluteTimeGetCurrent()
-        sendControl(ClientMessageEncoder.ClientHelloMessage(
-            capabilities: ClientHelloCapabilitiesPayload(
-                webcodecs: true,
-                hevc: false,
-                h264Profiles: ["avc1.640032", "avc1.640028"],
-                decoupledCursor: true,
-                dirtyRects: true
-            )
-        ))
+        hotPathLock.withLockUnchecked { $0.lastKeyframeRequestTime = CFAbsoluteTimeGetCurrent() }
+        sendControl(makeClientHelloMessage(hevc: false))
         sendAction(.requestKeyframe)
+    }
+
+    /// Clamps requested logical dimensions into `[380, 1920]` while preserving aspect ratio and even 2-pixel alignment.
+    public nonisolated static func clampVirtualDisplayLogicalSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let minDim = 380.0
+        let maxDim = 1920.0
+        var w = Double(max(1, width))
+        var h = Double(max(1, height))
+        let maxSide = max(w, h)
+        if maxSide > maxDim {
+            let down = maxDim / maxSide
+            w *= down
+            h *= down
+        }
+        let minSide = min(w, h)
+        if minSide < minDim {
+            let up = minDim / minSide
+            w *= up
+            h *= up
+            let newMax = max(w, h)
+            if newMax > maxDim {
+                let down = maxDim / newMax
+                w *= down
+                h *= down
+            }
+        }
+        let evenW = max(Int(minDim), min(Int(maxDim), Int(w.rounded()) & ~1))
+        let evenH = max(Int(minDim), min(Int(maxDim), Int(h.rounded()) & ~1))
+        return (evenW, evenH)
     }
 
     /// Requests macOS to enable/resize or disable an adaptive Retina HiDPI virtual display matching
     /// iPhone Duo's live viewport aspect ratio (zero black bars, zero stretching).
     /// Automatically remembered and re-applied on reconnect.
     public func setVirtualDisplay(enabled: Bool, width: Int, height: Int, scale: Double = 2.0) {
-        let clampedW = max(640, min(1920, width)) & ~1
-        let clampedH = max(640, min(1920, height)) & ~1
+        let clamped = Self.clampVirtualDisplayLogicalSize(width: width, height: height)
+        let clampedW = clamped.width
+        let clampedH = clamped.height
         let clampedScale = max(1, min(3, Int(scale.rounded())))
 
         if enabled {
@@ -740,8 +895,7 @@ public final class RemoteClient: ObservableObject {
             if shouldShowVeil {
                 armDisplayAdaptation(
                     reason: hasCompletedInitialDisplaySync ? .layoutChange : .initialConnect,
-                    expectedAspectRatio: targetAspect,
-                    timeoutSeconds: 2.0
+                    expectedAspectRatio: targetAspect
                 )
             }
         } else {
@@ -786,6 +940,69 @@ public final class RemoteClient: ObservableObject {
         HapticFeedback.selection()
     }
 
+    /// Toggles Mac virtual microphone input forwarding (`setMic`).
+    /// Returns `true` when accepted, or `false` if blocked (observe-only / disconnected / driver not installed).
+    @discardableResult
+    public func setPhoneMicEnabled(_ enabled: Bool, switchDefault: Bool = true) -> Bool {
+        if enabled {
+            guard connectionState.isConnected, !isObserveOnly else { return false }
+            guard isMicDriverInstalled else {
+                showToast(
+                    .info,
+                    L10n.tr(
+                        "请先在 Mac 菜单栏轻远控中点击“安装虚拟麦克风”",
+                        "Install Virtual Microphone from JustRemote in your Mac menu bar first."
+                    )
+                )
+                return false
+            }
+            isPhoneMicEnabled = true
+            sendAction(.setMic, params: [
+                "enabled": "true",
+                "switchDefault": switchDefault ? "true" : "false"
+            ])
+            return true
+        } else {
+            let wasEnabled = isPhoneMicEnabled
+            isPhoneMicEnabled = false
+            if connectionState.isConnected && wasEnabled {
+                sendAction(.setMic, params: [
+                    "enabled": "false",
+                    "switchDefault": switchDefault ? "true" : "false"
+                ])
+            }
+            return true
+        }
+    }
+
+    /// Sends a 20 ms `BinaryFrameType.micAudio` packet to Mac over the active encrypted transport
+    /// (QUIC stream `0x04` or WebSocket E2EE binary, both backed by bounded 12-packet `AudioFrameSendQueue`).
+    public nonisolated func sendMicAudioFrame(_ payload: Data) {
+        hotPathLock.withLockUnchecked { $0.transport }?.sendAudioBinary(payload)
+    }
+
+    /// Toggles whether Mac automatically locks its screen after this controller disconnects.
+    public func setAutoLockOnDisconnect(_ enabled: Bool) {
+        guard !isObserveOnly else { return }
+        autoLockOnDisconnect = enabled
+        sendAction(.setAutoLockOnDisconnect, params: [
+            "enabled": enabled ? "true" : "false"
+        ])
+    }
+
+    /// Dynamically shows or hides Mac's captured system cursor (`SCStreamConfiguration.showsCursor`).
+    public func setCursorVisible(_ visible: Bool) {
+        guard connectionState.isConnected,
+              hello?.capabilities?.features.contains("cursorVisibility") == true else {
+            return
+        }
+        guard lastSentCursorVisible != visible else { return }
+        lastSentCursorVisible = visible
+        sendAction(.setCursorVisible, params: [
+            "visible": visible ? "true" : "false"
+        ])
+    }
+
     /// Toggles Mac fail-safe privacy curtain mode (physical Mac screens pitch-black, remote stream clear).
     public func setPrivacyMode(enabled: Bool) {
         privacyModeEnabled = enabled
@@ -807,23 +1024,82 @@ public final class RemoteClient: ObservableObject {
         isPiPActive = enabled
         guard connectionState.isConnected else { return }
         sendAction(.setPiPMode, params: ["enabled": enabled ? "true" : "false"])
-        if !enabled {
-            requestCrisp(viewport: lastSentViewport)
-        }
     }
 
     // MARK: - Protocol Control Actions
 
-    public func selectTarget(_ target: ActiveTarget) {
+    public var viewDisplayMode: ViewDisplayMode {
+        activeTarget?.type == .window ? .windowFocus : .fullDesktop
+    }
+
+    private func resetVideoPipelineForTargetSwitch() {
         cancelAllTouchInput()
-        activeTarget = target
         hasConfirmedVideoFrame = false
         latestCrispTile = nil
         hotPathLock.withLockUnchecked { $0.hasActiveCrispTile = false }
         videoDecoder.invalidateCrispBacking()
         videoDecoder.reset(clearParameterSets: false)
         onRequiresDisplayLayerFlush?()
+    }
+
+    /// Peer View Mode toggle (`完整桌面` ↔ `单窗专注`): switches cleanly on hosts supporting `"windowFocusMode"`,
+    /// falling back gracefully to `focusWindow` / `selectTarget` on older hosts.
+    public func setViewDisplayMode(_ mode: ViewDisplayMode, width: Int, height: Int) {
+        guard connectionState.isConnected, !isObserveOnly else { return }
+        diagnosticLog.record("view", "mode=\(mode.rawValue) target=\(width)x\(height)")
+        let features = hello?.capabilities?.features ?? []
+        if features.contains("windowFocusMode") {
+            resetVideoPipelineForTargetSwitch()
+            sendAction(.setWindowFocusMode, params: [
+                "enabled": (mode == .windowFocus) ? "true" : "false",
+                "width": "\(width)",
+                "height": "\(height)"
+            ])
+            return
+        }
+        switch mode {
+        case .windowFocus:
+            if let firstWindow = windows.first {
+                focusWindow(id: firstWindow.id, width: width, height: height)
+            }
+        case .fullDesktop:
+            exitWindowFocus()
+        }
+    }
+
+    public func selectTarget(_ target: ActiveTarget) {
+        activeTarget = target
+        resetVideoPipelineForTargetSwitch()
         sendControl(ClientMessageEncoder.SelectTargetMessage(target: target))
+    }
+
+    /// Enters Single-Window Focus Mode: resizes & captures the chosen Mac window to fit the phone viewport
+    /// (falling back cleanly to plain `selectTarget(.window)` on older hosts without `"windowFocus"`).
+    public func focusWindow(id: UInt32, width: Int, height: Int) {
+        guard connectionState.isConnected, !isObserveOnly else { return }
+        if hello?.capabilities?.features.contains("windowFocus") != true {
+            selectTarget(ActiveTarget(type: .window, id: id))
+            return
+        }
+        resetVideoPipelineForTargetSwitch()
+        sendAction(.focusWindow, params: [
+            "id": "\(id)",
+            "width": "\(width)",
+            "height": "\(height)"
+        ])
+    }
+
+    /// Exits Single-Window Focus Mode, restoring the Mac window's original frame and returning to full display capture.
+    public func exitWindowFocus() {
+        guard connectionState.isConnected, !isObserveOnly else { return }
+        if hello?.capabilities?.features.contains("windowFocus") != true {
+            if let fallback = displays.first(where: \.isMain) ?? displays.first {
+                selectTarget(ActiveTarget(type: .display, id: fallback.id))
+            }
+            return
+        }
+        resetVideoPipelineForTargetSwitch()
+        sendAction(.exitFocusWindow)
     }
 
     public func sendViewport(_ rect: ViewportRect) {
@@ -832,44 +1108,67 @@ public final class RemoteClient: ObservableObject {
         sendControl(ClientMessageEncoder.ViewportMessage(rect: clamped))
     }
 
-    public func sendMouseMove(nx: Double, ny: Double) {
-        guard !isObserveOnly else { return }
-        let cx = clamp01(nx)
-        let cy = clamp01(ny)
+    /// Computes how long after local pointer activity stale Mac-echoed cursor `(x, y)` updates are suppressed
+    /// while still allowing live `shape` / `visible` updates. Anchors to measured RTT so high-latency DERP
+    /// links never snap the cursor backward to half-second-old server echoes.
+    public nonisolated static func cursorEchoSuppressionWindow(rttMs: Int?) -> TimeInterval {
+        let rttSec = Double(max(0, rttMs ?? 40)) / 1000.0
+        return min(1.8, max(0.16, rttSec * 1.5 + 0.10))
+    }
+
+    private func sendPointerEvent<T: Encodable>(
+        nx: Double,
+        ny: Double,
+        updateLocalCursor: Bool = false,
+        allowInObserveOnly: Bool = false,
+        build: (Double, Double) -> T
+    ) {
+        guard allowInObserveOnly || !isObserveOnly else { return }
+        let cx = JustRemoteProtocol.clamp01(nx)
+        let cy = JustRemoteProtocol.clamp01(ny)
         lastLocalMoveTimestamp = CFAbsoluteTimeGetCurrent()
-        cursorState.x = cx
-        cursorState.y = cy
-        cursorState.isLocalOverride = true
-        onCursorUpdate?(cursorState)
-        sendControl(ClientMessageEncoder.MouseMoveMessage(x: cx, y: cy))
+        if updateLocalCursor {
+            cursorState.x = cx
+            cursorState.y = cy
+            cursorState.isLocalOverride = true
+            onCursorUpdate?(cursorState)
+        }
+        sendControl(build(cx, cy))
+    }
+
+    private func sendKeyEvent(_ type: String, key: String, code: String, modifiers: [String], allowInObserveOnly: Bool = false) {
+        guard allowInObserveOnly || !isObserveOnly else { return }
+        sendControl(ClientMessageEncoder.KeyMessage(type: type, key: key, code: code, modifiers: modifiers))
+    }
+
+    public func sendMouseMove(nx: Double, ny: Double) {
+        sendPointerEvent(nx: nx, ny: ny, updateLocalCursor: true) { x, y in
+            ClientMessageEncoder.MouseMoveMessage(x: x, y: y)
+        }
     }
 
     public func sendMouseDown(nx: Double, ny: Double, button: RemoteMouseButton = .left) {
-        guard !isObserveOnly else { return }
-        let cx = clamp01(nx)
-        let cy = clamp01(ny)
-        sendControl(ClientMessageEncoder.MouseButtonMessage(type: "mouseDown", x: cx, y: cy, button: button))
+        sendPointerEvent(nx: nx, ny: ny) { x, y in
+            ClientMessageEncoder.MouseButtonMessage(type: "mouseDown", x: x, y: y, button: button)
+        }
     }
 
     public func sendMouseUp(nx: Double, ny: Double, button: RemoteMouseButton = .left) {
-        guard !isObserveOnly else { return }
-        let cx = clamp01(nx)
-        let cy = clamp01(ny)
-        sendControl(ClientMessageEncoder.MouseButtonMessage(type: "mouseUp", x: cx, y: cy, button: button))
+        sendPointerEvent(nx: nx, ny: ny, allowInObserveOnly: true) { x, y in
+            ClientMessageEncoder.MouseButtonMessage(type: "mouseUp", x: x, y: y, button: button)
+        }
     }
 
     public func sendClick(nx: Double, ny: Double, button: RemoteMouseButton = .left, clickCount: Int = 1) {
-        guard !isObserveOnly else { return }
-        let cx = clamp01(nx)
-        let cy = clamp01(ny)
-        sendControl(ClientMessageEncoder.ClickMessage(x: cx, y: cy, button: button, clickCount: clickCount))
+        sendPointerEvent(nx: nx, ny: ny) { x, y in
+            ClientMessageEncoder.ClickMessage(x: x, y: y, button: button, clickCount: clickCount)
+        }
     }
 
     public func sendRightClick(nx: Double, ny: Double) {
-        guard !isObserveOnly else { return }
-        let cx = clamp01(nx)
-        let cy = clamp01(ny)
-        sendControl(ClientMessageEncoder.RightClickMessage(x: cx, y: cy))
+        sendPointerEvent(nx: nx, ny: ny) { x, y in
+            ClientMessageEncoder.RightClickMessage(x: x, y: y)
+        }
     }
 
     public func sendScroll(
@@ -880,30 +1179,24 @@ public final class RemoteClient: ObservableObject {
         phase: RemoteScrollPhase = .none,
         momentumPhase: RemoteMomentumScrollPhase = .none
     ) {
-        guard !isObserveOnly else { return }
-        sendControl(ClientMessageEncoder.ScrollMessage(
-            x: clamp01(nx),
-            y: clamp01(ny),
-            dx: dx,
-            dy: dy,
-            phase: phase,
-            momentumPhase: momentumPhase
-        ))
+        sendPointerEvent(nx: nx, ny: ny) { x, y in
+            ClientMessageEncoder.ScrollMessage(
+                x: x, y: y, dx: dx, dy: dy, phase: phase, momentumPhase: momentumPhase
+            )
+        }
     }
 
     public func sendKeyDown(key: String, code: String, modifiers: [String] = []) {
-        guard !isObserveOnly else { return }
-        sendControl(ClientMessageEncoder.KeyMessage(type: "keyDown", key: key, code: code, modifiers: modifiers))
+        sendKeyEvent("keyDown", key: key, code: code, modifiers: modifiers)
     }
 
     public func sendKeyUp(key: String, code: String, modifiers: [String] = []) {
-        guard !isObserveOnly else { return }
-        sendControl(ClientMessageEncoder.KeyMessage(type: "keyUp", key: key, code: code, modifiers: modifiers))
+        // Always allow releasing keys (even if observe-only just engaged) so Mac never gets stuck modifiers.
+        sendKeyEvent("keyUp", key: key, code: code, modifiers: modifiers, allowInObserveOnly: true)
     }
 
     public func sendKeyCombo(key: String, code: String, modifiers: [String] = []) {
-        guard !isObserveOnly else { return }
-        sendControl(ClientMessageEncoder.KeyMessage(type: "keyCombo", key: key, code: code, modifiers: modifiers))
+        sendKeyEvent("keyCombo", key: key, code: code, modifiers: modifiers)
     }
 
     /// Injects committed UTF-8 text from the native iOS keyboard, third-party IME, or voice dictation
@@ -913,47 +1206,21 @@ public final class RemoteClient: ObservableObject {
         sendControl(ClientMessageEncoder.PromptInjectMessage(text: text, submit: submit))
     }
 
-    /// Atomically deletes `deleteCount` trailing characters on Mac and injects `insertText`
-    /// within a single serialized FIFO operation (zero duplication during streaming Voice ASR revisions).
-    public func sendTextDiff(deleteCount: Int, insertText: String) {
-        guard !isObserveOnly else { return }
-        let clampedDelete = max(0, deleteCount)
-        if clampedDelete == 0 && insertText.isEmpty {
-            return
-        }
-        if clampedDelete == 1 && insertText.isEmpty {
-            sendKeyCombo(key: "Backspace", code: "Backspace", modifiers: [])
-            return
-        }
-        sendControl(ClientMessageEncoder.PromptInjectMessage(
-            text: insertText,
-            submit: false,
-            deleteCount: clampedDelete > 0 ? clampedDelete : nil
-        ))
-    }
-
-    public func setQuality(_ mode: QualityMode) {
-        qualityMode = mode
-        sendControl(ClientMessageEncoder.SetQualityMessage(mode: mode))
-    }
-
     public func requestCrisp(viewport: ViewportRect? = nil) {
         sendControl(ClientMessageEncoder.RequestCrispMessage(viewport: viewport?.clamped()))
     }
 
     /// Writes `text` to the Mac clipboard and pastes (`⌘V`) at the focused Mac cursor in one step.
-    /// Text MUST be supplied directly from Apple's native `PasteButton` so iOS
-    /// never triggers a system "Allow Paste" permission alert.
     public func pasteClipboardToMac(_ text: String) {
         guard !isObserveOnly, !text.isEmpty else { return }
         sendControl(ClientMessageEncoder.ClipboardSetMessage(text: text, paste: true))
         HapticFeedback.light()
     }
 
-    /// Writes an image from native `PasteButton` to the Mac clipboard as PNG (`<= 6 MB`) and pastes (`⌘V`).
+    /// Writes an image from the iPhone clipboard to the Mac clipboard as PNG (`<= 6 MB`) and pastes (`⌘V`).
     public func pasteImageToMac(_ rawData: Data) {
         guard !isObserveOnly, connectionState.isConnected, !rawData.isEmpty else { return }
-        let maxBytes = 6 * 1024 * 1024
+        let maxBytes = JustRemoteProtocol.maxClipboardImageBytes
         let expectedNonce = sessionNonce
 
         Task { [weak self] in
@@ -1015,8 +1282,8 @@ public final class RemoteClient: ObservableObject {
             if didStartScope { url.stopAccessingSecurityScopedResource() }
         }
 
-        let maxBytes = 50 * 1024 * 1024
-        let chunkBytes = 512 * 1024
+        let maxBytes = JustRemoteProtocol.maxFileTransferBytes
+        let chunkBytes = JustRemoteProtocol.fileTransferChunkBytes
 
         let fileSize: Int
         do {
@@ -1050,21 +1317,20 @@ public final class RemoteClient: ObservableObject {
         let activeNonce = sessionNonce
 
         fileTransferProgress = 0.02
-        sendControl(ClientMessageEncoder.FileDropStartMessage(
-            id: transferID,
-            fileName: fileName,
-            totalBytes: fileSize
-        ))
+        await sendControlAwaitingProcessed(
+            ClientMessageEncoder.FileDropStartMessage(
+                id: transferID,
+                fileName: fileName,
+                totalBytes: fileSize
+            ),
+            nonce: activeNonce
+        )
 
         var chunkIndex = 0
         var bytesSent = 0
         var hasher = SHA256()
-        let pacingNs: UInt64 = (activeTransport == .tailscale) ? 10_000_000 : 2_000_000
         while bytesSent < fileSize {
-            guard sessionNonce == activeNonce, connectionState.isConnected else {
-                fileTransferProgress = nil
-                return
-            }
+            guard sessionNonce == activeNonce, connectionState.isConnected else { return }
             let toRead = min(chunkBytes, fileSize - bytesSent)
             let chunk: Data
             do {
@@ -1080,36 +1346,39 @@ public final class RemoteClient: ObservableObject {
 
             hasher.update(data: chunk)
             let encoded = chunk.base64EncodedString()
-            sendControl(ClientMessageEncoder.FileDropChunkMessage(
-                id: transferID,
-                index: chunkIndex,
-                dataBase64: encoded
-            ))
+            await sendControlAwaitingProcessed(
+                ClientMessageEncoder.FileDropChunkMessage(
+                    id: transferID,
+                    index: chunkIndex,
+                    dataBase64: encoded
+                ),
+                nonce: activeNonce
+            )
             chunkIndex += 1
             bytesSent += chunk.count
             fileTransferProgress = min(0.95, Double(bytesSent) / Double(max(fileSize, 1)))
             if bytesSent < fileSize {
-                try? await Task.sleep(nanoseconds: pacingNs)
+                try? await Task.sleep(nanoseconds: Self.fileChunkPacingNanoseconds(rttMs: rttMs))
             }
         }
 
-        guard sessionNonce == activeNonce, connectionState.isConnected else {
-            fileTransferProgress = nil
-            return
-        }
+        guard sessionNonce == activeNonce, connectionState.isConnected else { return }
         guard bytesSent == fileSize else {
             fileTransferProgress = nil
             showToast(.warning, L10n.tr("文件读取不完整，请重试", "File changed during read, please retry"))
             return
         }
-        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        sendControl(ClientMessageEncoder.FileDropFinishMessage(
-            id: transferID,
-            revealInFinder: revealInFinder,
-            sha256: digestHex
-        ))
-        outgoingFileResultTimeoutTask?.cancel()
-        outgoingFileResultTimeoutTask = Task { [weak self] in
+        let digestHex = QUICWire.hexEncode(hasher.finalize())
+        await sendControlAwaitingProcessed(
+            ClientMessageEncoder.FileDropFinishMessage(
+                id: transferID,
+                revealInFinder: revealInFinder,
+                sha256: digestHex
+            ),
+            nonce: activeNonce
+        )
+        guard sessionNonce == activeNonce, connectionState.isConnected else { return }
+        tasks.replace(.outgoingFileResultTimeout) { [weak self] in
             try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled, let self, self.sessionNonce == activeNonce else { return }
             if self.fileTransferProgress != nil {
@@ -1119,27 +1388,38 @@ public final class RemoteClient: ObservableObject {
         }
     }
 
-    public nonisolated static func isActionAllowedInObserveOnly(_ action: HostAction) -> Bool {
+    public nonisolated static func isActionAllowedInObserveOnly(
+        _ action: HostAction,
+        params: [String: String] = [:]
+    ) -> Bool {
         switch action {
         case .requestKeyframe, .setPiPMode, .setVirtualDisplay, .setAudio,
-             .setPrivacyMode, .setKeepAwake, .refreshTargets, .wakeDisplay:
+             .setPrivacyMode, .setKeepAwake, .refreshTargets, .wakeDisplay,
+             .getDiagnostics, .setCursorVisible:
             return true
+        case .setMic:
+            return params["enabled"] == "false"
         case .missionControl, .appExpose, .spaceLeft, .spaceRight,
-             .showDesktop, .launchpad, .zoomIn, .zoomOut, .lockScreen:
+             .showDesktop, .launchpad, .zoomIn, .zoomOut, .lockScreen, .activateApp,
+             .focusWindow, .exitFocusWindow, .setWindowFocusMode,
+             .setAutoLockOnDisconnect:
             return false
         }
     }
 
     public func sendAction(_ action: HostAction, params: [String: String] = [:]) {
-        if isObserveOnly && !Self.isActionAllowedInObserveOnly(action) {
+        if isObserveOnly && !Self.isActionAllowedInObserveOnly(action, params: params) {
             return
         }
         sendControl(ClientMessageEncoder.ActionMessage(name: action.rawValue, params: params))
     }
 
-    public func setKeepAwake(_ enabled: Bool) {
-        keepAwake = enabled
-        sendAction(.setKeepAwake, params: ["enabled": enabled ? "true" : "false"])
+    var canSwitchApps: Bool {
+        let features = hello?.capabilities?.features ?? []
+        let targetSupportsSwitcher = (activeTarget?.type == .display)
+            || (activeTarget?.type == .window && features.contains("windowFocusMode"))
+        return connectionState.isConnected && !isObserveOnly && !isMacScreenLocked &&
+            targetSupportsSwitcher && features.contains("appSwitcher")
     }
 
     /// Convenience bridge: dispatches any `GestureAction` emitted by `MacGestureEngine`.
@@ -1147,6 +1427,8 @@ public final class RemoteClient: ObservableObject {
         switch action {
         case .canvasPinch(let scaleDelta, let center):
             onCanvasPinch?(scaleDelta, center)
+        case .canvasPan(let dx, let dy):
+            onCanvasPan?(dx, dy)
         case _ where isObserveOnly:
             return
         case .mouseMove(let nx, let ny):
@@ -1164,7 +1446,7 @@ public final class RemoteClient: ObservableObject {
         case .hostAction(let hostAction):
             sendAction(hostAction)
         case .toggleKeyboard:
-            onToggleKeyboard?()
+            break
         case .haptic(let style):
             HapticFeedback.trigger(style)
         case .visualRipple(let nx, let ny, let isRightClick):
@@ -1178,7 +1460,8 @@ public final class RemoteClient: ObservableObject {
 
     private func startConnectionAttempt(for host: SavedMacHost, isReconnect: Bool) {
         tearDownSocket(clearState: false)
-        sessionNonce &+= 1
+        attemptedQUICForCurrentConnect = false
+        activeCandidate = nil
         let nonce = sessionNonce
 
         if !isReconnect {
@@ -1190,9 +1473,7 @@ public final class RemoteClient: ObservableObject {
             && !lastInterfaceTypes.contains(.wifi)
             && !lastInterfaceTypes.contains(.wiredEthernet)
         let rawCandidates = host.probeCandidates
-        let candidates: [SavedMacHost.ProbeCandidate] = isPureCellular
-            ? rawCandidates.sorted { ($0.transport == .tailscale ? 0 : 1) < ($1.transport == .tailscale ? 0 : 1) }
-            : rawCandidates
+        let candidates = Self.filteredProbeCandidates(rawCandidates, isPureCellular: isPureCellular)
         guard !candidates.isEmpty else {
             connectionState = .failed(L10n.tr("未配置可用的 Mac 地址", "No reachable Mac address configured"))
             return
@@ -1200,10 +1481,17 @@ public final class RemoteClient: ObservableObject {
 
         let session = probeSession
         let attemptIndex = reconnectAttempt
-        connectTask = Task { [weak self] in
+        let pingCache = OSAllocatedUnfairLock<[String: PingAPIResponse]>(initialState: [:])
+        tasks.replace(.connect) { [weak self] in
             guard let self else { return }
-
-            var selected = await Self.selectBestCandidate(candidates: candidates, session: session)
+            let probeStart = CFAbsoluteTimeGetCurrent()
+            var selected = await Self.selectBestCandidate(
+                candidates: candidates,
+                preferLocal: !isPureCellular,
+                isPureCellular: isPureCellular,
+                session: session,
+                pingCache: pingCache
+            )
             guard !Task.isCancelled, self.sessionNonce == nonce else { return }
 
             // Zero-Config LAN Wake-on-LAN: only send on Wi-Fi/wired (useless on pure cellular 5G).
@@ -1215,44 +1503,185 @@ public final class RemoteClient: ObservableObject {
                 }.value
                 try? await Task.sleep(for: .seconds(2.5))
                 guard !Task.isCancelled, self.sessionNonce == nonce else { return }
-                selected = await Self.selectBestCandidate(candidates: candidates, session: session)
+                selected = await Self.selectBestCandidate(
+                    candidates: candidates,
+                    preferLocal: !isPureCellular,
+                    isPureCellular: isPureCellular,
+                    session: session,
+                    pingCache: pingCache
+                )
                 guard !Task.isCancelled, self.sessionNonce == nonce else { return }
             }
 
             let fallbackCandidate = candidates[attemptIndex % candidates.count]
             let chosen = selected ?? fallbackCandidate
 
+            let probeMs = Int(((CFAbsoluteTimeGetCurrent() - probeStart) * 1000).rounded())
+            let chosenPing = pingCache.withLock { $0[chosen.baseURL] }
+            let hasQUIC = (chosenPing?.quicPort ?? 0) > 0
+                && (chosenPing?.quicCertSHA256.map { QUICWire.isValidCertSHA256Hex($0) } ?? false)
+            self.diagnosticLog.record(
+                "probe",
+                "winner=\(chosen.transport.rawValue) probed=\(selected != nil) candidates=\(candidates.count) elapsedMs=\(probeMs) cellular=\(isPureCellular) quicAdvertised=\(hasQUIC)"
+            )
+
             if !isReconnect {
                 self.connectionState = .connecting(stage: L10n.tr("正在连接…", "Connecting…"))
             }
             self.activeTransport = chosen.transport
-            self.openWebSocket(candidate: chosen, token: host.token, nonce: nonce)
+
+            if let quicPort = chosenPing?.quicPort, quicPort > 0,
+               let quicCert = chosenPing?.quicCertSHA256, QUICWire.isValidCertSHA256Hex(quicCert),
+               let hostAddress = URL(string: chosen.baseURL)?.host, !hostAddress.isEmpty {
+                self.openQUICWithWebSocketFallback(
+                    candidate: chosen,
+                    hostAddress: hostAddress,
+                    quicPort: quicPort,
+                    certSHA256: quicCert,
+                    token: host.token,
+                    nonce: nonce
+                )
+            } else {
+                self.openWebSocket(candidate: chosen, token: host.token, nonce: nonce)
+            }
         }
+    }
+
+    /// Transport-agnostic RTT-driven chunk pacing (`2...12 ms`) for iOS -> Mac file transfers.
+    nonisolated static func fileChunkPacingNanoseconds(rttMs: Int?) -> UInt64 {
+        let rtt = Double(rttMs ?? 15)
+        let pacingMs = min(12.0, max(2.0, rtt * 0.12))
+        return UInt64((pacingMs * 1_000_000.0).rounded())
     }
 
     private nonisolated static func selectBestCandidate(
         candidates: [SavedMacHost.ProbeCandidate],
-        session: URLSession
+        preferLocal: Bool,
+        isPureCellular: Bool,
+        session: URLSession,
+        pingCache: OSAllocatedUnfairLock<[String: PingAPIResponse]>? = nil
     ) async -> SavedMacHost.ProbeCandidate? {
-        guard candidates.count > 1 else {
-            return candidates.first
+        await selectBestCandidate(candidates: candidates, preferLocal: preferLocal, isPureCellular: isPureCellular) { candidate, timeout in
+            guard let ping = await probeCandidate(baseURL: candidate.baseURL, timeout: timeout, session: session) else {
+                return false
+            }
+            pingCache?.withLock { $0[candidate.baseURL] = ping }
+            return true
+        }
+    }
+
+    public nonisolated static func isLocal(_ candidate: SavedMacHost.ProbeCandidate) -> Bool {
+        candidate.transport == .lan || candidate.transport == .bonjour
+    }
+
+    /// Gives LAN/Bonjour 1.4s, hybrid Tailscale 3.0s, and pure-cellular cold-start Tailscale 3.5s
+    /// so waking a cellular Tailscale tunnel doesn't falsely miss QUIC metadata and lock onto WebSocket.
+    public nonisolated static func probeTimeoutSeconds(isLocal: Bool, isPureCellular: Bool) -> TimeInterval {
+        if isLocal { return 1.4 }
+        return isPureCellular ? 3.5 : 3.0
+    }
+
+    /// On pure cellular (no Wi-Fi/Ethernet), drops unreachable LAN/Bonjour candidates whenever a remote
+    /// candidate (e.g. Tailscale) exists so probes don't waste slots on guaranteed-unreachable local IPs.
+    public nonisolated static func filteredProbeCandidates(
+        _ rawCandidates: [SavedMacHost.ProbeCandidate],
+        isPureCellular: Bool
+    ) -> [SavedMacHost.ProbeCandidate] {
+        guard isPureCellular else { return rawCandidates }
+        let remoteOnly = rawCandidates.filter { !isLocal($0) }
+        if !remoteOnly.isEmpty {
+            return remoteOnly.sorted { ($0.transport == .tailscale ? 0 : 1) < ($1.transport == .tailscale ? 0 : 1) }
+        }
+        return rawCandidates
+    }
+
+    /// Gives WAN / Tailscale DERP links 3.0s for QUIC handshake before falling back to WebSocket,
+    /// while keeping fast 1.5s fallback on local LAN / Bonjour paths.
+    public nonisolated static func quicConnectTimeoutMilliseconds(isLocal: Bool) -> Int {
+        isLocal ? 1500 : 3000
+    }
+
+    /// Probes all endpoint candidates concurrently (`1.4s` LAN/Bonjour, `3.0s` hybrid Tailscale, `3.5s` pure cellular).
+    /// When `preferLocal == true` and Tailscale replies first while LAN/Bonjour probes are still in flight,
+    /// waits a brief grace window (`350ms` or until all local probes settle) so waking Wi-Fi still wins LAN.
+    nonisolated static func selectBestCandidate(
+        candidates: [SavedMacHost.ProbeCandidate],
+        preferLocal: Bool = true,
+        isPureCellular: Bool = false,
+        lanGraceNanoseconds: UInt64 = 350_000_000,
+        probe: @escaping @Sendable (SavedMacHost.ProbeCandidate, TimeInterval) async -> Bool
+    ) async -> SavedMacHost.ProbeCandidate? {
+        guard !candidates.isEmpty else { return nil }
+        if candidates.count == 1, let only = candidates.first {
+            let timeout = Self.probeTimeoutSeconds(isLocal: Self.isLocal(only), isPureCellular: isPureCellular)
+            return await probe(only, timeout) ? only : nil
         }
 
-        for candidate in candidates {
-            let timeoutSec: TimeInterval = (candidate.transport == .lan || candidate.transport == .bonjour) ? 0.6 : 2.2
-            if await probeCandidate(baseURL: candidate.baseURL, timeout: timeoutSec, session: session) {
-                return candidate
-            }
+        enum ProbeEvent: Sendable {
+            case finished(candidate: SavedMacHost.ProbeCandidate, ok: Bool)
+            case graceExpired
         }
-        return nil
+
+        let localTotal = preferLocal ? candidates.filter(Self.isLocal).count : 0
+
+        return await withTaskGroup(of: ProbeEvent.self) { group in
+            for candidate in candidates {
+                let timeout = Self.probeTimeoutSeconds(isLocal: Self.isLocal(candidate), isPureCellular: isPureCellular)
+                group.addTask {
+                    let ok = await probe(candidate, timeout)
+                    return .finished(candidate: candidate, ok: ok)
+                }
+            }
+
+            var remainingLocal = localTotal
+            var bestRemoteFallback: SavedMacHost.ProbeCandidate?
+            var graceArmed = false
+
+            while let event = await group.next() {
+                switch event {
+                case .graceExpired:
+                    if let fallback = bestRemoteFallback {
+                        group.cancelAll()
+                        return fallback
+                    }
+                case .finished(let candidate, let ok):
+                    let local = isLocal(candidate)
+                    if local && remainingLocal > 0 {
+                        remainingLocal -= 1
+                    }
+                    if ok {
+                        if !preferLocal || local || remainingLocal == 0 {
+                            group.cancelAll()
+                            return candidate
+                        }
+                        if bestRemoteFallback == nil {
+                            bestRemoteFallback = candidate
+                        }
+                        if !graceArmed {
+                            graceArmed = true
+                            let graceNs = lanGraceNanoseconds
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: graceNs)
+                                return .graceExpired
+                            }
+                        }
+                    } else if remainingLocal == 0, let fallback = bestRemoteFallback {
+                        group.cancelAll()
+                        return fallback
+                    }
+                }
+            }
+
+            return bestRemoteFallback
+        }
     }
 
     private nonisolated static func probeCandidate(
         baseURL: String,
         timeout: TimeInterval,
         session: URLSession
-    ) async -> Bool {
-        guard let url = URL(string: "\(baseURL)/api/ping") else { return false }
+    ) async -> PingAPIResponse? {
+        guard let url = URL(string: "\(baseURL)/api/ping") else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = timeout
@@ -1260,13 +1689,206 @@ public final class RemoteClient: ObservableObject {
         do {
             let (data, response) = try await session.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                return false
+                return nil
             }
             let decoded = try JSONDecoder().decode(PingAPIResponse.self, from: data)
-            return decoded.ok
+            return decoded.ok ? decoded : nil
         } catch {
-            return false
+            return nil
         }
+    }
+
+    private func prepareTransportSessionState(token: String) {
+        videoDecoder.reset(clearParameterSets: true)
+        onRequiresDisplayLayerFlush?()
+        lastBaseFrameId = 0
+        if let tile = latestCrispTile {
+            latestCrispTile = tile.reconnectPlaceholder
+        }
+        isUsingH264Stream = false
+        isEncrypted = false
+        activeWireProtocol = nil
+        hasConfirmedVideoFrame = false
+        allowHEVCForSession = true
+        hevcFailureCount = 0
+        activePairingToken = token
+    }
+
+    private func armConnectHelloTimeout(nonce: UInt64) {
+        tasks.replace(.wsConnectTimeout) { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard !Task.isCancelled, let self, self.sessionNonce == nonce else { return }
+            self.handleConnectionFailure(reason: L10n.tr("连接超时", "Connection timed out"), nonce: nonce)
+        }
+    }
+
+    private nonisolated func recordNetworkActivity(nonce: UInt64) {
+        hotPathLock.withLockUnchecked { state in
+            if state.sessionNonce == nonce {
+                state.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent()
+            }
+        }
+    }
+
+    private nonisolated func dispatchTransportText(_ text: String, nonce: UInt64) {
+        recordNetworkActivity(nonce: nonce)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.sessionNonce == nonce else { return }
+            self.handleTextMessage(text, nonce: nonce)
+        }
+    }
+
+    private nonisolated func dispatchTransportBinary(
+        _ payload: Data,
+        role: QUICStreamRole,
+        recvTimeUs: UInt64,
+        nonce: UInt64
+    ) {
+        recordNetworkActivity(nonce: nonce)
+        if role == .audio,
+           let parsed = BinaryFrameParser.parse(payload),
+           parsed.header.frameType == .audioFrame {
+            if parsed.header.encoding == .aacADTS {
+                audioPlayer.enqueueADTS(parsed.payload)
+            }
+            return
+        }
+        handleBinaryFrameOffMain(payload, nonce: nonce, recvTimeUs: recvTimeUs)
+    }
+
+    private func handleTransportAuthenticated(_ active: any RemoteTransportClient, nonce: UInt64) {
+        guard sessionNonce == nonce, activeTransportClient === active else { return }
+        tasks.cancel(.quicConnectTimeout)
+        isEncrypted = true
+        activeWireProtocol = active.wireProtocol
+        hotPathLock.withLockUnchecked { state in
+            if state.sessionNonce == nonce {
+                state.transport = active
+                state.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent()
+            }
+        }
+        if active.wireProtocol == "quic" {
+            diagnosticLog.record("quic", "connected")
+            armConnectHelloTimeout(nonce: nonce)
+        }
+        sendClientHelloAndViewport()
+        startPingLoop(nonce: nonce)
+    }
+
+    private func handleTransportDisconnected(
+        _ active: any RemoteTransportClient,
+        cause: TransportDisconnectCause,
+        fallbackToWS: (candidate: SavedMacHost.ProbeCandidate, token: String)?,
+        nonce: UInt64
+    ) {
+        guard sessionNonce == nonce, activeTransportClient === active else { return }
+        tasks.cancel(.quicConnectTimeout)
+        activeTransportClient = nil
+        hotPathLock.withLockUnchecked { state in
+            if state.sessionNonce == nonce {
+                state.transport = nil
+            }
+        }
+
+        let category = active.wireProtocol == "quic" ? "quic" : "session"
+        switch cause {
+        case .serverClosed(let code, let reason):
+            let failure = Self.quicCloseFailure(code: code, reason: reason)
+            diagnosticLog.record(category, "serverClosed code=\(code) retry=\(failure.retry)")
+            if !failure.retry {
+                shouldMaintainConnection = false
+                if active.wireProtocol == "quic" {
+                    showToast(.warning, failure.message)
+                }
+            }
+            handleConnectionFailure(reason: failure.message, nonce: nonce)
+
+        case .authRejected(let code, let rawMsg) where code == "unauthorized" || code == "rate_limited":
+            let errMsg = L10n.serverError(ServerErrorMessage(type: "error", code: code, message: rawMsg))
+            diagnosticLog.record(category, "authRejected code=\(code)")
+            shouldMaintainConnection = false
+            showToast(.error, errMsg)
+            connectionState = .failed(errMsg)
+            tearDownSocket(clearState: false)
+
+        case .fatalHandshake(let message):
+            shouldMaintainConnection = false
+            handleConnectionFailure(reason: message, nonce: nonce)
+
+        case .networkError(let message):
+            handleConnectionFailure(reason: message, nonce: nonce)
+
+        case .transport, .authRejected:
+            if !isEncrypted, let fallback = fallbackToWS {
+                diagnosticLog.record("quic", "fallback-ws reason=\(cause.logReason)")
+                openWebSocket(candidate: fallback.candidate, token: fallback.token, nonce: nonce)
+            } else {
+                diagnosticLog.record(category, "closed reason=\(cause.logReason)")
+                handleConnectionFailure(reason: L10n.tr("连接已中断", "Connection interrupted"), nonce: nonce)
+            }
+        }
+    }
+
+    private func openQUICWithWebSocketFallback(
+        candidate: SavedMacHost.ProbeCandidate,
+        hostAddress: String,
+        quicPort: UInt16,
+        certSHA256: String,
+        token: String,
+        nonce: UInt64
+    ) {
+        attemptedQUICForCurrentConnect = true
+        activeCandidate = candidate
+        prepareTransportSessionState(token: token)
+        diagnosticLog.record("quic", "connecting port=\(quicPort) transport=\(candidate.transport.rawValue)")
+        resetHotPathTransport(nonce: nonce)
+
+        let client = QUICTransportClient(
+            host: hostAddress,
+            port: quicPort,
+            expectedCertSHA256: certSHA256,
+            pairingToken: token,
+            transportHint: candidate.transport.wireTransportHint,
+            onAuthenticated: { [weak self] active in
+                DispatchQueue.main.async {
+                    self?.handleTransportAuthenticated(active, nonce: nonce)
+                }
+            },
+            onTextMessage: { [weak self] text in
+                self?.dispatchTransportText(text, nonce: nonce)
+            },
+            onBinaryFrame: { [weak self] payload, role, recvTimeUs in
+                self?.dispatchTransportBinary(payload, role: role, recvTimeUs: recvTimeUs, nonce: nonce)
+            },
+            onDisconnected: { [weak self] active, cause in
+                DispatchQueue.main.async {
+                    self?.handleTransportDisconnected(
+                        active,
+                        cause: cause,
+                        fallbackToWS: (candidate, token),
+                        nonce: nonce
+                    )
+                }
+            }
+        )
+        activeTransportClient = client
+
+        let timeoutMs = Self.quicConnectTimeoutMilliseconds(isLocal: Self.isLocal(candidate))
+        tasks.replace(.quicConnectTimeout) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(timeoutMs))
+            guard !Task.isCancelled, let self,
+                  self.sessionNonce == nonce,
+                  self.activeTransportClient === client,
+                  !self.isEncrypted else {
+                return
+            }
+            self.activeTransportClient = nil
+            client.cancel()
+            self.diagnosticLog.record("quic", "fallback-ws reason=timeout_\(timeoutMs)ms")
+            self.openWebSocket(candidate: candidate, token: token, nonce: nonce)
+        }
+
+        client.start()
     }
 
     private func openWebSocket(
@@ -1274,6 +1896,11 @@ public final class RemoteClient: ObservableObject {
         token: String,
         nonce: UInt64
     ) {
+        activeCandidate = candidate
+        tasks.cancel(.quicConnectTimeout)
+        activeTransportClient?.cancel()
+        activeTransportClient = nil
+
         guard let wsURL = Self.makeWebSocketURL(
             baseURL: candidate.baseURL,
             transportHint: candidate.transport.wireTransportHint
@@ -1282,222 +1909,50 @@ public final class RemoteClient: ObservableObject {
             return
         }
 
-        videoDecoder.reset(clearParameterSets: true)
-        onRequiresDisplayLayerFlush?()
-        lastBaseFrameId = 0
-        isUsingH264Stream = false
-        isEncrypted = false
-        hasConfirmedVideoFrame = false
-        allowHEVCForSession = true
-        hevcFailureCount = 0
-        lastRecoveryRequestTime = 0
-        activePairingToken = token
-        pendingE2EESession = nil
-        activeE2EESession = nil
+        prepareTransportSessionState(token: token)
+        resetHotPathTransport(nonce: nonce)
+        armConnectHelloTimeout(nonce: nonce)
 
-        let isTLS = (wsURL.scheme?.lowercased() == "wss")
-        let params = Self.makeWebSocketParameters(isTLS: isTLS)
-        let connection = NWConnection(to: .url(wsURL), using: params)
-        self.wsConnection = connection
-        hotPathLock.withLockUnchecked { state in
-            state.sessionNonce = nonce
-            state.e2ee = nil
-            state.connection = connection
-            state.isUsingH264Stream = false
-            state.lastKeyframeRequestTime = 0
-            state.fpsWindowStart = CFAbsoluteTimeGetCurrent()
-            state.fpsWindowFrames = 0
-        }
-
-        wsConnectTimeoutTask?.cancel()
-        wsConnectTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(10))
-            guard !Task.isCancelled, let self, self.sessionNonce == nonce,
-                  !self.connectionState.isConnected else {
-                return
-            }
-            self.handleConnectionFailure(reason: L10n.tr("连接超时", "Connection timed out"), nonce: nonce)
-        }
-
-        // Wait for TCP + WS upgrade `.ready`, then receive Protocol v1.3 `authChallenge` before sending encrypted `clientHello`.
-        connection.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessionNonce == nonce else { return }
-                switch state {
-                case .ready:
-                    self.wsConnectTimeoutTask?.cancel()
-                    self.wsConnectTimeoutTask = nil
-                    self.receiveNextNWMessage(connection: connection, nonce: nonce)
-                    self.startPingLoop(nonce: nonce)
-                case .waiting(let error):
-                    // Only fail fast on explicit port refusal; let transient Local Network permission prompts
-                    // or Tailscale WireGuard path wakeups settle within `wsConnectTimeoutTask` (10s).
-                    if case .posix(.ECONNREFUSED) = error {
-                        self.handleConnectionFailure(reason: Self.describeNWError(error), nonce: nonce)
-                    }
-                case .failed(let error):
-                    self.handleConnectionFailure(reason: Self.describeNWError(error), nonce: nonce)
-                case .cancelled:
-                    break
-                default:
-                    break
+        let client = WebSocketTransportClient(
+            url: wsURL,
+            pairingToken: token,
+            onAuthenticated: { [weak self] active in
+                DispatchQueue.main.async {
+                    self?.handleTransportAuthenticated(active, nonce: nonce)
+                }
+            },
+            onTextMessage: { [weak self] text in
+                self?.dispatchTransportText(text, nonce: nonce)
+            },
+            onBinaryFrame: { [weak self] payload, role, recvTimeUs in
+                self?.dispatchTransportBinary(payload, role: role, recvTimeUs: recvTimeUs, nonce: nonce)
+            },
+            onNetworkActivity: { [weak self] in
+                self?.recordNetworkActivity(nonce: nonce)
+            },
+            onDisconnected: { [weak self] active, cause in
+                DispatchQueue.main.async {
+                    self?.handleTransportDisconnected(active, cause: cause, fallbackToWS: nil, nonce: nonce)
                 }
             }
-        }
-        connection.start(queue: wsQueue)
+        )
+        activeTransportClient = client
+        client.start()
     }
 
-    /// Builds Apple-native `Network.framework` WebSocket parameters with `TCP_NODELAY` (no Nagle coalescing
-    /// on 40B mouse/scroll/key events) and `.interactiveVideo` WMM `AC_VI` QoS priority.
     public nonisolated static func makeWebSocketParameters(isTLS: Bool) -> NWParameters {
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 10
-        tcpOptions.keepaliveInterval = 5
-        tcpOptions.keepaliveCount = 3
-        tcpOptions.connectionTimeout = 8
-
-        let params = NWParameters(tls: isTLS ? NWProtocolTLS.Options() : nil, tcp: tcpOptions)
-        params.serviceClass = .interactiveVideo
-        params.expiredDNSBehavior = .allow
-
-        let wsOptions = NWProtocolWebSocket.Options()
-        wsOptions.autoReplyPing = true
-        wsOptions.maximumMessageSize = 16 * 1024 * 1024
-        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
-        return params
+        WebSocketTransportClient.makeParameters(isTLS: isTLS)
     }
 
-    /// Builds the v1.3 WebSocket URL (`ws(s)://<host>/ws?v=1.3&transport=...`) with zero plaintext token in URL.
     public nonisolated static func makeWebSocketURL(
         baseURL: String,
         transportHint: String
     ) -> URL? {
-        guard var components = URLComponents(string: baseURL) else { return nil }
-        let scheme = components.scheme?.lowercased() ?? "http"
-        components.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
-        components.path = "/ws"
-        components.queryItems = [
-            URLQueryItem(name: "v", value: "1.3"),
-            URLQueryItem(name: "transport", value: transportHint)
-        ]
-        return components.url
-    }
-
-    private nonisolated func receiveNextNWMessage(connection: NWConnection, nonce: UInt64) {
-        connection.receiveMessage { [weak self] data, context, _, error in
-            guard let self else { return }
-            let wsMeta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
-                as? NWProtocolWebSocket.Metadata
-            let opcode = wsMeta?.opcode
-            let closeCode = wsMeta?.closeCode
-
-            if let error {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.sessionNonce == nonce else { return }
-                    self.handleConnectionFailure(reason: Self.describeNWError(error), nonce: nonce)
-                }
-                return
-            }
-
-            if opcode == .close {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.sessionNonce == nonce else { return }
-                    if let closeCode, Self.isFatalAuthCloseCode(closeCode) {
-                        self.shouldMaintainConnection = false
-                    }
-                    self.handleConnectionFailure(reason: Self.describeNWCloseCode(closeCode), nonce: nonce)
-                }
-                return
-            }
-
-            if opcode == .ping || opcode == .pong {
-                let isCurrent = self.hotPathLock.withLockUnchecked { state -> Bool in
-                    guard state.sessionNonce == nonce else { return false }
-                    state.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent()
-                    return true
-                }
-                if isCurrent {
-                    self.receiveNextNWMessage(connection: connection, nonce: nonce)
-                }
-                return
-            }
-
-            guard let payload = data else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.sessionNonce == nonce else { return }
-                    self.handleConnectionFailure(reason: L10n.tr("连接已中断", "Connection interrupted"), nonce: nonce)
-                }
-                return
-            }
-
-            let snapshot = self.hotPathLock.withLockUnchecked { state -> (valid: Bool, e2ee: E2EESession?) in
-                guard state.sessionNonce == nonce else { return (false, nil) }
-                return (true, state.e2ee)
-            }
-            guard snapshot.valid else { return }
-
-            if let e2ee = snapshot.e2ee {
-                // Post-auth fast path on serial `wsQueue`: decrypt AES-256-GCM strictly in FIFO order OFF Main Thread!
-                if opcode == .binary {
-                    do {
-                        let (innerOpcode, plaintext) = try e2ee.open(envelope: payload)
-                        self.hotPathLock.withLockUnchecked { state in
-                            if state.sessionNonce == nonce {
-                                state.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent()
-                            }
-                        }
-                        self.receiveNextNWMessage(connection: connection, nonce: nonce)
-                        switch innerOpcode {
-                        case .jsonText:
-                            if let text = String(data: plaintext, encoding: .utf8) {
-                                DispatchQueue.main.async { [weak self] in
-                                    guard let self, self.sessionNonce == nonce else { return }
-                                    self.handleTextMessage(text, nonce: nonce)
-                                }
-                            }
-                        case .binaryFrame:
-                            self.handleBinaryFrameOffMain(plaintext, nonce: nonce)
-                        }
-                    } catch {
-                        DispatchQueue.main.async { [weak self] in
-                            guard let self, self.sessionNonce == nonce else { return }
-                            self.handleConnectionFailure(reason: L10n.tr("端到端加密校验失败，连接已重置", "Couldn’t verify the encrypted message. The connection was reset."), nonce: nonce)
-                        }
-                    }
-                } else if opcode == .text {
-                    // Reject unencrypted plaintext frames once E2EE is established.
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.sessionNonce == nonce else { return }
-                        self.handleConnectionFailure(reason: L10n.tr("检测到未加密报文，已中断连接", "Disconnected after receiving an unencrypted message."), nonce: nonce)
-                    }
-                } else {
-                    self.receiveNextNWMessage(connection: connection, nonce: nonce)
-                }
-                return
-            }
-
-            // Pre-auth handshake: process synchronously on MainActor before re-arming receive so `authOk`
-            // installs `hotPathLock.e2ee` strictly before the first post-auth encrypted frame is read.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessionNonce == nonce else { return }
-                if opcode == .text, let text = String(data: payload, encoding: .utf8) {
-                    self.handleHandshakeTextMessage(text, nonce: nonce)
-                } else if opcode == .binary {
-                    self.handleConnectionFailure(reason: L10n.tr("握手阶段收到非法二进制数据", "Received invalid data while establishing the connection."), nonce: nonce)
-                    return
-                }
-                if self.sessionNonce == nonce {
-                    self.receiveNextNWMessage(connection: connection, nonce: nonce)
-                }
-            }
-        }
+        WebSocketTransportClient.makeURL(baseURL: baseURL, transportHint: transportHint)
     }
 
     private func startPingLoop(nonce: UInt64) {
-        pingTask?.cancel()
-        pingTask = Task { [weak self] in
+        tasks.replace(.ping) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2.5))
                 guard let self, self.sessionNonce == nonce, self.connectionState.isConnected else {
@@ -1508,75 +1963,38 @@ public final class RemoteClient: ObservableObject {
         }
     }
 
-    // MARK: - Protocol v1.3 E2EE Handshake & Message Handling
+    // MARK: - Protocol v1.3 Control & Video Message Handling
 
-    private func handleHandshakeTextMessage(_ text: String, nonce: UInt64) {
-        guard let message = ServerMessage.decode(from: text) else { return }
+    private func sendClientHelloAndViewport() {
+        // Negotiate 60fps Hardware VideoToolbox HEVC (with runtime HW 4:4:4 / 4:2:2-10 probe + H.264 fallback) + QOI+LZFSE crisp tiles!
+        let hwCaps = allowHEVCForSession
+            ? HardwareVideoDecoder.hardwareDecodeCapabilities()
+            : HEVCHardwareDecodeCapabilities(supports444: false, supports42210: false)
+        diagnosticLog.record(
+            "caps",
+            "wire=\(activeWireProtocol ?? "ws") hevc=\(allowHEVCForSession) hevc444=\(hwCaps.supports444) hevc42210=\(hwCaps.supports42210) crispQoiLzfse=true"
+        )
+        sendControl(makeClientHelloMessage(
+            hevc: allowHEVCForSession,
+            hevc444: allowHEVCForSession && hwCaps.supports444,
+            hevc42210: allowHEVCForSession && hwCaps.supports42210
+        ))
+        sendViewport(lastSentViewport)
+    }
 
-        switch message {
-        case .authChallenge(let challenge):
-            do {
-                let result = try E2EESession.beginClientHandshake(
-                    challenge: challenge,
-                    pairingToken: activePairingToken
-                )
-                pendingE2EESession = result.session
-                sendPlaintextHandshake(result.responseMessage)
-            } catch {
-                shouldMaintainConnection = false
-                handleConnectionFailure(reason: L10n.tr("端到端加密握手初始化失败", "Couldn’t start an encrypted connection."), nonce: nonce)
-            }
-
-        case .authOk(let ok):
-            guard let pending = pendingE2EESession else {
-                shouldMaintainConnection = false
-                handleConnectionFailure(reason: L10n.tr("无效的加密握手状态", "Unexpected state during encrypted connection setup."), nonce: nonce)
-                return
-            }
-            do {
-                try pending.verifyServerProof(ok.serverProof)
-                activeE2EESession = pending
-                pendingE2EESession = nil
-                isEncrypted = true
-                hotPathLock.withLockUnchecked { state in
-                    if state.sessionNonce == nonce {
-                        state.e2ee = pending
-                        state.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent()
-                    }
-                }
-
-                // Negotiate 60fps Hardware VideoToolbox HEVC (with automatic H.264 fallback) + 120Hz decoupled cursor!
-                sendControl(ClientMessageEncoder.ClientHelloMessage(
-                    capabilities: ClientHelloCapabilitiesPayload(
-                        webcodecs: true,
-                        hevc: allowHEVCForSession,
-                        h264Profiles: ["avc1.640032", "avc1.640028"],
-                        decoupledCursor: true,
-                        dirtyRects: true
-                    )
-                ))
-                sendViewport(lastSentViewport)
-            } catch {
-                shouldMaintainConnection = false
-                handleConnectionFailure(reason: L10n.tr("服务端身份校验失败，请重新配对", "Couldn’t verify your Mac. Pair it again."), nonce: nonce)
-            }
-
-        case .error(let err):
-            let message = L10n.serverError(err)
-            showToast(.error, message)
-            if err.code == "unauthorized" || err.code == "rate_limited" {
-                shouldMaintainConnection = false
-                connectionState = .failed(message)
-                tearDownSocket(clearState: false)
-            }
-
-        default:
-            shouldMaintainConnection = false
-            handleConnectionFailure(reason: L10n.tr("服务端未启用 v1.3 端到端加密协议", "Your Mac doesn’t support the v1.3 encrypted connection. Update JustRemote on your Mac."), nonce: nonce)
+    private func resetHotPathTransport(nonce: UInt64) {
+        hotPathLock.withLockUnchecked { state in
+            state.sessionNonce = nonce
+            state.transport = nil
+            state.isUsingH264Stream = false
+            state.lastVideoFrameId = 0
+            state.lastKeyframeRequestTime = 0
+            state.fpsWindowStart = CFAbsoluteTimeGetCurrent()
+            state.fpsWindowFrames = 0
         }
     }
 
-    private func handleTextMessage(_ text: String, nonce: UInt64) {
+    func handleTextMessage(_ text: String, nonce: UInt64) {
         guard let message = ServerMessage.decode(from: text) else { return }
 
         switch message {
@@ -1584,17 +2002,22 @@ public final class RemoteClient: ObservableObject {
             break
 
         case .hello(let payload):
+            // A ready transport can still stall during authentication or capture startup.
+            tasks.cancel(.wsConnectTimeout)
             hello = payload
             displays = payload.displays
             windows = payload.windows
             activeTarget = payload.activeTarget
-            updateVirtualDisplayActiveFlag()
             qualityMode = payload.qualityMode
             keepAwake = payload.keepAwake ?? true
             permissions = payload.permissions
             audioEnabled = payload.audioEnabled ?? false
+            isMicDriverInstalled = payload.micDriverInstalled ?? false
+            isPhoneMicEnabled = payload.micEnabled ?? false
             privacyModeEnabled = payload.privacyModeEnabled ?? false
             privacyOverrideAlert = false
+            autoLockOnDisconnect = payload.autoLockOnDisconnect ?? false
+            lastSentCursorVisible = nil
             preparePiPAudioSession()
             if audioEnabled {
                 audioPlayer.setMuted(isAudioMuted)
@@ -1607,7 +2030,23 @@ public final class RemoteClient: ObservableObject {
             }
             reconnectAttempt = 0
             hotPathLock.withLockUnchecked { $0.lastNetworkActivityTime = CFAbsoluteTimeGetCurrent() }
+            if let wp = payload.wireProtocol {
+                activeWireProtocol = wp
+            }
             connectionState = .connected
+            diagnosticLog.record(
+                "hello",
+                "transport=\(payload.transport) wire=\(payload.wireProtocol ?? activeWireProtocol ?? "ws") proto=\(payload.protocolVersion) displays=\(payload.displays.count) windows=\(payload.windows.count) features=\(payload.capabilities?.features.count ?? 0)"
+            )
+            // Cold-start cellular/Tailscale fallback: if `/api/ping` missed QUIC metadata while waking the tunnel
+            // and we landed directly on WebSocket without ever trying QUIC, run one lightweight `/api/ping` now
+            // that the tunnel is warm and seamlessly upgrade to QUIC (at most once per connect attempt).
+            if (activeWireProtocol ?? "ws") == "ws",
+               !attemptedQUICForCurrentConnect,
+               let candidate = activeCandidate,
+               let upgradeToken = activeHost?.token ?? (!activePairingToken.isEmpty ? activePairingToken : nil) {
+                scheduleOneShotQUICUpgrade(candidate: candidate, token: upgradeToken, nonce: nonce)
+            }
             appliedVirtualDisplayOnSession = nil
             if let desired = desiredVirtualDisplaySize {
                 setVirtualDisplay(
@@ -1617,7 +2056,7 @@ public final class RemoteClient: ObservableObject {
                     scale: Double(desired.scale)
                 )
             } else if isAdaptingDisplay {
-                armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: expectedDisplayAspectRatio, timeoutSeconds: 2.2)
+                armDisplayAdaptation(reason: .initialConnect, expectedAspectRatio: expectedDisplayAspectRatio)
             }
             // Auto-enable Privacy Mode on connect; keep Audio OFF by default (only enable if user previously unmuted).
             if !privacyModeEnabled {
@@ -1630,6 +2069,9 @@ public final class RemoteClient: ObservableObject {
             }
             if isPiPActive {
                 sendAction(.setPiPMode, params: ["enabled": "true"])
+            }
+            if payload.capabilities?.features.contains("appSwitcher") == true {
+                sendControl(ClientMessageEncoder.ActionMessage(name: "watchApps", params: [:]))
             }
             // Auth-before-save: only persist newly scanned/pasted Mac into HostStore once encrypted `hello` succeeds!
             if let pending = pendingUnpersistedHost, pending.id == activeHost?.id {
@@ -1644,25 +2086,25 @@ public final class RemoteClient: ObservableObject {
                 }
             }
             applyScreenLockState(locked: payload.screenLocked ?? false, isFreshConnect: true)
+            helloEpoch &+= 1
             HapticFeedback.trigger(.success)
 
         case .targetsUpdate(let update):
             displays = update.displays
             windows = update.windows
             activeTarget = update.activeTarget
-            updateVirtualDisplayActiveFlag()
 
         case .stats(let st):
             stats = st
             qualityMode = st.qualityMode
             if let ka = st.keepAwake { keepAwake = ka }
             if let serverRtt = st.rttMs {
-                rttMs = serverRtt
+                recordRTTMs(serverRtt)
             }
 
         case .cursor(let cur):
             let now = CFAbsoluteTimeGetCurrent()
-            let keepLocalPos = (now - lastLocalMoveTimestamp) < 0.12
+            let keepLocalPos = (now - lastLocalMoveTimestamp) < Self.cursorEchoSuppressionWindow(rttMs: rttMs)
             cursorState.shape = cur.shape
             cursorState.visible = cur.visible
             if !keepLocalPos {
@@ -1675,7 +2117,7 @@ public final class RemoteClient: ObservableObject {
         case .pong(let pong):
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let measured = max(0, Int(nowMs - pong.ts))
-            rttMs = measured
+            recordRTTMs(measured)
 
         case .promptAck(let ack):
             // Routine text injection must remain 100% silent; only warn on real injection failure.
@@ -1683,13 +2125,20 @@ public final class RemoteClient: ObservableObject {
                 showToast(.warning, L10n.tr("文本输入失败", "Text injection failed"))
             }
 
-        case .clipboardSync(let sync):
-            applyClipboardSync(sync)
-
         case .clipboardAck:
             break
 
+        case .appsUpdate(let update):
+            for app in update.apps {
+                if let data = app.icon { appIcons[app.id] = UIImage(data: data) }
+            }
+            switchableApps = update.apps
+
         case .actionResult(let res):
+            if res.name == HostAction.getDiagnostics.rawValue {
+                resolvePendingDiagnostics(res.ok ? res.message : nil)
+                return
+            }
             if let ka = res.keepAwake { keepAwake = ka }
             if let ae = res.audioEnabled {
                 audioEnabled = ae
@@ -1704,8 +2153,14 @@ public final class RemoteClient: ObservableObject {
                 privacyModeEnabled = pm
                 if pm { privacyOverrideAlert = false }
             }
-            if res.name == HostAction.setVirtualDisplay.rawValue && res.ok {
-                updateVirtualDisplayActiveFlag()
+            if let al = res.autoLockOnDisconnect {
+                autoLockOnDisconnect = al
+            }
+            if let installed = res.micDriverInstalled {
+                isMicDriverInstalled = installed
+            }
+            if let enabled = res.micEnabled {
+                isPhoneMicEnabled = enabled
             }
             if !res.ok {
                 if res.name == HostAction.setAudio.rawValue {
@@ -1713,10 +2168,17 @@ public final class RemoteClient: ObservableObject {
                     audioPlayer.stop(deactivateSession: false)
                 } else if res.name == HostAction.setPrivacyMode.rawValue {
                     privacyModeEnabled = false
+                } else if res.name == HostAction.setMic.rawValue {
+                    isPhoneMicEnabled = false
                 } else if res.name == HostAction.setVirtualDisplay.rawValue {
                     // Don't hold the frosted veil waiting for a virtual display that failed to create.
                     expectedDisplayAspectRatio = nil
                     finishDisplayAdaptationImmediately()
+                } else if res.name == HostAction.focusWindow.rawValue
+                    || res.name == HostAction.exitFocusWindow.rawValue
+                    || res.name == HostAction.setWindowFocusMode.rawValue {
+                    // Repaint the unchanged target immediately after a rejected window-focus switch.
+                    sendAction(.requestKeyframe)
                 }
                 showToast(.warning, L10n.hostMessage(res.message))
             }
@@ -1727,9 +2189,11 @@ public final class RemoteClient: ObservableObject {
         case .screenLockState(let state):
             applyScreenLockState(locked: state.locked, isFreshConnect: false)
 
+        case .inputFocus(let focus):
+            applyInputFocus(focus)
+
         case .fileDropResult(let res):
-            outgoingFileResultTimeoutTask?.cancel()
-            outgoingFileResultTimeoutTask = nil
+            tasks.cancel(.outgoingFileResultTimeout)
             fileTransferProgress = nil
             if res.ok {
                 let name = res.savedName ?? "File"
@@ -1763,30 +2227,37 @@ public final class RemoteClient: ObservableObject {
     }
 
     private nonisolated func sendControlDirect<T: Encodable>(_ message: T, nonce: UInt64) {
-        let target = hotPathLock.withLockUnchecked { state -> (NWConnection, E2EESession)? in
-            guard state.sessionNonce == nonce,
-                  let conn = state.connection,
-                  let e2ee = state.e2ee else {
-                return nil
-            }
-            return (conn, e2ee)
-        }
-        guard let (conn, e2ee) = target,
-              let json = ClientMessageEncoder.encodeJSON(message),
-              let envelope = try? e2ee.seal(opcode: .jsonText, plaintext: Data(json.utf8)) else {
-            return
-        }
-        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-        let ctx = NWConnection.ContentContext(identifier: "jr-e2ee", metadata: [meta])
-        conn.send(content: envelope, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+        guard let transport = hotPathLock.withLockUnchecked({ $0.sessionNonce == nonce ? $0.transport : nil }),
+              let json = ClientMessageEncoder.encodeJSON(message) else { return }
+        transport.sendControlJSON(json, completion: nil)
     }
 
-    private nonisolated func handleBinaryFrameOffMain(_ data: Data, nonce: UInt64) {
+    private nonisolated func sendControlAwaitingProcessed<T: Encodable>(_ message: T, nonce: UInt64) async {
+        guard let transport = hotPathLock.withLockUnchecked({ $0.sessionNonce == nonce ? $0.transport : nil }),
+              let json = ClientMessageEncoder.encodeJSON(message) else { return }
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable () -> Void = {
+                let shouldResume = resumed.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                if shouldResume {
+                    continuation.resume()
+                }
+            }
+            transport.sendControlJSON(json, completion: finish)
+        }
+    }
+
+    private nonisolated func handleBinaryFrameOffMain(_ data: Data, nonce: UInt64, recvTimeUs: UInt64) {
         let decoder = videoDecoder
         let player = audioPlayer
         decodeQueue.async { [weak self] in
-            guard let self else { return }
-            guard let parsed = BinaryFrameParser.parse(data) else { return }
+            guard let self, self.hotPathLock.withLockUnchecked({ $0.sessionNonce == nonce }),
+                  let parsed = BinaryFrameParser.parse(data) else { return }
 
             // Fast path: AAC-LC ADTS audio frames never touch the Main Thread.
             if parsed.header.frameType == .audioFrame {
@@ -1796,19 +2267,9 @@ public final class RemoteClient: ObservableObject {
                 return
             }
 
-            // S2C Mac -> iPhone Universal Image Clipboard (`frameType = 6`, PNG <= 6 MB): write silently.
+            // Unsolicited Mac -> iPhone clipboard images (`frameType = 6`) are ignored so older Mac hosts
+            // never overwrite `UIPasteboard.general` or trigger third-party keyboard pasteboard popups.
             if parsed.header.frameType == .clipboardImage {
-                if parsed.header.encoding == .png,
-                   !parsed.payload.isEmpty,
-                   parsed.payload.count <= 6 * 1024 * 1024 {
-                    let pngCopy = Data(parsed.payload)
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.sessionNonce == nonce else { return }
-                        if let img = UIImage(data: pngCopy) {
-                            UIPasteboard.general.image = img
-                        }
-                    }
-                }
                 return
             }
 
@@ -1816,17 +2277,9 @@ public final class RemoteClient: ObservableObject {
             let event = decoder.decode(frame: parsed)
 
             if case .awaitingKeyframe = event {
-                // Throttled immediate keyframe recovery instead of silently acking dropped P-frames for 4s!
-                let shouldRequest = self.hotPathLock.withLockUnchecked { state -> Bool in
-                    guard state.sessionNonce == nonce else { return false }
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if (now - state.lastKeyframeRequestTime) >= 0.35 {
-                        state.lastKeyframeRequestTime = now
-                        return true
-                    }
-                    return false
-                }
-                if shouldRequest {
+                // Request recovery instead of acknowledging deltas the decoder cannot use.
+                if self.shouldRequestRecoveryKeyframe(nonce: nonce) {
+                    self.diagnosticLog.record("video", "requestKeyframe awaitingKeyframe frameId=\(header.frameId)")
                     self.sendControlDirect(
                         ClientMessageEncoder.ActionMessage(name: HostAction.requestKeyframe.rawValue, params: [:]),
                         nonce: nonce
@@ -1849,7 +2302,8 @@ public final class RemoteClient: ObservableObject {
                             frameId: h.frameId,
                             frameType: h.frameType.rawValue,
                             receivedAt: nowMs,
-                            decodeMs: decodeMs
+                            decodeMs: decodeMs,
+                            recvTimeUs: recvTimeUs
                         ),
                         nonce: nonce
                     )
@@ -1868,17 +2322,17 @@ public final class RemoteClient: ObservableObject {
                             state.lastVideoWidth = newW
                             state.lastVideoHeight = newH
                         }
+                        if accepted {
+                            state.lastVideoFrameId = max(state.lastVideoFrameId, h.frameId)
+                        }
                         state.latestDecodeMs = decodeMs
-                        state.fpsWindowFrames += 1
-                        let now = CFAbsoluteTimeGetCurrent()
-                        let elapsed = now - state.fpsWindowStart
-                        var fpsToPublish: Double? = nil
-                        if elapsed >= 1.0 {
-                            fpsToPublish = Double(state.fpsWindowFrames) / elapsed
-                            state.fpsWindowFrames = 0
-                            state.fpsWindowStart = now
+                        let fpsToPublish = state.recordFrameForFPS(now: CFAbsoluteTimeGetCurrent())
+                        // A fresh base completes this recovery, even on a static desktop.
+                        if accepted && h.isKeyframe {
+                            state.lastKeyframeRequestTime = 0
                         }
                         let needsMain = !accepted
+                            || h.isKeyframe
                             || dimsChanged
                             || state.hasActiveCrispTile
                             || state.isAdaptingDisplay
@@ -1895,6 +2349,7 @@ public final class RemoteClient: ObservableObject {
                             guard let self, self.sessionNonce == nonce else { return }
                             if syncPlan.dimsChanged {
                                 self.videoDimensions = CGSize(width: newW, height: newH)
+                                self.diagnosticLog.record("video", "dimensions=\(newW)x\(newH)")
                             }
                             if !self.isUsingH264Stream {
                                 self.isUsingH264Stream = true
@@ -1929,17 +2384,22 @@ public final class RemoteClient: ObservableObject {
                     frameId: header.frameId,
                     frameType: header.frameType.rawValue,
                     receivedAt: nowMs,
-                    decodeMs: measuredDecodeMs
+                    decodeMs: measuredDecodeMs,
+                    recvTimeUs: recvTimeUs
                 ),
                 nonce: nonce
             )
 
-            guard let event else { return }
+            guard let event else {
+                self.diagnosticLog.record("decode", "failed type=\(header.frameType.rawValue) enc=\(header.encoding.rawValue) bytes=\(parsed.payload.count)")
+                return
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sessionNonce == nonce else { return }
                 let newSize = CGSize(width: Int(header.displayW), height: Int(header.displayH))
                 if newSize.width > 0, newSize.height > 0, self.videoDimensions != newSize {
                     self.videoDimensions = newSize
+                    self.diagnosticLog.record("video", "dimensions=\(Int(newSize.width))x\(Int(newSize.height))")
                     self.hotPathLock.withLockUnchecked { state in
                         state.lastVideoWidth = Int(header.displayW)
                         state.lastVideoHeight = Int(header.displayH)
@@ -1947,18 +2407,33 @@ public final class RemoteClient: ObservableObject {
                 }
 
                 switch event {
-                case .videoSample(let sampleBuffer, let h, let decodeMs):
+                case .videoSample(_, let h, let decodeMs):
                     self.isUsingH264Stream = true
-                    self.hotPathLock.withLockUnchecked { $0.isUsingH264Stream = true }
+                    self.hotPathLock.withLockUnchecked { state in
+                        state.isUsingH264Stream = true
+                        state.lastVideoFrameId = max(state.lastVideoFrameId, h.frameId)
+                    }
                     self.lastBaseFrameId = h.frameId
-                    self.onH264SampleBuffer?(sampleBuffer, h)
                     self.recordPresentedFrame(decodeMs: decodeMs)
 
                 case .crispTile(let img, let h, let normRect, let decodeMs):
-                    // Explicit zoom/pan crisp requests (`isForcedCrisp`) must never be dropped
-                    // if a tiny video delta raced ahead over 5G/Tailscale.
-                    if h.isForcedCrisp || h.frameId >= self.lastBaseFrameId {
-                        let effectiveFrameId = max(h.frameId, self.lastBaseFrameId)
+                    self.diagnosticLog.record(
+                        "crisp",
+                        "tile enc=\(Self.encodingLabel(h.encoding)) \(img.width)x\(img.height) decodeMs=\(String(format: "%.1f", decodeMs)) forced=\(h.isForcedCrisp)"
+                    )
+                    // Keep explicitly requested tiles even if a video delta arrived first; compare against
+                    // both MainActor and fast-path video frame IDs so QUIC out-of-order crisp tiles never flash stale frames.
+                    let latestVideo = self.latestVideoFrameId
+                    let hasCrisp = self.latestCrispTile != nil
+                    if Self.shouldAcceptCrispTile(
+                        tileFrameId: h.frameId,
+                        isForced: h.isForcedCrisp,
+                        lastBaseFrameId: self.lastBaseFrameId,
+                        lastVideoFrameId: latestVideo,
+                        hasActiveCrispTile: hasCrisp,
+                        rttMs: self.rttMs
+                    ) {
+                        let effectiveFrameId = max(h.frameId, latestVideo)
                         self.latestCrispTile = CrispTileOverlay(
                             image: img,
                             normalizedRect: normRect,
@@ -1968,16 +2443,27 @@ public final class RemoteClient: ObservableObject {
                         self.clientDecodeMs = decodeMs
                         self.onFrameImageUpdate?()
                         self.checkDisplayAdaptationComplete(frameId: effectiveFrameId)
+                    } else {
+                        self.diagnosticLog.record(
+                            "crisp",
+                            "tileDrop id=\(h.frameId) base=\(latestVideo) hasTile=\(hasCrisp)"
+                        )
                     }
 
                 case .crispPatch(let img, let h, let normRect, let decodeMs):
-                    if self.latestCrispTile != nil && h.frameId >= self.lastBaseFrameId {
+                    let latestVideo = self.latestVideoFrameId
+                    if self.latestCrispTile != nil && h.frameId >= latestVideo {
                         self.onCrispPatch?(CrispPatch(
                             image: img,
                             normalizedRect: normRect,
                             frameId: h.frameId
                         ))
                         self.recordPresentedFrame(decodeMs: decodeMs)
+                    } else {
+                        self.diagnosticLog.record(
+                            "crisp",
+                            "patchDrop id=\(h.frameId) base=\(latestVideo) hasTile=\(self.latestCrispTile != nil)"
+                        )
                     }
 
                 case .awaitingKeyframe:
@@ -1989,13 +2475,9 @@ public final class RemoteClient: ObservableObject {
 
     private func recordPresentedFrame(decodeMs: Double) {
         clientDecodeMs = decodeMs
-        fpsWindowFrames += 1
         let now = CFAbsoluteTimeGetCurrent()
-        let elapsed = now - fpsWindowStart
-        if elapsed >= 1.0 {
-            clientFps = Double(fpsWindowFrames) / elapsed
-            fpsWindowFrames = 0
-            fpsWindowStart = now
+        if let fps = hotPathLock.withLockUnchecked({ $0.recordFrameForFPS(now: now) }) {
+            clientFps = fps
         }
     }
 
@@ -2003,7 +2485,7 @@ public final class RemoteClient: ObservableObject {
 
     private func handleConnectionFailure(reason: String, nonce: UInt64) {
         guard sessionNonce == nonce, !isManualDisconnect else { return }
-        tearDownSocket(clearState: false)
+        tearDownSocket(clearState: !shouldMaintainConnection)
 
         guard shouldMaintainConnection, let host = activeHost else {
             connectionState = .failed(reason)
@@ -2014,69 +2496,33 @@ public final class RemoteClient: ObservableObject {
         connectionState = .reconnecting(attempt: reconnectAttempt, reason: reason)
 
         let delaySeconds = min(pow(1.6, Double(reconnectAttempt - 1)), 6.0)
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
+        tasks.replace(.reconnect) { [weak self] in
             try? await Task.sleep(for: .seconds(delaySeconds))
             guard !Task.isCancelled, let self, self.shouldMaintainConnection else { return }
             self.startConnectionAttempt(for: host, isReconnect: true)
         }
     }
 
-    private func armLivenessWatchdog(reason: String, timeoutSeconds: Double = 1.2) {
-        guard connectionState.isConnected, shouldMaintainConnection else { return }
+    private func armLivenessWatchdog(reason: String) {
+        guard connectionState.isConnected, shouldMaintainConnection, isEncrypted else { return }
         let armedNonce = sessionNonce
         let armedAt = CFAbsoluteTimeGetCurrent()
         sendControl(ClientMessageEncoder.PingMessage())
 
-        livenessWatchdogTask?.cancel()
-        livenessWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
-            guard !Task.isCancelled, let self else { return }
-            guard self.sessionNonce == armedNonce,
-                  self.connectionState.isConnected,
-                  self.shouldMaintainConnection else {
-                return
-            }
-            let latestActivity = self.hotPathLock.withLockUnchecked { $0.lastNetworkActivityTime }
-            if latestActivity < armedAt {
-                self.handleConnectionFailure(reason: reason, nonce: armedNonce)
-            }
-        }
-    }
-
-    private func probeLanHotUpgradeIfNeeded(host: SavedMacHost) {
-        guard connectionState.isConnected, activeTransport == .tailscale else { return }
-        let lanCandidates = host.probeCandidates.filter { $0.transport == .lan || $0.transport == .bonjour }
-        guard !lanCandidates.isEmpty else { return }
-
-        let targetNonce = sessionNonce
-        let targetHostId = host.id
-        let session = probeSession
-
-        lanUpgradeProbeTask?.cancel()
-        lanUpgradeProbeTask = Task { [weak self] in
-            // Allow Wi-Fi DHCP / local route table a brief moment to settle.
-            try? await Task.sleep(for: .milliseconds(350))
-            guard !Task.isCancelled, let self else { return }
-            guard self.sessionNonce == targetNonce,
-                  self.connectionState.isConnected,
-                  self.activeTransport == .tailscale,
-                  self.activeHost?.id == targetHostId else {
-                return
-            }
-
-            for candidate in lanCandidates {
-                if await Self.probeCandidate(baseURL: candidate.baseURL, timeout: 0.6, session: session) {
-                    guard !Task.isCancelled,
-                          self.sessionNonce == targetNonce,
-                          self.connectionState.isConnected,
-                          self.activeTransport == .tailscale,
-                          self.activeHost?.id == targetHostId else {
-                        return
-                    }
-                    self.reconnectAttempt = 0
-                    self.startConnectionAttempt(for: host, isReconnect: true)
-                    return
+        // A path handover can stall one probe. Any inbound traffic since the
+        // first probe proves the session survived, including a late first reply.
+        tasks.replace(.livenessWatchdog) { [weak self] in
+            for attempt in 1...2 {
+                try? await Task.sleep(for: .milliseconds(1200))
+                guard !Task.isCancelled, let self, self.sessionNonce == armedNonce,
+                      self.connectionState.isConnected, self.shouldMaintainConnection,
+                      self.isEncrypted else { return }
+                let latest = self.hotPathLock.withLockUnchecked { $0.lastNetworkActivityTime }
+                if latest >= armedAt { return }
+                if attempt == 1 {
+                    self.sendControl(ClientMessageEncoder.PingMessage())
+                } else {
+                    self.handleConnectionFailure(reason: reason, nonce: armedNonce)
                 }
             }
         }
@@ -2093,110 +2539,112 @@ public final class RemoteClient: ObservableObject {
                 }
             }
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let hadInitialPath = self.hasReceivedInitialPath
-                let satisfiedChanged = satisfied != self.lastNetworkSatisfied
-                let interfacesChanged = interfaces != self.lastInterfaceTypes
-                self.hasReceivedInitialPath = true
-                self.lastNetworkSatisfied = satisfied
-                self.lastInterfaceTypes = interfaces
-
-                guard hadInitialPath, satisfied, self.shouldMaintainConnection,
-                      (self.isAppInForeground || self.isPiPActive),
-                      let host = self.activeHost else {
-                    return
-                }
-
-                if !self.connectionState.isConnected {
-                    if satisfiedChanged || interfacesChanged {
-                        self.reconnectAttempt = 0
-                        self.startConnectionAttempt(for: host, isReconnect: true)
-                    }
-                } else if interfacesChanged {
-                    // Wi-Fi <-> 5G handover: immediately probe socket liveness (1.2s fast failover).
-                    self.armLivenessWatchdog(reason: L10n.tr("网络已切换，正在无缝重连", "Network changed, reconnecting"))
-                    // If Wi-Fi returned while running over Tailscale, silently probe LAN for hot-upgrade.
-                    if interfaces.contains(.wifi) && self.activeTransport == .tailscale {
-                        self.probeLanHotUpgradeIfNeeded(host: host)
-                    }
-                }
+                self?.handleNetworkPath(satisfied: satisfied, interfaces: interfaces)
             }
         }
         monitor.start(queue: pathQueue)
         self.pathMonitor = monitor
     }
 
+    func handleNetworkPath(satisfied: Bool, interfaces: Set<NWInterface.InterfaceType>) {
+        let changed = hasReceivedInitialPath &&
+            (satisfied != lastNetworkSatisfied || interfaces != lastInterfaceTypes)
+        hasReceivedInitialPath = true
+        lastNetworkSatisfied = satisfied
+        lastInterfaceTypes = interfaces
+
+        guard changed, satisfied, shouldMaintainConnection, isAppInForeground || isPiPActive,
+              let host = activeHost else { return }
+
+        if connectionState.isConnected {
+            // Prefer LAN on the next connection, without preempting a working session.
+            armLivenessWatchdog(reason: L10n.tr("网络已切换，正在无缝重连", "Network changed, reconnecting"))
+        } else {
+            reconnectAttempt = 0
+            startConnectionAttempt(for: host, isReconnect: true)
+        }
+    }
+
     // MARK: - Utilities
 
-    private func sendPlaintextHandshake<T: Encodable>(_ message: T) {
-        guard let conn = wsConnection,
-              let json = ClientMessageEncoder.encodeJSON(message) else {
-            return
+    private func scheduleOneShotQUICUpgrade(
+        candidate: SavedMacHost.ProbeCandidate,
+        token: String,
+        nonce: UInt64
+    ) {
+        attemptedQUICForCurrentConnect = true
+        let session = probeSession
+        tasks.replace(.quicUpgrade) { [weak self] in
+            guard let ping = await Self.probeCandidate(baseURL: candidate.baseURL, timeout: 1.5, session: session) else {
+                return
+            }
+            guard !Task.isCancelled, let self,
+                  self.sessionNonce == nonce,
+                  self.connectionState.isConnected,
+                  (self.activeWireProtocol ?? "ws") == "ws",
+                  let quicPort = ping.quicPort, quicPort > 0,
+                  let quicCert = ping.quicCertSHA256, QUICWire.isValidCertSHA256Hex(quicCert),
+                  let hostAddress = URL(string: candidate.baseURL)?.host, !hostAddress.isEmpty else {
+                return
+            }
+            self.diagnosticLog.record("quic", "upgrade-from-ws port=\(quicPort) transport=\(candidate.transport.rawValue)")
+            self.tearDownSocket(clearState: false)
+            let upgradeNonce = self.sessionNonce
+            self.openQUICWithWebSocketFallback(
+                candidate: candidate,
+                hostAddress: hostAddress,
+                quicPort: quicPort,
+                certSHA256: quicCert,
+                token: token,
+                nonce: upgradeNonce
+            )
         }
-        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
-        let ctx = NWConnection.ContentContext(identifier: "jr-handshake", metadata: [meta])
-        conn.send(content: Data(json.utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
     }
 
     private func sendControl<T: Encodable>(_ message: T) {
-        guard let conn = wsConnection,
-              let e2ee = activeE2EESession,
-              let json = ClientMessageEncoder.encodeJSON(message),
-              let envelope = try? e2ee.seal(opcode: .jsonText, plaintext: Data(json.utf8)) else {
-            return
+        if let onSendControlForTesting, let json = ClientMessageEncoder.encodeJSON(message) {
+            onSendControlForTesting(json)
         }
-        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-        let ctx = NWConnection.ContentContext(identifier: "jr-e2ee", metadata: [meta])
-        conn.send(content: envelope, contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+        sendControlDirect(message, nonce: sessionNonce)
     }
 
     private func tearDownSocket(clearState: Bool) {
         cancelAllTouchInput()
-        connectTask?.cancel()
-        connectTask = nil
-        wsConnectTimeoutTask?.cancel()
-        wsConnectTimeoutTask = nil
-        pingTask?.cancel()
-        pingTask = nil
-        reconnectTask?.cancel()
-        reconnectTask = nil
-        livenessWatchdogTask?.cancel()
-        livenessWatchdogTask = nil
-        lanUpgradeProbeTask?.cancel()
-        lanUpgradeProbeTask = nil
-        displayAdaptationTimeoutTask?.cancel()
-        displayAdaptationTimeoutTask = nil
-        displayAdaptationSettleTask?.cancel()
-        displayAdaptationSettleTask = nil
-        fileOfferDismissTask?.cancel()
-        fileOfferDismissTask = nil
-        incomingFileTimeoutTask?.cancel()
-        incomingFileTimeoutTask = nil
-        outgoingFileResultTimeoutTask?.cancel()
-        outgoingFileResultTimeoutTask = nil
+        resolvePendingDiagnostics(nil)
+        // Invalidate callbacks immediately, including during reconnect backoff.
+        sessionNonce &+= 1
+        tasks.cancelAll(excluding: [.toastClear, .badgeClear])
+        fileTransferProgress = nil
         activeIncomingFile?.cleanupFiles()
         activeIncomingFile = nil
         incomingFileProgress = nil
         pendingMacFileOffer = nil
-        autoUnlockTask?.cancel()
-        autoUnlockTask = nil
         isMacScreenLocked = false
+        isPhoneMicEnabled = false
+        lastSentCursorVisible = nil
+        macInputFocus = .idle
 
-        wsConnection?.stateUpdateHandler = nil
-        wsConnection?.cancel()
-        wsConnection = nil
-        pendingE2EESession = nil
-        activeE2EESession = nil
+        activeTransportClient?.cancel()
+        activeTransportClient = nil
         hotPathLock.withLockUnchecked { state in
-            state.e2ee = nil
-            state.connection = nil
+            state.sessionNonce = sessionNonce
+            state.transport = nil
             state.isUsingH264Stream = false
+            state.lastVideoFrameId = 0
             if clearState {
+                state.latestRTTMs = nil
                 state.hasActiveCrispTile = false
                 state.isAdaptingDisplay = false
             }
         }
+        switchableApps = []
+        appIcons.removeAll()
         isEncrypted = false
+        if clearState {
+            activeWireProtocol = nil
+            activeCandidate = nil
+            attemptedQUICForCurrentConnect = false
+        }
         hasConfirmedVideoFrame = false
         appliedVirtualDisplayOnSession = nil
         audioPlayer.stop(deactivateSession: clearState)
@@ -2207,19 +2655,19 @@ public final class RemoteClient: ObservableObject {
             displays = []
             windows = []
             activeTarget = nil
-            virtualDisplayActive = false
             desiredVirtualDisplaySize = nil
+            lastSentViewport = .full
             audioEnabled = false
+            isMicDriverInstalled = false
             privacyModeEnabled = false
             privacyOverrideAlert = false
-            isMacScreenLocked = false
+            autoLockOnDisconnect = false
             lockEpoch = 0
             autoUnlockEpochTriggered = 0
             isPiPActive = false
             isAudioSessionReadyForPiP = false
             isAdaptingDisplay = false
             isObserveOnly = false
-            fileTransferProgress = nil
             hasCompletedInitialDisplaySync = false
             expectedDisplayAspectRatio = nil
             adaptationStartFrameId = 0
@@ -2227,26 +2675,25 @@ public final class RemoteClient: ObservableObject {
             clientDecodeMs = nil
             clientFps = nil
             rttMs = nil
+            smoothedRttMs = nil
             latestCrispTile = nil
             isUsingH264Stream = false
             onRequiresDisplayLayerFlush?()
         }
     }
 
-    private func showToast(_ kind: ClientToast.Kind, _ message: String) {
+    func showToast(_ kind: ClientToast.Kind, _ message: String) {
         lastToast = ClientToast(kind: kind, message: message)
-        toastClearTask?.cancel()
-        toastClearTask = Task { [weak self] in
+        tasks.replace(.toastClear) { [weak self] in
             try? await Task.sleep(for: .seconds(2.6))
             guard !Task.isCancelled else { return }
             self?.lastToast = nil
         }
     }
 
-    private func showGestureBadge(_ label: String) {
+    public func showGestureBadge(_ label: String) {
         activeGestureBadge = label
-        badgeClearTask?.cancel()
-        badgeClearTask = Task { [weak self] in
+        tasks.replace(.badgeClear) { [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
             guard !Task.isCancelled else { return }
             self?.activeGestureBadge = nil
@@ -2260,57 +2707,106 @@ public final class RemoteClient: ObservableObject {
         return args[idx + 1]
     }
 
-    private nonisolated static func isFatalAuthCloseCode(_ closeCode: NWProtocolWebSocket.CloseCode) -> Bool {
-        switch closeCode {
-        case .privateCode(let code):
-            return code == 4001 || code == 4029
-        case .protocolCode(.policyViolation):
-            return true
-        default:
-            return false
-        }
+    nonisolated static func quicCloseFailure(
+        code: UInt16, reason: String?
+    ) -> (retry: Bool, message: String) {
+        let mapped: NWProtocolWebSocket.CloseCode = (code == 1008)
+            ? .protocolCode(.policyViolation)
+            : .privateCode(code)
+        return socketCloseFailure(mapped, reason: reason)
     }
 
-    private nonisolated static func describeNWCloseCode(_ closeCode: NWProtocolWebSocket.CloseCode?) -> String {
-        guard let closeCode else {
-            return L10n.tr("连接已中断", "Connection interrupted")
-        }
-        switch closeCode {
-        case .privateCode(4001), .protocolCode(.policyViolation):
-            return L10n.tr("配对令牌无效", "Invalid pairing token")
+    nonisolated static func socketCloseFailure(
+        _ code: NWProtocolWebSocket.CloseCode?, reason: String?
+    ) -> (retry: Bool, message: String) {
+        switch code {
+        case .privateCode(4008):
+            return (true, L10n.tr("连接超时", "Connection timed out"))
+        case .privateCode(4001):
+            return (false, L10n.tr("配对令牌无效", "Invalid pairing token"))
         case .privateCode(4029):
-            return L10n.tr("验证失败过多，请稍后重试", "Too many failed attempts")
+            return (false, L10n.tr("验证失败过多，请稍后重试", "Too many failed attempts"))
+        case .protocolCode(.policyViolation) where reason == "Disconnected by host":
+            return (false, L10n.tr("Mac 已断开连接", "The Mac ended the connection."))
+        case .protocolCode(.policyViolation) where reason == "Replaced by another device":
+            return (false, L10n.tr("另一台设备已连接此 Mac", "Another device connected to this Mac."))
+        case .protocolCode(.policyViolation):
+            return (false, L10n.tr("Mac 拒绝了连接", "The Mac declined the connection."))
         default:
-            return L10n.tr("连接已中断", "Connection interrupted")
+            return (true, L10n.tr("连接已中断", "Connection interrupted"))
         }
     }
 
-    private nonisolated static func describeNWError(_ error: NWError) -> String {
-        switch error {
-        case .posix(let code):
-            switch code {
-            case .ETIMEDOUT:
-                return L10n.tr("连接超时", "Connection timed out")
-            case .ECONNREFUSED, .EHOSTUNREACH, .EHOSTDOWN:
-                return L10n.tr("无法访问 Mac", "Cannot reach Mac")
-            case .ENETUNREACH, .ENETDOWN:
-                return L10n.tr("无网络连接", "No network connection")
-            default:
-                break
+    private func resolvePendingDiagnostics(_ report: String?) {
+        tasks.cancel(.diagnosticsTimeout)
+        if let continuation = pendingDiagnosticsContinuation {
+            pendingDiagnosticsContinuation = nil
+            continuation.resume(returning: report)
+        }
+    }
+
+    private nonisolated static func encodingLabel(_ encoding: BinaryFrameEncoding) -> String {
+        switch encoding {
+        case .jpeg: return "JPEG"
+        case .png: return "PNG"
+        case .h264AnnexB: return "H.264"
+        case .hevcAnnexB: return "HEVC"
+        case .aacADTS: return "AAC"
+        case .qoiLzfse: return "QOI+LZFSE"
+        case .pcmS16LE: return "PCM-S16LE"
+        }
+    }
+
+    /// Exports a privacy-safe diagnostic report combining iOS stream metrics + timeline and optional Mac host diagnostics
+    /// (with an 800ms timeout so older hosts or offline states still export cleanly).
+    public func fetchDiagnosticReport(timeoutNanoseconds: UInt64 = 800_000_000) async -> String {
+        let hwCaps = HardwareVideoDecoder.hardwareDecodeCapabilities()
+        let device = UIDevice.current
+        let screenScale = UIScreen.main.scale
+        let resText: String = (videoDimensions.width > 0 && videoDimensions.height > 0)
+            ? "\(Int(videoDimensions.width))x\(Int(videoDimensions.height))"
+            : "none"
+        let transportText = stats?.transport ?? activeTransport?.rawValue ?? "none"
+        let wireText = stats?.wireProtocol ?? activeWireProtocol ?? hello?.wireProtocol ?? "none"
+        let relayText = stats?.tailscaleRelay ?? "none"
+        let codecText = stats?.codec ?? "none"
+        let fpsText = (stats?.fps ?? clientFps).map { String(format: "%.1f", $0) } ?? "none"
+        let rttText = rttMs.map { "\($0)ms" } ?? "none"
+        let bitrateText = stats?.bitrateKbps.map { "\($0)kbps" } ?? "none"
+        let encodeText = stats?.encodeMs.map { String(format: "%.1fms", $0) } ?? "none"
+        let decodeText = clientDecodeMs.map { String(format: "%.1fms", $0) } ?? "none"
+        let crispText = stats?.crispMs.map { String(format: "%.1fms", $0) } ?? "none"
+
+        let macReport: String?
+        if connectionState.isConnected {
+            resolvePendingDiagnostics(nil)
+            macReport = await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                pendingDiagnosticsContinuation = continuation
+                sendAction(.getDiagnostics)
+                tasks.replace(.diagnosticsTimeout) { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                    self?.resolvePendingDiagnostics(nil)
+                }
             }
-        case .dns:
-            return L10n.tr("无法访问 Mac", "Cannot reach Mac")
-        default:
-            break
+        } else {
+            macReport = nil
         }
-        return L10n.tr("连接已中断", "Connection interrupted")
-    }
 
-    /// Silently writes Mac-synced text into `UIPasteboard.general` (Universal Clipboard behavior: zero toast/alert).
-    public func applyClipboardSync(_ sync: ClipboardSyncMessage) {
-        guard !sync.text.isEmpty else { return }
-        latestClipboardText = sync.text
-        UIPasteboard.general.string = sync.text
+        let summaryLines = [
+            "=== JustRemote Diagnostics ===",
+            "device=\(device.model) os=iOS \(device.systemVersion) scale=\(String(format: "%.1fx", screenScale))",
+            "state=\(connectionState.isConnected ? "connected" : "not_connected") transport=\(transportText) wire=\(wireText) relay=\(relayText) e2ee=\(isEncrypted)",
+            "codec=\(codecText) resolution=\(resText) fps=\(fpsText) rtt=\(rttText) bitrate=\(bitrateText)",
+            "encode=\(encodeText) decode=\(decodeText) crisp=\(crispText)",
+            "hwProbe hevc444=\(hwCaps.supports444) hevc42210=\(hwCaps.supports42210)",
+            "",
+            "--- iOS Timeline ---",
+            diagnosticLog.formattedTimeline(),
+            "",
+            "--- Mac Host Diagnostics ---",
+            macReport.flatMap { $0.isEmpty ? nil : $0 } ?? "(unavailable)"
+        ]
+        return summaryLines.joined(separator: "\n")
     }
 
     // MARK: - Mac -> iPhone On-Demand File Fetch (AirDrop-Style via Mac `⌘C`)
@@ -2331,13 +2827,12 @@ public final class RemoteClient: ObservableObject {
     }
 
     public func applyClipboardFileOffer(_ offer: ClipboardFileOfferMessage) {
-        guard !offer.id.isEmpty, offer.totalBytes > 0, offer.totalBytes <= 50 * 1024 * 1024 else { return }
+        guard !offer.id.isEmpty, offer.totalBytes > 0, offer.totalBytes <= JustRemoteProtocol.maxFileTransferBytes else { return }
         // Don't interrupt an active download banner; otherwise show calm auto-dismissing offer pill.
         guard activeIncomingFile == nil else { return }
         pendingMacFileOffer = offer
-        fileOfferDismissTask?.cancel()
         let offerID = offer.id
-        fileOfferDismissTask = Task { [weak self] in
+        tasks.replace(.fileOfferDismiss) { [weak self] in
             try? await Task.sleep(for: .seconds(8.5))
             guard !Task.isCancelled, let self else { return }
             if self.pendingMacFileOffer?.id == offerID {
@@ -2347,8 +2842,7 @@ public final class RemoteClient: ObservableObject {
     }
 
     public func dismissMacFileOffer() {
-        fileOfferDismissTask?.cancel()
-        fileOfferDismissTask = nil
+        tasks.cancel(.fileOfferDismiss)
         pendingMacFileOffer = nil
     }
 
@@ -2360,10 +2854,11 @@ public final class RemoteClient: ObservableObject {
 
     /// Starts local temp-file assembly for a Mac file offer (also callable directly by unit tests).
     public func beginIncomingFileTransfer(for offer: ClipboardFileOfferMessage, sendRequest: Bool) {
+        let safeID = Self.sanitizeIncomingFileName(offer.id)
         let safeName = Self.sanitizeIncomingFileName(offer.fileName)
         let dirURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("JustRemoteInbox", isDirectory: true)
-            .appendingPathComponent(offer.id, isDirectory: true)
+            .appendingPathComponent(safeID, isDirectory: true)
         let fileURL = dirURL.appendingPathComponent(safeName, isDirectory: false)
 
         do {
@@ -2393,16 +2888,15 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func armIncomingFileTimeout(for transferID: String) {
-        incomingFileTimeoutTask?.cancel()
         let timeoutSeconds = max(incomingFileIdleTimeoutSeconds, 0.05)
-        incomingFileTimeoutTask = Task { [weak self] in
+        tasks.replace(.incomingFileTimeout) { [weak self] in
             try? await Task.sleep(for: .seconds(timeoutSeconds))
             guard !Task.isCancelled, let self else { return }
             guard let transfer = self.activeIncomingFile, transfer.id == transferID else { return }
             transfer.cleanupFiles()
             self.activeIncomingFile = nil
             self.incomingFileProgress = nil
-            self.incomingFileTimeoutTask = nil
+            self.tasks.cancel(.incomingFileTimeout)
             HapticFeedback.trigger(.warning)
             self.showToast(.warning, L10n.tr("文件获取超时，请重试", "File download timed out"))
         }
@@ -2440,7 +2934,7 @@ public final class RemoteClient: ObservableObject {
               let data = Data(base64Encoded: chunk.dataBase64),
               !data.isEmpty,
               transfer.receivedBytes + data.count <= transfer.expectedBytes,
-              transfer.receivedBytes + data.count <= 50 * 1024 * 1024 else {
+              transfer.receivedBytes + data.count <= JustRemoteProtocol.maxFileTransferBytes else {
             abortIncomingFileTransfer(transfer, message: L10n.tr("文件接收异常，请重试", "File download interrupted"))
             return
         }
@@ -2460,15 +2954,11 @@ public final class RemoteClient: ObservableObject {
 
     public func handleIncomingFileResult(_ result: FileFetchResultMessage) {
         guard let transfer = activeIncomingFile, transfer.id == result.id else { return }
-        incomingFileTimeoutTask?.cancel()
-        incomingFileTimeoutTask = nil
-        activeIncomingFile = nil
-        incomingFileProgress = nil
-
         guard result.ok else {
-            transfer.cleanupFiles()
-            HapticFeedback.trigger(.warning)
-            showToast(.warning, result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : L10n.hostMessage(result.message))
+            abortIncomingFileTransfer(
+                transfer,
+                message: result.message.isEmpty ? L10n.tr("文件获取失败", "File download failed") : L10n.hostMessage(result.message)
+            )
             return
         }
 
@@ -2476,30 +2966,28 @@ public final class RemoteClient: ObservableObject {
         let bytesComplete = transfer.receivedBytes > 0 && transfer.receivedBytes == transfer.expectedBytes
         let chunksComplete = (transfer.expectedTotalChunks != nil && transfer.nextExpectedIndex == transfer.expectedTotalChunks)
         guard bytesComplete && chunksComplete else {
-            transfer.cleanupFiles()
-            HapticFeedback.trigger(.warning)
-            showToast(.warning, L10n.tr("文件传输不完整，请重试", "Incomplete file transfer, please retry"))
+            abortIncomingFileTransfer(transfer, message: L10n.tr("文件传输不完整，请重试", "Incomplete file transfer, please retry"))
             return
         }
 
         if let expectedHash = result.sha256?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedHash.isEmpty {
-            let actualHash = transfer.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let actualHash = QUICWire.hexEncode(transfer.hasher.finalize())
             guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
-                transfer.cleanupFiles()
-                HapticFeedback.trigger(.warning)
-                showToast(.warning, L10n.tr("文件校验失败，请重试", "File integrity check failed"))
+                abortIncomingFileTransfer(transfer, message: L10n.tr("文件校验失败，请重试", "File integrity check failed"))
                 return
             }
         }
 
+        tasks.cancel(.incomingFileTimeout)
+        activeIncomingFile = nil
+        incomingFileProgress = nil
         transfer.closeHandle()
         HapticFeedback.trigger(.success)
         receivedMacFileURL = transfer.fileURL
     }
 
     private func abortIncomingFileTransfer(_ transfer: IncomingFileTransfer, message: String) {
-        incomingFileTimeoutTask?.cancel()
-        incomingFileTimeoutTask = nil
+        tasks.cancel(.incomingFileTimeout)
         transfer.cleanupFiles()
         activeIncomingFile = nil
         incomingFileProgress = nil
@@ -2507,7 +2995,32 @@ public final class RemoteClient: ObservableObject {
         showToast(.warning, message)
     }
 
-    /// Processes a real-time S2C `privacyState` broadcast (also exposed internally for unit testing).
+    /// Asymmetric EWMA smoother for live RTT: dampens single-packet Wi-Fi / crisp-tile spikes (`alpha = 0.25` up)
+    /// while recovering quickly once latency drops (`alpha = 0.35` down).
+    public nonisolated static func smoothedRTT(previous: Double?, sample: Int) -> Double {
+        let clamped = Double(max(0, sample))
+        guard let prev = previous else { return clamped }
+        let alpha = clamped < prev ? 0.35 : 0.25
+        return prev * (1.0 - alpha) + clamped * alpha
+    }
+
+    private func recordRTTMs(_ sample: Int) {
+        let next = Self.smoothedRTT(previous: smoothedRttMs, sample: sample)
+        smoothedRttMs = next
+        let rounded = Int(next.rounded())
+        rttMs = rounded
+        hotPathLock.withLockUnchecked { $0.latestRTTMs = rounded }
+    }
+
+    public func applyInputFocus(_ msg: InputFocusMessage) {
+        macInputFocus = MacInputFocusState(
+            editable: msg.editable,
+            secure: msg.secure,
+            trigger: msg.trigger,
+            sequence: macInputFocus.sequence &+ 1
+        )
+    }
+
     public func applyPrivacyState(_ state: PrivacyStateMessage) {
         privacyModeEnabled = state.enabled
         if !state.enabled && state.reason == "localOverride" {
@@ -2529,18 +3042,7 @@ public final class RemoteClient: ObservableObject {
                 scheduleAutoUnlockIfNeeded()
             }
         } else {
-            fileOfferDismissTask?.cancel()
-        fileOfferDismissTask = nil
-        incomingFileTimeoutTask?.cancel()
-        incomingFileTimeoutTask = nil
-        outgoingFileResultTimeoutTask?.cancel()
-        outgoingFileResultTimeoutTask = nil
-        activeIncomingFile?.cleanupFiles()
-        activeIncomingFile = nil
-        incomingFileProgress = nil
-        pendingMacFileOffer = nil
-        autoUnlockTask?.cancel()
-            autoUnlockTask = nil
+            tasks.cancel(.autoUnlock)
         }
     }
 
@@ -2554,20 +3056,9 @@ public final class RemoteClient: ObservableObject {
             return
         }
         autoUnlockEpochTriggered = lockEpoch
-        fileOfferDismissTask?.cancel()
-        fileOfferDismissTask = nil
-        incomingFileTimeoutTask?.cancel()
-        incomingFileTimeoutTask = nil
-        outgoingFileResultTimeoutTask?.cancel()
-        outgoingFileResultTimeoutTask = nil
-        activeIncomingFile?.cleanupFiles()
-        activeIncomingFile = nil
-        incomingFileProgress = nil
-        pendingMacFileOffer = nil
-        autoUnlockTask?.cancel()
         let expectedNonce = sessionNonce
         let expectedEpoch = lockEpoch
-        autoUnlockTask = Task { [weak self] in
+        tasks.replace(.autoUnlock) { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled,
                   let self,
@@ -2580,20 +3071,6 @@ public final class RemoteClient: ObservableObject {
                 return
             }
             await self.sendBiometricPassword(submit: true)
-        }
-    }
-
-    private func updateVirtualDisplayActiveFlag() {
-        guard let target = activeTarget, target.type == .display else {
-            virtualDisplayActive = false
-            return
-        }
-        if let active = displays.first(where: { $0.id == target.id }) {
-            virtualDisplayActive = active.name.localizedCaseInsensitiveContains("JustRemote")
-                || active.name.contains("轻远控")
-                || active.name.contains("虚拟")
-        } else {
-            virtualDisplayActive = false
         }
     }
 
@@ -2628,6 +3105,6 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func clamp01(_ v: Double) -> Double {
-        min(max(v, 0.0), 1.0)
+        JustRemoteProtocol.clamp01(v)
     }
 }

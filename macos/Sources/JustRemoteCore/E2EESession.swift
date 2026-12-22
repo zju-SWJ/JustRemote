@@ -6,6 +6,9 @@ import os
 public enum E2EEInnerOpcode: UInt8, Sendable, Equatable {
     case textJSON = 0x01
     case binaryJR = 0x02
+
+    public static let jsonText: Self = .textJSON
+    public static let binaryFrame: Self = .binaryJR
 }
 
 public enum E2EERole: Sendable, Equatable {
@@ -15,14 +18,18 @@ public enum E2EERole: Sendable, Equatable {
 
 public enum E2EEError: Error, Sendable, Equatable {
     case invalidBase64
+    case invalidChallenge
     case invalidKeyLength
     case invalidNonceLength
     case proofMismatch
+    case invalidServerProof
+    case invalidClientProof
     case envelopeTooShort
     case invalidInnerOpcode(UInt8)
     case replayDetected(received: UInt64, last: UInt64)
     case sequenceExhausted
     case decryptionFailed
+    case authenticationFailed
 }
 
 public struct AuthChallengeMessage: Codable, Sendable, Equatable {
@@ -32,10 +39,16 @@ public struct AuthChallengeMessage: Codable, Sendable, Equatable {
     public let nonce: String
     public let serverPubKey: String
 
-    public init(nonce: String, serverPubKey: String) {
-        self.type = "authChallenge"
-        self.protocolVersion = JustRemoteProtocol.version
-        self.e2eeVersion = "1.3"
+    public init(
+        type: String = "authChallenge",
+        protocolVersion: Int = 1,
+        e2eeVersion: String = "1.3",
+        nonce: String,
+        serverPubKey: String
+    ) {
+        self.type = type
+        self.protocolVersion = protocolVersion
+        self.e2eeVersion = e2eeVersion
         self.nonce = nonce
         self.serverPubKey = serverPubKey
     }
@@ -47,8 +60,8 @@ public struct AuthResponseMessage: Codable, Sendable, Equatable {
     public let clientPubKey: String
     public let proof: String
 
-    public init(clientNonce: String, clientPubKey: String, proof: String) {
-        self.type = "authResponse"
+    public init(type: String = "authResponse", clientNonce: String, clientPubKey: String, proof: String) {
+        self.type = type
         self.clientNonce = clientNonce
         self.clientPubKey = clientPubKey
         self.proof = proof
@@ -60,20 +73,22 @@ public struct AuthOkMessage: Codable, Sendable, Equatable {
     public let cipher: String
     public let serverProof: String
 
-    public init(serverProof: String) {
-        self.type = "authOk"
-        self.cipher = "aes-256-gcm"
+    public init(type: String = "authOk", cipher: String = "aes-256-gcm", serverProof: String) {
+        self.type = type
+        self.cipher = cipher
         self.serverProof = serverProof
     }
 }
 
 /// Zero-Cert `CryptoKit` E2EE session (Protocol v1.3):
 /// Curve25519 ephemeral ECDH + HKDF-SHA256 (mixing pairing token) + mutual HMAC-SHA256 proof -> AES-256-GCM with strict monotonic replay protection.
+/// Compiled directly into both macOS (`JustRemoteCore`) and iOS (`JustRemoteiOS`).
 public final class E2EESession: @unchecked Sendable {
-    private static let c2sInfo = Data("JustRemote-v1.3-C2S".utf8)
-    private static let s2cInfo = Data("JustRemote-v1.3-S2C".utf8)
-    private static let c2sNoncePrefix: [UInt8] = [0x43, 0x32, 0x53, 0x00] // "C2S\0"
-    private static let s2cNoncePrefix: [UInt8] = [0x53, 0x32, 0x43, 0x00] // "S2C\0"
+    public static let c2sInfo = Data("JustRemote-v1.3-C2S".utf8)
+    public static let s2cInfo = Data("JustRemote-v1.3-S2C".utf8)
+    public static let c2sNoncePrefix: [UInt8] = [0x43, 0x32, 0x53, 0x00] // "C2S\0"
+    public static let s2cNoncePrefix: [UInt8] = [0x53, 0x32, 0x43, 0x00] // "S2C\0"
+    public static let minimumEnvelopeBytes: Int = 1 + 8 + 16 // opcode(1) + seq(8) + GCM tag(16)
 
     private struct SeqState {
         var sendSeq: UInt64 = 0
@@ -85,9 +100,11 @@ public final class E2EESession: @unchecked Sendable {
     private let recvKey: SymmetricKey
     private let sendNoncePrefix: [UInt8]
     private let recvNoncePrefix: [UInt8]
+    private let expectedRemoteProof: Data
     private let seqLock = OSAllocatedUnfairLock(initialState: SeqState())
+    private let sendPipelineLock = OSAllocatedUnfairLock()
 
-    private init(role: E2EERole, c2sKey: SymmetricKey, s2cKey: SymmetricKey) {
+    private init(role: E2EERole, c2sKey: SymmetricKey, s2cKey: SymmetricKey, expectedRemoteProof: Data) {
         self.role = role
         switch role {
         case .server:
@@ -101,6 +118,7 @@ public final class E2EESession: @unchecked Sendable {
             self.sendNoncePrefix = Self.c2sNoncePrefix
             self.recvNoncePrefix = Self.s2cNoncePrefix
         }
+        self.expectedRemoteProof = expectedRemoteProof
     }
 
     // MARK: - Handshake (Server & Client Sides)
@@ -150,7 +168,12 @@ public final class E2EESession: @unchecked Sendable {
                 throw E2EEError.proofMismatch
             }
 
-            let session = E2EESession(role: .server, c2sKey: derived.c2sKey, s2cKey: derived.s2cKey)
+            let session = E2EESession(
+                role: .server,
+                c2sKey: derived.c2sKey,
+                s2cKey: derived.s2cKey,
+                expectedRemoteProof: derived.clientProof
+            )
             let ok = AuthOkMessage(serverProof: derived.serverProof.base64EncodedString())
             return (session, ok)
         }
@@ -171,11 +194,14 @@ public final class E2EESession: @unchecked Sendable {
         }
     }
 
-    /// Client-side handshake helper (used in integration tests and mirrors iOS `E2EESession`).
+    /// Client-side handshake helper shared by iOS client and macOS loopback tests.
     public static func beginClientHandshake(
         challenge: AuthChallengeMessage,
         pairingToken: String
     ) throws -> ClientHandshakeResult {
+        guard challenge.e2eeVersion == "1.3" else {
+            throw E2EEError.invalidChallenge
+        }
         guard let serverNonce = Data(base64Encoded: challenge.nonce),
               let serverPubRaw = Data(base64Encoded: challenge.serverPubKey) else {
             throw E2EEError.invalidBase64
@@ -202,7 +228,12 @@ public final class E2EESession: @unchecked Sendable {
             clientPubKey: clientPriv.publicKey.rawRepresentation.base64EncodedString(),
             proof: derived.clientProof.base64EncodedString()
         )
-        let session = E2EESession(role: .client, c2sKey: derived.c2sKey, s2cKey: derived.s2cKey)
+        let session = E2EESession(
+            role: .client,
+            c2sKey: derived.c2sKey,
+            s2cKey: derived.s2cKey,
+            expectedRemoteProof: derived.serverProof
+        )
         return ClientHandshakeResult(
             responseMessage: response,
             expectedServerProof: derived.serverProof,
@@ -210,7 +241,24 @@ public final class E2EESession: @unchecked Sendable {
         )
     }
 
+    /// Constant-time mutual authentication check against `S2C authOk.serverProof`.
+    public func verifyServerProof(_ base64Proof: String) throws {
+        guard role == .client,
+              let proofData = Data(base64Encoded: base64Proof),
+              proofData.count == 32,
+              Self.constantTimeEqual(proofData, expectedRemoteProof) else {
+            throw E2EEError.invalidServerProof
+        }
+    }
+
     // MARK: - AES-256-GCM Framing (Post-Auth)
+
+    /// Seals and submits an encrypted envelope inside one critical section so concurrent sends hit the wire in strict `seq` order.
+    public func send(opcode: E2EEInnerOpcode, plaintext: Data, submit: @Sendable (Data) -> Void) throws {
+        try sendPipelineLock.withLock {
+            submit(try seal(opcode: opcode, plaintext: plaintext))
+        }
+    }
 
     /// Seals an inner payload (`0x01` JSON text or `0x02` JR binary frame) into the v1.3 encrypted binary envelope.
     public func seal(opcode: E2EEInnerOpcode, plaintext: Data) throws -> Data {
@@ -361,56 +409,5 @@ public final class E2EESession: @unchecked Sendable {
             diff |= a ^ b
         }
         return diff == 0
-    }
-}
-
-/// Per-IP sliding-window authentication failure rate limiter (`maxFailures` per `windowSeconds`).
-public final class AuthRateLimiter: @unchecked Sendable {
-    public let maxFailures: Int
-    public let windowSeconds: TimeInterval
-
-    private let lock = OSAllocatedUnfairLock(initialState: [String: [Date]]())
-
-    public init(maxFailures: Int = 10, windowSeconds: TimeInterval = 60.0) {
-        self.maxFailures = max(1, maxFailures)
-        self.windowSeconds = max(1.0, windowSeconds)
-    }
-
-    public func isBlocked(ip: String, now: Date = Date()) -> Bool {
-        let key = NetworkDiscovery.normalizeIPAddress(ip)
-        return lock.withLock { table in
-            let cutoff = now.addingTimeInterval(-windowSeconds)
-            let active = (table[key] ?? []).filter { $0 > cutoff }
-            table[key] = active.isEmpty ? nil : active
-            return active.count >= maxFailures
-        }
-    }
-
-    /// Records a failed authentication attempt and returns `true` if the IP has now reached/exceeded the rate limit.
-    @discardableResult
-    public func recordFailure(ip: String, now: Date = Date()) -> Bool {
-        let key = NetworkDiscovery.normalizeIPAddress(ip)
-        return lock.withLock { table in
-            let cutoff = now.addingTimeInterval(-windowSeconds)
-            // Bound table growth against spoofed/sweeping IP scanners by pruning expired entries periodically.
-            if table.count >= 256 {
-                table = table.compactMapValues { stamps in
-                    let fresh = stamps.filter { $0 > cutoff }
-                    return fresh.isEmpty ? nil : fresh
-                }
-                if table.count >= 1024, table[key] == nil, let oldestKey = table.keys.first {
-                    table.removeValue(forKey: oldestKey)
-                }
-            }
-            var active = (table[key] ?? []).filter { $0 > cutoff }
-            active.append(now)
-            table[key] = active
-            return active.count >= maxFailures
-        }
-    }
-
-    public func reset(ip: String) {
-        let key = NetworkDiscovery.normalizeIPAddress(ip)
-        lock.withLock { _ = $0.removeValue(forKey: key) }
     }
 }

@@ -8,7 +8,7 @@ IOS_SCHEME := JustRemoteiOS
 # Override for specific hardware simulators, e.g.:
 #   make ios-test IOS_DEST="platform=iOS Simulator,name=iPhone Duo"
 IOS_BUILD_DEST ?= generic/platform=iOS Simulator
-IOS_DEST ?= platform=iOS Simulator,name=iPhone 16
+IOS_DEST ?= platform=iOS Simulator,name=iPhone Air
 
 bundle:
 	./scripts/bundle-app.sh

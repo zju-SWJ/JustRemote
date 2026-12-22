@@ -180,3 +180,54 @@ public final class AuthStore: @unchecked Sendable {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 }
+
+/// Per-IP sliding-window authentication failure rate limiter (`maxFailures` per `windowSeconds`).
+public final class AuthRateLimiter: @unchecked Sendable {
+    public let maxFailures: Int
+    public let windowSeconds: TimeInterval
+
+    private let lock = OSAllocatedUnfairLock(initialState: [String: [Date]]())
+
+    public init(maxFailures: Int = 10, windowSeconds: TimeInterval = 60.0) {
+        self.maxFailures = max(1, maxFailures)
+        self.windowSeconds = max(1.0, windowSeconds)
+    }
+
+    public func isBlocked(ip: String, now: Date = Date()) -> Bool {
+        let key = NetworkDiscovery.normalizeIPAddress(ip)
+        return lock.withLock { table in
+            let cutoff = now.addingTimeInterval(-windowSeconds)
+            let active = (table[key] ?? []).filter { $0 > cutoff }
+            table[key] = active.isEmpty ? nil : active
+            return active.count >= maxFailures
+        }
+    }
+
+    /// Records a failed authentication attempt and returns `true` if the IP has now reached/exceeded the rate limit.
+    @discardableResult
+    public func recordFailure(ip: String, now: Date = Date()) -> Bool {
+        let key = NetworkDiscovery.normalizeIPAddress(ip)
+        return lock.withLock { table in
+            let cutoff = now.addingTimeInterval(-windowSeconds)
+            // Bound table growth against spoofed/sweeping IP scanners by pruning expired entries periodically.
+            if table.count >= 256 {
+                table = table.compactMapValues { stamps in
+                    let fresh = stamps.filter { $0 > cutoff }
+                    return fresh.isEmpty ? nil : fresh
+                }
+                if table.count >= 1024, table[key] == nil, let oldestKey = table.keys.first {
+                    table.removeValue(forKey: oldestKey)
+                }
+            }
+            var active = (table[key] ?? []).filter { $0 > cutoff }
+            active.append(now)
+            table[key] = active
+            return active.count >= maxFailures
+        }
+    }
+
+    public func reset(ip: String) {
+        let key = NetworkDiscovery.normalizeIPAddress(ip)
+        lock.withLock { _ = $0.removeValue(forKey: key) }
+    }
+}

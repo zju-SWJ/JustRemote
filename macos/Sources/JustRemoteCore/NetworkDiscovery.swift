@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 
 public enum ClientTransport: String, Sendable, Codable, Equatable {
     case lan
@@ -342,6 +343,15 @@ public enum NetworkDiscovery {
         )
     }
 
+    /// Maps a classified `ClientTransport` + optional client hint into the wire transport label (`"lan"` or `"tailscale"`).
+    public static func resolveWireTransport(for transport: ClientTransport, hint: String?) -> String {
+        switch transport {
+        case .tailscale: return "tailscale"
+        case .lan, .loopback: return "lan"
+        case .unknown: return (hint?.lowercased() == "tailscale") ? "tailscale" : "lan"
+        }
+    }
+
     /// Classifies a remote client IP address into LAN, Tailscale (IPv4 CGNAT + IPv6 ULA fd7a:115c:a1e0::/48), Loopback, or Unknown.
     public static func classifyClientAddress(_ rawAddress: String) -> ClientTransport {
         let normalized = normalizeIPAddress(rawAddress)
@@ -366,6 +376,26 @@ public enum NetworkDiscovery {
             return .lan
         }
         return .unknown
+    }
+
+    /// Extracts and normalizes the remote IP address from a Network.framework `NWEndpoint`
+    /// (stripping IPv6 zone IDs and IPv4-mapped `::ffff:` prefixes consistently across WS & QUIC).
+    public static func extractRemoteIP(from endpoint: NWEndpoint) -> String {
+        switch endpoint {
+        case .hostPort(let host, _):
+            switch host {
+            case .ipv4(let addr):
+                return normalizeIPAddress("\(addr)")
+            case .ipv6(let addr):
+                return normalizeIPAddress("\(addr)")
+            case .name(let name, _):
+                return normalizeIPAddress(name)
+            @unknown default:
+                return "unknown"
+            }
+        default:
+            return "unknown"
+        }
     }
 
     public static func normalizeIPAddress(_ raw: String) -> String {

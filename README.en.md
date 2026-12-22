@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · English
 
-Control your Mac from an iPhone or iPad. Share an entire display or a single window, use gestures and a keyboard, and transfer files in either direction. On a half-folded iPhone Duo, the Mac appears above the hinge, with a keyboard and trackpad below.
+Control your Mac from an iPhone or iPad. Switch between a full desktop and Single-Window Focus mode over Apple-native multi-stream QUIC and HEVC 4:4:4 streaming, use gestures and a keyboard, transfer files in either direction, or forward your phone’s microphone to your Mac. On a half-folded iPhone Duo, the Mac appears above the hinge, with a keyboard and trackpad below.
 
 [Installation and pairing](#installation-and-pairing) · [Controls](#controls) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
@@ -26,6 +26,8 @@ If there’s no Mac download yet or you don’t have a beta invitation, you can 
 3. Find the pairing QR code in the menu bar panel. If another device is connected, click **Pair Another Device…**.
 4. Open JustRemote on your iPhone or iPad and tap **Scan QR Code**. Allow camera and local network access, then scan the code on your Mac. Next time, tap the saved Mac to reconnect.
 
+Only one device can control a Mac at a time. Connecting from another paired device disconnects the first one. To switch back, tap the Mac on the first device.
+
 Privacy mode turns on when you connect. Your Mac’s physical screen goes black. Press `⌃⌥⌘Esc` on the Mac to restore the display and local controls.
 
 **The pairing code and link contain access credentials.** Keep them private. If you share either by mistake, click **Reset** in the Mac menu bar panel and pair your devices again.
@@ -42,9 +44,15 @@ Use the mobile screen like a trackpad. Slide one finger to move the pointer over
 | Drag with three fingers | Move a window or select text |
 | Swipe up, down or sideways with three fingers | Open Mission Control, show app windows or switch desktops |
 
-**Full screen.** Drag the Edge Capsule and release it near the top, middle or bottom of either side, or at the top center. Tap the remote view to collapse it. Customize buttons and shortcuts under **Settings → Edge Capsule**.
+**Full screen.** Drag the Edge Capsule and release it near the top, middle or bottom of either side, or at the top center. Tap the remote view to collapse it. Customize buttons, shortcuts and Single-Window Focus under **Settings → Edge Capsule**.
 
-**Half-folded iPhone Duo.** On iOS 27.1 or later, fold the device horizontally to show the Mac above the hinge and a Touch Bar, five-row keyboard and trackpad below. Press `fn` for `F1–F12` or hide the keyboard for a larger trackpad.
+Expand the Edge Capsule and tap an app to bring it to the front—including apps pinned to the Mac Dock that aren’t running yet. Recently used apps appear first. Scroll to see more. In **Single-Window Focus** mode, the active window fits your mobile viewport and follows app switches automatically, while Launchpad, Mission Control and Spotlight temporarily pass through full screen and snap back cleanly. **Settings → Edge Capsule → Background Transparency** adjusts the backgrounds of both the controls and the app panel.
+
+**Keyboard and shortcuts.** Both the system keyboard and half-folded deck include a contextual `⌘` shortcut bar, distinct left and right modifier keys, and hold-to-trigger shortcuts such as `fn` or Right `⌥ Option` for dictation.
+
+**System audio and virtual microphone.** In addition to streaming Mac audio to your mobile device, you can install the bundled CoreAudio virtual microphone driver (`JustRemoteMic.driver`) on your Mac to use your iPhone or iPad as a Mac audio input.
+
+**Half-folded iPhone Duo.** On iOS 27.1 or later, fold the device like a laptop to show the Mac above the hinge and a Touch Bar, five-row keyboard and trackpad below. Press `fn` for `F1–F12` or hide the keyboard for a larger trackpad. Folding the device like a book keeps the remote view full screen.
 
 ## Transfer files
 
@@ -55,7 +63,7 @@ Transfer one nonempty file at a time, up to 50 MiB (52,428,800 bytes). Compress 
 | iPhone or iPad → Mac | Tap **Send File** in the Edge Capsule and select a file. Add the button under **Settings → Edge Capsule** if needed. On a half-folded Duo, tap **File** on the Touch Bar. | The Mac’s Downloads folder (`~/Downloads`). JustRemote renames the incoming file if the name is taken. |
 | Mac → iPhone or iPad | Select one local file in Finder, press `⌘C`, then tap **Get** on the mobile device. | Choose **Save to Files** or another app in the share sheet. JustRemote removes its temporary copy when you dismiss the sheet. |
 
-**Check which devices are connected before copying.** The Mac sends the filename and size to connected clients. It sends the contents only when a client requests them. If the banner disappears or the file moves, copy it again in Finder.
+**Check which device is connected before copying.** The Mac sends the filename and size to the connected device. It sends the contents only when a client requests them. If the banner disappears or the file moves, copy it again in Finder.
 
 ## Troubleshooting
 
@@ -67,7 +75,7 @@ Transfer one nonempty file at a time, up to 50 MiB (52,428,800 bytes). Compress 
 
 **Did a transfer time out?** If the Mac didn’t confirm a save, check Downloads before sending the file again. For a download to your mobile device, wait for the network to recover, copy the file again and tap **Get**.
 
-**Connecting away from home?** Install [Tailscale](https://tailscale.com/) on both devices and join the same private network. Connect once more on the same local network so JustRemote can save the Mac’s Tailscale address. Skip this step for local use.
+**Connecting away from home?** Install [Tailscale](https://tailscale.com/) on both devices and join the same private network. Connect once more on the same local network so JustRemote can save the Mac’s Tailscale address. If a direct path isn’t available, Tailscale falls back to DERP (or your own Tailscale Peer Relay if configured). Skip this step for local use.
 
 **How do I report a beta issue?** Send feedback through TestFlight. Include both app versions, device models, network type and steps to reproduce the problem. Remove private screen content, QR codes and pairing links before sending.
 

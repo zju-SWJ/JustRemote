@@ -11,6 +11,20 @@ public enum JustRemoteProtocol {
     public static let bonjourServiceType: String = "_justremote._tcp"
     public static let urlScheme: String = "justremote"
     public static let defaultPort: UInt16 = 9876
+    public static let maxFileTransferBytes: Int = 50 * 1024 * 1024
+    public static let fileTransferChunkBytes: Int = 512 * 1024
+    public static let maxClipboardImageBytes: Int = 6 * 1024 * 1024
+
+    public static func clamp01(_ value: Double) -> Double {
+        min(max(value, 0.0), 1.0)
+    }
+
+    /// Physical desktop text-legibility bitrate floor aligned with macOS `HardwareVideoEncoder.minLegibleBitrateBps`
+    /// (`0.80 bps/px`, clamped `[400 kbps, 2.5 Mbps]`).
+    public static func minLegibleBitrateBps(width: Int, height: Int) -> Int {
+        let pixels = max(1, width * height)
+        return min(2_500_000, max(400_000, Int((Double(pixels) * 0.80).rounded())))
+    }
 }
 
 // MARK: - Transport & Domain Models
@@ -47,30 +61,6 @@ public struct DisplayInfo: Codable, Sendable, Equatable, Identifiable, Hashable 
     public let isMain: Bool
     public let originX: Int
     public let originY: Int
-
-    public init(
-        id: UInt32,
-        name: String,
-        width: Int,
-        height: Int,
-        logicalWidth: Int,
-        logicalHeight: Int,
-        scale: Double,
-        isMain: Bool,
-        originX: Int,
-        originY: Int
-    ) {
-        self.id = id
-        self.name = name
-        self.width = width
-        self.height = height
-        self.logicalWidth = logicalWidth
-        self.logicalHeight = logicalHeight
-        self.scale = scale
-        self.isMain = isMain
-        self.originX = originX
-        self.originY = originY
-    }
 }
 
 public struct WindowInfo: Codable, Sendable, Equatable, Identifiable, Hashable {
@@ -81,24 +71,6 @@ public struct WindowInfo: Codable, Sendable, Equatable, Identifiable, Hashable {
     public let displayId: UInt32
     public let width: Int
     public let height: Int
-
-    public init(
-        id: UInt32,
-        title: String,
-        appName: String,
-        bundleId: String,
-        displayId: UInt32,
-        width: Int,
-        height: Int
-    ) {
-        self.id = id
-        self.title = title
-        self.appName = appName
-        self.bundleId = bundleId
-        self.displayId = displayId
-        self.width = width
-        self.height = height
-    }
 }
 
 public enum CaptureTargetType: String, Codable, Sendable, Equatable, Hashable {
@@ -109,11 +81,6 @@ public enum CaptureTargetType: String, Codable, Sendable, Equatable, Hashable {
 public struct ActiveTarget: Codable, Sendable, Equatable, Hashable {
     public let type: CaptureTargetType
     public let id: UInt32
-
-    public init(type: CaptureTargetType, id: UInt32) {
-        self.type = type
-        self.id = id
-    }
 }
 
 public enum QualityMode: String, Codable, Sendable, Equatable, CaseIterable {
@@ -132,45 +99,20 @@ public struct PermissionsSnapshot: Codable, Sendable, Equatable {
     public let screenRecording: Bool
     public let accessibility: Bool
 
-    public init(screenRecording: Bool, accessibility: Bool) {
-        self.screenRecording = screenRecording
-        self.accessibility = accessibility
-    }
-
     public var allGranted: Bool {
         screenRecording && accessibility
     }
 }
 
 public struct ViewportRect: Codable, Sendable, Equatable {
-    public var x: Double
-    public var y: Double
-    public var w: Double
-    public var h: Double
-    public var cssW: Double?
-    public var cssH: Double?
-    public var dpr: Double?
-    public var zoom: Double?
-
-    public init(
-        x: Double = 0,
-        y: Double = 0,
-        w: Double = 1,
-        h: Double = 1,
-        cssW: Double? = nil,
-        cssH: Double? = nil,
-        dpr: Double? = nil,
-        zoom: Double? = nil
-    ) {
-        self.x = x
-        self.y = y
-        self.w = w
-        self.h = h
-        self.cssW = cssW
-        self.cssH = cssH
-        self.dpr = dpr
-        self.zoom = zoom
-    }
+    public var x: Double = 0
+    public var y: Double = 0
+    public var w: Double = 1
+    public var h: Double = 1
+    public var cssW: Double? = nil
+    public var cssH: Double? = nil
+    public var dpr: Double? = nil
+    public var zoom: Double? = nil
 
     public static let full = ViewportRect(x: 0, y: 0, w: 1, h: 1)
 
@@ -220,6 +162,7 @@ public enum CursorShape: String, Codable, Sendable, Equatable {
 public enum HostAction: String, Codable, Sendable, Equatable, Hashable, CaseIterable, Identifiable {
     case wakeDisplay
     case refreshTargets
+    case activateApp
     case setKeepAwake
     case missionControl
     case appExpose
@@ -235,25 +178,20 @@ public enum HostAction: String, Codable, Sendable, Equatable, Hashable, CaseIter
     case setAudio
     case setPrivacyMode
     case setPiPMode
+    case focusWindow
+    case exitFocusWindow
+    case setWindowFocusMode
+    case getDiagnostics
+    case setAutoLockOnDisconnect
+    case setCursorVisible
+    case setMic
 
     public var id: String { rawValue }
-
-    /// User-assignable macOS actions suitable for multi-finger trackpad gesture pickers.
-    public static let gestureAssignable: [HostAction] = [
-        .missionControl,
-        .appExpose,
-        .showDesktop,
-        .launchpad,
-        .spaceLeft,
-        .spaceRight,
-        .zoomIn,
-        .zoomOut,
-        .lockScreen
-    ]
 
     public var displayName: String {
         switch self {
         case .wakeDisplay: return L10n.tr("唤醒屏幕", "Wake Display")
+        case .activateApp: return L10n.tr("切换应用", "Switch App")
         case .refreshTargets: return L10n.tr("刷新窗口", "Refresh Windows")
         case .setKeepAwake: return L10n.tr("保持唤醒", "Keep Awake")
         case .missionControl: return L10n.tr("调度中心", "Mission Control")
@@ -270,12 +208,20 @@ public enum HostAction: String, Codable, Sendable, Equatable, Hashable, CaseIter
         case .setAudio: return L10n.tr("声音转发", "Audio")
         case .setPrivacyMode: return L10n.tr("隐私模式", "Privacy Mode")
         case .setPiPMode: return L10n.tr("画中画", "Picture in Picture")
+        case .focusWindow: return L10n.tr("窗口专注", "Focus Window")
+        case .exitFocusWindow: return L10n.tr("退出专注", "Exit Focus")
+        case .setWindowFocusMode: return L10n.tr("单窗专注", "Window Focus")
+        case .getDiagnostics: return L10n.tr("诊断日志", "Diagnostics")
+        case .setAutoLockOnDisconnect: return L10n.tr("断线自动锁屏", "Auto-Lock on Disconnect")
+        case .setCursorVisible: return L10n.tr("远程光标", "Remote Cursor")
+        case .setMic: return L10n.tr("手机麦克风", "Phone Mic")
         }
     }
 
     public var systemImage: String {
         switch self {
         case .wakeDisplay: return "sun.max"
+        case .activateApp: return "square.grid.2x2"
         case .refreshTargets: return "arrow.clockwise"
         case .setKeepAwake: return "bolt.fill"
         case .missionControl: return "rectangle.3.group"
@@ -292,6 +238,13 @@ public enum HostAction: String, Codable, Sendable, Equatable, Hashable, CaseIter
         case .setAudio: return "speaker.wave.2"
         case .setPrivacyMode: return "eye.slash"
         case .setPiPMode: return "pip"
+        case .focusWindow: return "macwindow"
+        case .exitFocusWindow: return "rectangle.expand.vertical"
+        case .setWindowFocusMode: return "macwindow"
+        case .getDiagnostics: return "doc.text.magnifyingglass"
+        case .setAutoLockOnDisconnect: return "lock.rotation"
+        case .setCursorVisible: return "cursorarrow"
+        case .setMic: return "waveform.and.mic"
         }
     }
 }
@@ -304,22 +257,25 @@ public enum BinaryFrameType: UInt8, Sendable, Equatable {
     case dirtyRectPatch = 4
     case audioFrame = 5
     case clipboardImage = 6
+    case micAudio = 7
 }
 
 public enum BinaryFrameEncoding: UInt8, Sendable, Equatable {
     case jpeg = 1
     case png = 2
-    case webp = 3
+    // 3 = reserved (legacy webp)
     case h264AnnexB = 4
     case hevcAnnexB = 5
     case aacADTS = 6
+    case qoiLzfse = 7
+    case pcmS16LE = 8
 }
 
 public struct BinaryFrameHeader: Sendable, Equatable {
-    public let version: UInt8
+    public var version: UInt8 = UInt8(JustRemoteProtocol.version)
     public let frameType: BinaryFrameType
     public let encoding: BinaryFrameEncoding
-    public let flags: UInt8
+    public var flags: UInt8 = 0
     public let frameId: UInt32
     public let displayW: UInt16
     public let displayH: UInt16
@@ -329,47 +285,9 @@ public struct BinaryFrameHeader: Sendable, Equatable {
     public let tileH: UInt16
     public let timestampMs: UInt64
 
-    public init(
-        version: UInt8 = UInt8(JustRemoteProtocol.version),
-        frameType: BinaryFrameType,
-        encoding: BinaryFrameEncoding,
-        flags: UInt8 = 0,
-        frameId: UInt32,
-        displayW: UInt16,
-        displayH: UInt16,
-        tileX: UInt16,
-        tileY: UInt16,
-        tileW: UInt16,
-        tileH: UInt16,
-        timestampMs: UInt64
-    ) {
-        self.version = version
-        self.frameType = frameType
-        self.encoding = encoding
-        self.flags = flags
-        self.frameId = frameId
-        self.displayW = displayW
-        self.displayH = displayH
-        self.tileX = tileX
-        self.tileY = tileY
-        self.tileW = tileW
-        self.tileH = tileH
-        self.timestampMs = timestampMs
-    }
-
     /// For `frameType == .h264Video`: `flags & 0x01 != 0`.
     public var isKeyframe: Bool {
         frameType == .h264Video && (flags & 0x01) != 0
-    }
-
-    /// For `frameType == .h264Video`: `flags & 0x02 != 0`.
-    public var isHardwareEncoded: Bool {
-        frameType == .h264Video && (flags & 0x02) != 0
-    }
-
-    /// For `frameType 1/2/4`: `flags & 0x01 != 0`.
-    public var isRetinaNativeCrop: Bool {
-        frameType != .h264Video && (flags & 0x01) != 0
     }
 
     /// For `frameType 1/2/4`: `flags & 0x02 != 0`.
@@ -392,11 +310,6 @@ public struct BinaryFrameHeader: Sendable, Equatable {
 public struct ParsedBinaryFrame: Sendable, Equatable {
     public let header: BinaryFrameHeader
     public let payload: Data
-
-    public init(header: BinaryFrameHeader, payload: Data) {
-        self.header = header
-        self.payload = payload
-    }
 }
 
 public enum BinaryFrameParser {
@@ -445,7 +358,7 @@ public enum BinaryFrameParser {
             let tileH = readU16(22)
             let timestampMs = readU64(24)
 
-            if frameType == .audioFrame || frameType == .clipboardImage {
+            if frameType == .audioFrame || frameType == .clipboardImage || frameType == .micAudio {
                 guard displayW > 0, displayH > 0 else {
                     return nil
                 }
@@ -524,18 +437,15 @@ public struct PingAPIResponse: Codable, Sendable, Equatable {
     public let protocolVersion: Int?
     public let hostName: String?
     public let ts: Int64?
+    public let quicPort: UInt16?
+    public let quicCertSHA256: String?
 }
 
 // MARK: - Server -> Client JSON Control Messages
 
 public struct ServerCapabilities: Codable, Sendable, Equatable {
-    public let codecs: [String]
-    public let features: [String]
-
-    public init(codecs: [String] = [], features: [String] = []) {
-        self.codecs = codecs
-        self.features = features
-    }
+    public var codecs: [String] = []
+    public var features: [String] = []
 }
 
 public struct HelloMessage: Codable, Sendable, Equatable {
@@ -550,6 +460,7 @@ public struct HelloMessage: Codable, Sendable, Equatable {
     public let tailscaleRelay: String
     public let tailscaleRelayRegion: String
     public let transport: String
+    public let wireProtocol: String?
     public let mockMode: Bool
     public let displays: [DisplayInfo]
     public let windows: [WindowInfo]
@@ -563,6 +474,9 @@ public struct HelloMessage: Codable, Sendable, Equatable {
     public let audioEnabled: Bool?
     public let privacyModeEnabled: Bool?
     public let screenLocked: Bool?
+    public let autoLockOnDisconnect: Bool?
+    public let micDriverInstalled: Bool?
+    public let micEnabled: Bool?
 }
 
 public struct TargetsUpdateMessage: Codable, Sendable, Equatable {
@@ -581,6 +495,7 @@ public struct StatsMessage: Codable, Sendable, Equatable {
     public let lastCrispBytes: Int?
     public let droppedFrames: UInt64
     public let transport: String
+    public let wireProtocol: String?
     public let tailscaleRelay: String
     public let qualityMode: QualityMode
     public let keepAwake: Bool?
@@ -610,16 +525,20 @@ public struct PromptAckMessage: Codable, Sendable, Equatable {
     public let submitted: Bool
 }
 
-public struct ClipboardSyncMessage: Codable, Sendable, Equatable {
-    public let type: String
-    public let text: String
-    public let ts: Int64?
-}
-
 public struct ClipboardAckMessage: Codable, Sendable, Equatable {
     public let type: String
     public let ok: Bool
     public let length: Int
+}
+
+public struct AppsUpdateMessage: Decodable, Sendable, Equatable {
+    public let apps: [SwitchableApp]
+}
+
+public struct SwitchableApp: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int32
+    public let name: String
+    public let icon: Data?
 }
 
 public struct ActionResultMessage: Codable, Sendable, Equatable {
@@ -630,7 +549,9 @@ public struct ActionResultMessage: Codable, Sendable, Equatable {
     public let keepAwake: Bool?
     public let audioEnabled: Bool?
     public let privacyModeEnabled: Bool?
-    public let screenLocked: Bool?
+    public let autoLockOnDisconnect: Bool?
+    public let micDriverInstalled: Bool?
+    public let micEnabled: Bool?
 }
 
 public struct PrivacyStateMessage: Codable, Sendable, Equatable {
@@ -640,13 +561,15 @@ public struct PrivacyStateMessage: Codable, Sendable, Equatable {
 }
 
 public struct ScreenLockStateMessage: Codable, Sendable, Equatable {
-    public let type: String
+    public var type: String = "screenLockState"
     public let locked: Bool
+}
 
-    public init(type: String = "screenLockState", locked: Bool) {
-        self.type = type
-        self.locked = locked
-    }
+public struct InputFocusMessage: Codable, Sendable, Equatable {
+    public var type: String = "inputFocus"
+    public let editable: Bool
+    public let secure: Bool
+    public let trigger: String
 }
 
 public struct FileDropResultMessage: Codable, Sendable, Equatable {
@@ -658,25 +581,11 @@ public struct FileDropResultMessage: Codable, Sendable, Equatable {
 }
 
 public struct ClipboardFileOfferMessage: Codable, Sendable, Equatable, Identifiable {
-    public let type: String
+    public var type: String = "clipboardFileOffer"
     public let id: String
     public let fileName: String
     public let totalBytes: Int
-    public let ts: Int64?
-
-    public init(
-        type: String = "clipboardFileOffer",
-        id: String,
-        fileName: String,
-        totalBytes: Int,
-        ts: Int64? = nil
-    ) {
-        self.type = type
-        self.id = id
-        self.fileName = fileName
-        self.totalBytes = totalBytes
-        self.ts = ts
-    }
+    public var ts: Int64? = nil
 }
 
 public struct FileFetchChunkMessage: Codable, Sendable, Equatable {
@@ -688,33 +597,11 @@ public struct FileFetchChunkMessage: Codable, Sendable, Equatable {
 }
 
 public struct FileFetchResultMessage: Codable, Sendable, Equatable {
-    public let type: String
+    public var type: String = "fileFetchResult"
     public let id: String
     public let ok: Bool
     public let message: String
-    public let sha256: String?
-
-    public init(type: String = "fileFetchResult", id: String, ok: Bool, message: String, sha256: String? = nil) {
-        self.type = type
-        self.id = id
-        self.ok = ok
-        self.message = message
-        self.sha256 = sha256
-    }
-}
-
-public struct AuthChallengeMessage: Codable, Sendable, Equatable {
-    public let type: String
-    public let protocolVersion: Int
-    public let e2eeVersion: String
-    public let nonce: String
-    public let serverPubKey: String
-}
-
-public struct AuthOkMessage: Codable, Sendable, Equatable {
-    public let type: String
-    public let cipher: String
-    public let serverProof: String
+    public var sha256: String? = nil
 }
 
 public struct ServerErrorMessage: Codable, Sendable, Equatable {
@@ -732,11 +619,12 @@ public enum ServerMessage: Sendable, Equatable {
     case cursor(CursorMessage)
     case pong(PongMessage)
     case promptAck(PromptAckMessage)
-    case clipboardSync(ClipboardSyncMessage)
     case clipboardAck(ClipboardAckMessage)
+    case appsUpdate(AppsUpdateMessage)
     case actionResult(ActionResultMessage)
     case privacyState(PrivacyStateMessage)
     case screenLockState(ScreenLockStateMessage)
+    case inputFocus(InputFocusMessage)
     case fileDropResult(FileDropResultMessage)
     case clipboardFileOffer(ClipboardFileOfferMessage)
     case fileFetchChunk(FileFetchChunkMessage)
@@ -776,16 +664,18 @@ public enum ServerMessage: Sendable, Equatable {
             return (try? decoder.decode(PongMessage.self, from: data)).map(ServerMessage.pong)
         case "promptAck":
             return (try? decoder.decode(PromptAckMessage.self, from: data)).map(ServerMessage.promptAck)
-        case "clipboardSync":
-            return (try? decoder.decode(ClipboardSyncMessage.self, from: data)).map(ServerMessage.clipboardSync)
         case "clipboardAck":
             return (try? decoder.decode(ClipboardAckMessage.self, from: data)).map(ServerMessage.clipboardAck)
+        case "appsUpdate":
+            return (try? decoder.decode(AppsUpdateMessage.self, from: data)).map(ServerMessage.appsUpdate)
         case "actionResult":
             return (try? decoder.decode(ActionResultMessage.self, from: data)).map(ServerMessage.actionResult)
         case "privacyState":
             return (try? decoder.decode(PrivacyStateMessage.self, from: data)).map(ServerMessage.privacyState)
         case "screenLockState":
             return (try? decoder.decode(ScreenLockStateMessage.self, from: data)).map(ServerMessage.screenLockState)
+        case "inputFocus":
+            return (try? decoder.decode(InputFocusMessage.self, from: data)).map(ServerMessage.inputFocus)
         case "fileDropResult":
             return (try? decoder.decode(FileDropResultMessage.self, from: data)).map(ServerMessage.fileDropResult)
         case "clipboardFileOffer":
@@ -805,25 +695,14 @@ public enum ServerMessage: Sendable, Equatable {
 // MARK: - Client -> Server JSON Control Messages
 
 public struct ClientHelloCapabilitiesPayload: Encodable, Sendable {
-    public let webcodecs: Bool
-    public let hevc: Bool
-    public let h264Profiles: [String]
-    public let decoupledCursor: Bool
-    public let dirtyRects: Bool
-
-    public init(
-        webcodecs: Bool = true,
-        hevc: Bool = true,
-        h264Profiles: [String] = ["avc1.640032", "avc1.640028"],
-        decoupledCursor: Bool = true,
-        dirtyRects: Bool = true
-    ) {
-        self.webcodecs = webcodecs
-        self.hevc = hevc
-        self.h264Profiles = h264Profiles
-        self.decoupledCursor = decoupledCursor
-        self.dirtyRects = dirtyRects
-    }
+    public var webcodecs: Bool = true
+    public var hevc: Bool = true
+    public var hevc444: Bool = false
+    public var hevc42210: Bool = false
+    public var crispQoiLzfse: Bool = true
+    public var h264Profiles: [String] = ["avc1.640032", "avc1.640028"]
+    public var decoupledCursor: Bool = true
+    public var dirtyRects: Bool = true
 }
 
 public enum ClientMessageEncoder {
@@ -834,27 +713,10 @@ public enum ClientMessageEncoder {
         return String(data: data, encoding: .utf8)
     }
 
-    public struct AuthResponseMessage: Encodable, Sendable {
-        public let type = "authResponse"
-        public let clientNonce: String
-        public let clientPubKey: String
-        public let proof: String
-
-        public init(clientNonce: String, clientPubKey: String, proof: String) {
-            self.clientNonce = clientNonce
-            self.clientPubKey = clientPubKey
-            self.proof = proof
-        }
-    }
-
     public struct ClientHelloMessage: Encodable, Sendable {
         public let type = "clientHello"
         public let protocolVersion = JustRemoteProtocol.version
-        public let capabilities: ClientHelloCapabilitiesPayload
-
-        public init(capabilities: ClientHelloCapabilitiesPayload = ClientHelloCapabilitiesPayload()) {
-            self.capabilities = capabilities
-        }
+        public var capabilities: ClientHelloCapabilitiesPayload = ClientHelloCapabilitiesPayload()
     }
 
     public struct AckMessage: Encodable, Sendable {
@@ -863,22 +725,12 @@ public enum ClientMessageEncoder {
         public let frameType: UInt8
         public let receivedAt: Int64
         public let decodeMs: Double?
-
-        public init(frameId: UInt32, frameType: UInt8, receivedAt: Int64, decodeMs: Double?) {
-            self.frameId = frameId
-            self.frameType = frameType
-            self.receivedAt = receivedAt
-            self.decodeMs = decodeMs
-        }
+        public var recvTimeUs: UInt64? = nil
     }
 
     public struct PingMessage: Encodable, Sendable {
         public let type = "ping"
-        public let ts: Int64
-
-        public init(ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
-            self.ts = ts
-        }
+        public var ts: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     }
 
     public struct ViewportMessage: Encodable, Sendable {
@@ -953,24 +805,13 @@ public enum ClientMessageEncoder {
         public let type = "promptInject"
         public let text: String
         public let submit: Bool
-        public let deleteCount: Int?
-
-        public init(text: String, submit: Bool, deleteCount: Int? = nil) {
-            self.text = text
-            self.submit = submit
-            self.deleteCount = deleteCount
-        }
+        public var deleteCount: Int? = nil
     }
 
     public struct TypePasswordMessage: Encodable, Sendable {
         public let type = "typePassword"
         public let password: String
-        public let submit: Bool
-
-        public init(password: String, submit: Bool = true) {
-            self.password = password
-            self.submit = submit
-        }
+        public var submit: Bool = true
     }
 
     public struct SelectTargetMessage: Encodable, Sendable {
@@ -991,23 +832,13 @@ public enum ClientMessageEncoder {
     public struct ClipboardSetMessage: Encodable, Sendable {
         public let type = "clipboardSet"
         public let text: String
-        public let paste: Bool
-
-        public init(text: String, paste: Bool = true) {
-            self.text = text
-            self.paste = paste
-        }
+        public var paste: Bool = true
     }
 
     public struct ClipboardImageSetMessage: Encodable, Sendable {
         public let type = "clipboardImageSet"
         public let dataBase64: String
-        public let paste: Bool
-
-        public init(dataBase64: String, paste: Bool = true) {
-            self.dataBase64 = dataBase64
-            self.paste = paste
-        }
+        public var paste: Bool = true
     }
 
     public struct FileDropStartMessage: Encodable, Sendable {
@@ -1015,12 +846,6 @@ public enum ClientMessageEncoder {
         public let id: String
         public let fileName: String
         public let totalBytes: Int
-
-        public init(id: String, fileName: String, totalBytes: Int) {
-            self.id = id
-            self.fileName = fileName
-            self.totalBytes = totalBytes
-        }
     }
 
     public struct FileDropChunkMessage: Encodable, Sendable {
@@ -1028,34 +853,18 @@ public enum ClientMessageEncoder {
         public let id: String
         public let index: Int
         public let dataBase64: String
-
-        public init(id: String, index: Int, dataBase64: String) {
-            self.id = id
-            self.index = index
-            self.dataBase64 = dataBase64
-        }
     }
 
     public struct FileDropFinishMessage: Encodable, Sendable {
         public let type = "fileDropFinish"
         public let id: String
-        public let revealInFinder: Bool
-        public let sha256: String?
-
-        public init(id: String, revealInFinder: Bool = false, sha256: String? = nil) {
-            self.id = id
-            self.revealInFinder = revealInFinder
-            self.sha256 = sha256
-        }
+        public var revealInFinder: Bool = false
+        public var sha256: String? = nil
     }
 
     public struct FileFetchRequestMessage: Encodable, Sendable {
         public let type = "fileFetchRequest"
         public let id: String
-
-        public init(id: String) {
-            self.id = id
-        }
     }
 
     public struct ActionMessage: Encodable, Sendable {

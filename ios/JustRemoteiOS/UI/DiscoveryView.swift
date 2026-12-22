@@ -6,6 +6,7 @@ struct DiscoveryView: View {
     @ObservedObject var browser: BonjourBrowser
 
     @State private var showingQRScanner = false
+    @State private var pendingManualEntry = false
     @State private var showingManualSheet = false
     @State private var showingSettingsSheet = false
     @State private var manualPrefillURL: String = ""
@@ -55,7 +56,7 @@ struct DiscoveryView: View {
                         }
                         .buttonStyle(.borderedProminent)
 
-                        Button(L10n.tr("手动输入", "Enter Manually", language: lang)) {
+                        Button(L10n.tr("手动连接", "Manual Connect", language: lang)) {
                             manualPrefillURL = ""
                             manualPrefillName = ""
                             showingManualSheet = true
@@ -75,11 +76,16 @@ struct DiscoveryView: View {
                                         .lineLimit(2)
                                     Spacer(minLength: 8)
                                     if let host = client.activeHost {
-                                        Button(L10n.tr("重连", "Reconnect", language: lang)) {
+                                        Button {
                                             client.connect(to: host)
+                                        } label: {
+                                            Image(systemName: "arrow.clockwise")
+                                                .font(.subheadline.weight(.semibold))
                                         }
                                         .buttonStyle(.bordered)
+                                        .buttonBorderShape(.circle)
                                         .controlSize(.small)
+                                        .accessibilityLabel(L10n.tr("重连", "Reconnect", language: lang))
                                     }
                                 }
                             }
@@ -101,7 +107,7 @@ struct DiscoveryView: View {
                             Section(L10n.tr("我的 Mac", "My Macs", language: lang)) {
                                 ForEach(hostStore.savedHosts) { host in
                                     let live = nearbyMatch(for: host)
-                                    SavedMacRow(host: host, nearby: live, language: lang) {
+                                    MacListRow(savedHost: host, nearby: live, language: lang) {
                                         handleTapSavedHost(host, nearby: live)
                                     }
                                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -118,7 +124,7 @@ struct DiscoveryView: View {
                         if !unpairedNearbyMacs.isEmpty {
                             Section(L10n.tr("附近", "Nearby", language: lang)) {
                                 ForEach(unpairedNearbyMacs) { mac in
-                                    UnpairedMacRow(mac: mac, language: lang) {
+                                    MacListRow(unpairedMac: mac, language: lang) {
                                         HapticFeedback.light()
                                         showingQRScanner = true
                                     }
@@ -159,7 +165,7 @@ struct DiscoveryView: View {
                                 manualPrefillName = ""
                                 showingManualSheet = true
                             } label: {
-                                Label(L10n.tr("手动输入地址", "Enter Address Manually", language: lang), systemImage: "keyboard")
+                                Label(L10n.tr("手动连接", "Manual Connect", language: lang), systemImage: "keyboard")
                             }
                         } label: {
                             Image(systemName: "plus")
@@ -171,18 +177,12 @@ struct DiscoveryView: View {
         }
         .overlay(alignment: .bottom) {
             if let toast = client.lastToast {
-                HStack(spacing: 8) {
-                    Image(systemName: discoveryToastIcon(for: toast.kind))
-                        .foregroundStyle(discoveryToastColor(for: toast.kind))
-                        .font(.caption.weight(.semibold))
-                    Text(toast.message)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .adaptiveGlass(in: Capsule())
+                GlassStatusPill(
+                    systemImage: toast.kind.systemImage,
+                    iconColor: toast.kind.tintColor,
+                    text: toast.message,
+                    shadowOpacity: 0
+                )
                 .padding(.horizontal, 20)
                 .padding(.bottom, 18)
                 .allowsHitTesting(false)
@@ -197,11 +197,19 @@ struct DiscoveryView: View {
             browser.stop()
         }
         .sheet(isPresented: $showingSettingsSheet) {
-            AppSettingsSheet(hostStore: hostStore)
+            ControlCenterSheet(hostStore: hostStore)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .fullScreenCover(isPresented: $showingQRScanner) {
+        .fullScreenCover(
+            isPresented: $showingQRScanner,
+            onDismiss: {
+                if pendingManualEntry {
+                    pendingManualEntry = false
+                    showingManualSheet = true
+                }
+            }
+        ) {
             QRScannerSheetView(
                 language: lang,
                 onScanned: { code in
@@ -210,7 +218,7 @@ struct DiscoveryView: View {
                 onManualEntry: {
                     manualPrefillURL = ""
                     manualPrefillName = ""
-                    showingManualSheet = true
+                    pendingManualEntry = true
                 }
             )
         }
@@ -261,69 +269,73 @@ struct DiscoveryView: View {
         }
         client.connect(to: target)
     }
-
-    private func discoveryToastIcon(for kind: ClientToast.Kind) -> String {
-        switch kind {
-        case .info: return "info.circle.fill"
-        case .success: return "checkmark.circle.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .error: return "xmark.octagon.fill"
-        }
-    }
-
-    private func discoveryToastColor(for kind: ClientToast.Kind) -> Color {
-        switch kind {
-        case .info: return .blue
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
-        }
-    }
 }
 
-// MARK: - Native Row Components
+// MARK: - Native Row Component
 
-private struct SavedMacRow: View {
-    let host: SavedMacHost
-    let nearby: DiscoveredMac?
+private struct MacListRow: View {
+    let hostName: String
+    let subtitle: String?
+    let isOnlineLAN: Bool
+    let isPaired: Bool
     let language: AppLanguage
     let onTap: () -> Void
+
+    init(savedHost host: SavedMacHost, nearby: DiscoveredMac?, language: AppLanguage, onTap: @escaping () -> Void) {
+        self.hostName = host.hostName
+        self.isOnlineLAN = nearby != nil
+        self.isPaired = true
+        self.language = language
+        self.onTap = onTap
+        if let nearby {
+            let lan = L10n.tr("局域网", "LAN", language: language)
+            self.subtitle = nearby.rttMs.map { "\(lan) · \($0) ms" } ?? lan
+        } else {
+            self.subtitle = host.tsURL != nil
+                ? "\(host.primaryDisplayAddress) · Tailscale"
+                : host.primaryDisplayAddress
+        }
+    }
+
+    init(unpairedMac mac: DiscoveredMac, language: AppLanguage, onTap: @escaping () -> Void) {
+        self.hostName = mac.hostName
+        self.isOnlineLAN = false
+        self.isPaired = false
+        self.language = language
+        self.onTap = onTap
+        if let rtt = mac.rttMs {
+            self.subtitle = "\(L10n.tr("局域网", "LAN", language: language)) · \(rtt) ms"
+        } else if let host = mac.resolvedHost, let port = mac.port {
+            self.subtitle = "\(host):\(String(port))"
+        } else {
+            self.subtitle = nil
+        }
+    }
 
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 12) {
-                Image(systemName: macIconName(for: host.hostName))
+                Image(systemName: macIconName(for: hostName))
                     .font(.system(size: 19, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(isPaired ? Color.accentColor : Color.secondary)
                     .frame(width: 34, height: 34)
                     .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: host.hostName)
+                    Text(verbatim: hostName)
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    HStack(spacing: 5) {
-                        if let nearby {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 6, height: 6)
-                            let lanLabel = L10n.tr("局域网", "LAN", language: language)
-                            if let rtt = nearby.rttMs {
-                                Text(verbatim: "\(lanLabel) · \(rtt) ms")
-                                    .font(.footnote.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            } else {
-                                Text(verbatim: lanLabel)
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
+                    if let subtitle {
+                        HStack(spacing: 5) {
+                            if isOnlineLAN {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 6, height: 6)
                             }
-                        } else {
-                            Text(verbatim: host.tsURL != nil
-                                 ? "\(host.primaryDisplayAddress) · Tailscale"
-                                 : host.primaryDisplayAddress)
+                            Text(verbatim: subtitle)
                                 .font(.footnote.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -333,54 +345,16 @@ private struct SavedMacRow: View {
 
                 Spacer(minLength: 8)
 
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct UnpairedMacRow: View {
-    let mac: DiscoveredMac
-    let language: AppLanguage
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                Image(systemName: macIconName(for: mac.hostName))
-                    .font(.system(size: 19, weight: .medium))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 34, height: 34)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: mac.hostName)
+                if isPaired {
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                } else {
+                    Image(systemName: "qrcode.viewfinder")
                         .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-
-                    if let rtt = mac.rttMs {
-                        Text(verbatim: "\(L10n.tr("局域网", "LAN", language: language)) · \(rtt) ms")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    } else if let host = mac.resolvedHost, let port = mac.port {
-                        Text(verbatim: "\(host):\(String(port))")
-                            .font(.footnote.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(L10n.tr("配对", "Pair", language: language))
                 }
-
-                Spacer(minLength: 8)
-
-                Text(L10n.tr("配对", "Pair", language: language))
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
@@ -451,7 +425,10 @@ struct ManualConnectSheet: View {
                 }
 
                 Section {
-                    TextField("192.168.1.42:9876", text: $address)
+                    TextField(
+                        L10n.tr("Mac 地址（如 192.168.1.42:9876）", "Mac Address (e.g. 192.168.1.42:9876)", language: language),
+                        text: $address
+                    )
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -466,25 +443,13 @@ struct ManualConnectSheet: View {
             }
             .navigationTitle(L10n.tr("手动连接", "Manual Connect", language: language))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        submit()
-                    } label: {
-                        Image(systemName: "checkmark")
-                    }
-                    .accessibilityLabel(L10n.tr("连接", "Connect", language: language))
-                    .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
+            .sheetCancelConfirmToolbar(
+                language: language,
+                confirmLabel: L10n.tr("连接", "Connect", language: language),
+                confirmDisabled: address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                onCancel: { dismiss() },
+                onConfirm: { submit() }
+            )
         }
     }
 

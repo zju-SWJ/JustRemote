@@ -6,7 +6,7 @@ import os
 /// Streams chunked remote file drops (`<= 50 MB`) cleanly to temp files and moves them atomically into `~/Downloads`
 /// with strict path-traversal sanitization, automatic `name (1).ext` deduplication, and guaranteed cleanup on disconnect.
 public final class FileDropReceiver: @unchecked Sendable {
-    public static let maxFileBytes: Int = 50 * 1024 * 1024 // 50 MB
+    public static let maxFileBytes: Int = JustRemoteProtocol.maxFileTransferBytes
     public static let maxConcurrentPerSession: Int = 4
 
     public enum FileDropError: Error, Sendable, Equatable {
@@ -252,7 +252,7 @@ public final class FileDropReceiver: @unchecked Sendable {
         }
 
         if let expectedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedHash.isEmpty {
-            let actualHash = transfer.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let actualHash = QUICFraming.hexEncode(transfer.hasher.finalize())
             guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
                 transfer.closeAndRemoveTemp()
                 throw FileDropError.integrityMismatch

@@ -1,9 +1,49 @@
 import SwiftUI
 
-/// Pure Apple-native Settings sheet (strictly low-frequency configuration & connection status; all actions live on the Edge Capsule).
+/// Unified Apple-native Settings sheet used both during a live session (with `client` + `zoomController`)
+/// and from the home screen (without a live session).
 struct ControlCenterSheet: View {
+    var client: RemoteClient? = nil
+    @ObservedObject var hostStore: HostStore
+    var zoomController: RemoteCanvasZoomController? = nil
+
+    var body: some View {
+        if let client, let zoomController {
+            ConnectedSettingsBridge(
+                client: client,
+                hostStore: hostStore,
+                zoomController: zoomController
+            )
+        } else {
+            SettingsSheetContent(
+                hostStore: hostStore,
+                client: nil,
+                zoomController: nil
+            )
+        }
+    }
+}
+
+/// Thin observer bridge so live-session changes (`client` / `zoomController`) invalidate
+/// the unified `SettingsSheetContent` without duplicating layout between connected & home modes.
+private struct ConnectedSettingsBridge: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
+    @ObservedObject var zoomController: RemoteCanvasZoomController
+
+    var body: some View {
+        SettingsSheetContent(
+            hostStore: hostStore,
+            client: client,
+            zoomController: zoomController
+        )
+    }
+}
+
+private struct SettingsSheetContent: View {
+    @ObservedObject var hostStore: HostStore
+    let client: RemoteClient?
+    let zoomController: RemoteCanvasZoomController?
     @Environment(\.dismiss) private var dismiss
 
     @State private var showingBiometricPasswordSheet = false
@@ -12,210 +52,281 @@ struct ControlCenterSheet: View {
 
     /// Physical displays only (omitting the always-on Adaptive Virtual Display).
     private var selectableDisplays: [DisplayInfo] {
-        client.displays.filter {
+        guard let client else { return [] }
+        return client.displays.filter {
             !$0.name.localizedCaseInsensitiveContains("JustRemote") && !$0.name.contains("轻远控")
         }
-    }
-
-    private var hasSavedBiometricPassword: Bool {
-        _ = hostStore.biometricPasswordRevision
-        return client.hasBiometricPasswordForActiveHost
     }
 
     private var biometricKind: BiometricKind {
         KeychainStore.currentBiometricKind()
     }
 
+    private var viewModeBinding: Binding<ViewDisplayMode> {
+        guard let client, let zoomController else {
+            return $hostStore.preferences.viewDisplayMode
+        }
+        return Binding(
+            get: { client.viewDisplayMode },
+            set: { nextMode in
+                guard nextMode != client.viewDisplayMode || hostStore.preferences.viewDisplayMode != nextMode else { return }
+                HapticFeedback.selection()
+                hostStore.preferences.viewDisplayMode = nextMode
+                if nextMode != client.viewDisplayMode {
+                    let size = zoomController.recommendedVirtualDisplayLogicalSize(
+                        scaleFactor: hostStore.preferences.displayScaleFactor
+                    )
+                    client.setViewDisplayMode(nextMode, width: size.width, height: size.height)
+                }
+                dismiss()
+            }
+        )
+    }
+
+    private var navigationTitle: String {
+        if let client {
+            return client.hello?.hostName ?? client.activeHost?.hostName ?? L10n.tr("设置", "Settings", language: lang)
+        }
+        return L10n.tr("设置", "Settings", language: lang)
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                if selectableDisplays.count > 1 {
-                    displaysSection
-                }
-                settingsSection
-                infoSection
-                disconnectSection
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle(client.hello?.hostName ?? client.activeHost?.hostName ?? L10n.tr("设置", "Settings", language: lang))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .accessibilityLabel(L10n.tr("关闭", "Close", language: lang))
-                }
-            }
-            .sheet(isPresented: $showingBiometricPasswordSheet) {
-                if let hostID = client.activeHost?.id {
-                    BiometricPasswordSetupSheet(
-                        language: lang,
-                        biometricKind: biometricKind,
-                        hasExistingPassword: hasSavedBiometricPassword,
-                        onSave: { password in
-                            try hostStore.saveBiometricPassword(password, for: hostID)
-                        },
-                        onRemove: {
-                            hostStore.deleteBiometricPassword(for: hostID)
-                        }
-                    )
-                    .presentationDetents([.medium])
-                    .presentationDragIndicator(.visible)
-                }
-            }
-        }
-    }
-
-    // MARK: - Optional Multi-Display Switcher (Only when Mac has >1 physical display)
-
-    private var displaysSection: some View {
-        Section(L10n.tr("屏幕", "Displays", language: lang)) {
-            ForEach(selectableDisplays) { display in
-                let isSelected = client.activeTarget == ActiveTarget(type: .display, id: display.id)
-                Button {
-                    HapticFeedback.selection()
-                    client.selectTarget(ActiveTarget(type: .display, id: display.id))
-                    dismiss()
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: display.isMain ? "laptopcomputer" : "display")
-                            .font(.body)
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                            .frame(width: 24)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: HostNotice.displayName(display.name, isChinese: lang.isChinese))
-                                .font(.body)
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(verbatim: "\(String(display.width)) × \(String(display.height))")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Spacer()
-
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    // MARK: - Editable Settings (Strictly Separate from Read-Only Info)
-
-    private var settingsSection: some View {
-        Section(L10n.tr("设置", "Settings", language: lang)) {
-            TrackingSpeedSliderRow(
-                sensitivity: $hostStore.preferences.trackpadSensitivity,
-                language: lang
-            )
-
-            NavigationLink {
-                CustomizeCapsuleView(hostStore: hostStore)
-            } label: {
-                Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
-                    .foregroundStyle(.primary)
-            }
-
-            if client.activeHost != nil {
-                Button {
-                    HapticFeedback.light()
-                    showingBiometricPasswordSheet = true
-                } label: {
-                    LabeledContent {
-                        HStack(spacing: 6) {
-                            Text(
-                                hasSavedBiometricPassword
-                                    ? L10n.tr("已设置", "Set", language: lang)
-                                    : L10n.tr("未设置", "Not Set", language: lang)
-                            )
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                Section {
+                    Picker(selection: viewModeBinding) {
+                        ForEach(ViewDisplayMode.allCases) { mode in
+                            Text(mode.displayName(in: lang)).tag(mode)
                         }
                     } label: {
-                        Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
+                        Label(L10n.tr("视图模式", "View Mode", language: lang), systemImage: "macwindow")
                             .foregroundStyle(.primary)
                     }
-                    .contentShape(Rectangle())
+                    .pickerStyle(.menu)
+                    .disabled(client?.isObserveOnly ?? false)
+
+                    Picker(selection: $hostStore.preferences.touchInputMode) {
+                        ForEach(TouchInputMode.allCases) { option in
+                            Text(option.displayName(in: lang)).tag(option)
+                        }
+                    } label: {
+                        Label(L10n.tr("触控方式", "Touch Input", language: lang), systemImage: "hand.tap")
+                            .foregroundStyle(.primary)
+                    }
+                    .pickerStyle(.menu)
+
+                    NavigationLink {
+                        DisplayScaleSettingsView(scaleFactor: $hostStore.preferences.displayScaleFactor, language: lang)
+                    } label: {
+                        LabeledContent {
+                            Text(verbatim: "\(Int((hostStore.preferences.displayScaleFactor * 100).rounded()))%")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        } label: {
+                            Label(L10n.tr("显示缩放", "Display Scale", language: lang), systemImage: "textformat.size")
+                                .foregroundStyle(.primary)
+                        }
+                    }
+
+                    NavigationLink {
+                        TouchAndGesturesSettingsView(sensitivity: $hostStore.preferences.trackpadSensitivity, language: lang)
+                    } label: {
+                        LabeledContent {
+                            Text(verbatim: String(format: "%.2f×", hostStore.preferences.trackpadSensitivity))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        } label: {
+                            Label(L10n.tr("触控与手势", "Touch & Gestures", language: lang), systemImage: "hand.draw")
+                                .foregroundStyle(.primary)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
+
+                Section {
+                    Toggle(isOn: $hostStore.preferences.autoShowKeyboardOnTextFocus) {
+                        Label(L10n.tr("点输入框自动弹键盘", "Auto-Show Keyboard", language: lang), systemImage: "keyboard")
+                            .foregroundStyle(.primary)
+                    }
+
+                    if let client, client.hello?.capabilities?.features.contains("autoLockOnDisconnect") == true {
+                        Toggle(
+                            isOn: Binding(
+                                get: { client.autoLockOnDisconnect },
+                                set: { enabled in
+                                    HapticFeedback.selection()
+                                    client.setAutoLockOnDisconnect(enabled)
+                                }
+                            )
+                        ) {
+                            Label(L10n.tr("断线自动锁屏", "Auto-Lock on Disconnect", language: lang), systemImage: "lock.rotation")
+                                .foregroundStyle(.primary)
+                        }
+                        .disabled(client.isObserveOnly)
+                    }
+                }
+
+                Section(L10n.tr("更多", "More", language: lang)) {
+                    NavigationLink {
+                        CustomizeCapsuleView(hostStore: hostStore)
+                    } label: {
+                        Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
+                            .foregroundStyle(.primary)
+                    }
+
+                    NavigationLink {
+                        CustomizeCapsuleView(hostStore: hostStore, target: .touchBar)
+                    } label: {
+                        Label("Touch Bar", systemImage: "rectangle.topthird.inset.filled")
+                            .foregroundStyle(.primary)
+                    }
+
+                    if let client {
+                        if selectableDisplays.count > 1 {
+                            NavigationLink {
+                                DisplaySwitcherView(
+                                    client: client,
+                                    displays: selectableDisplays,
+                                    language: lang,
+                                    onSelectFinished: { dismiss() }
+                                )
+                            } label: {
+                                LabeledContent {
+                                    if let activeDisplay = selectableDisplays.first(where: {
+                                        client.activeTarget == ActiveTarget(type: .display, id: $0.id)
+                                    }) {
+                                        Text(verbatim: HostNotice.displayName(activeDisplay.name, isChinese: lang.isChinese))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                } label: {
+                                    Label(L10n.tr("显示器", "Displays", language: lang), systemImage: "display.2")
+                                        .foregroundStyle(.primary)
+                                }
+                            }
+                        }
+
+                        if client.activeHost != nil {
+                            Button {
+                                HapticFeedback.light()
+                                showingBiometricPasswordSheet = true
+                            } label: {
+                                LabeledContent {
+                                    HStack(spacing: 6) {
+                                        Text(
+                                            client.hasBiometricPasswordForActiveHost
+                                                ? L10n.tr("已设置", "Set", language: lang)
+                                                : L10n.tr("未设置", "Not Set", language: lang)
+                                        )
+                                        .foregroundStyle(.secondary)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                } label: {
+                                    Label(biometricKind.unlockTitle(in: lang), systemImage: biometricKind.systemImage)
+                                        .foregroundStyle(.primary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Picker(selection: $hostStore.preferences.language) {
+                            ForEach(AppLanguage.allCases) { option in
+                                Text(option.displayName(in: lang)).tag(option)
+                            }
+                        } label: {
+                            Label(L10n.tr("语言", "Language", language: lang), systemImage: "globe")
+                                .foregroundStyle(.primary)
+                        }
+                        .pickerStyle(.menu)
+                    }
+                }
+
+                if let client {
+                    Section {
+                        NavigationLink {
+                            ConnectionStatusView(client: client, language: lang)
+                        } label: {
+                            LabeledContent {
+                                Text(verbatim: connectionSummaryText(for: client))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } label: {
+                                Label(L10n.tr("连接状态", "Connection", language: lang), systemImage: "waveform.path.ecg")
+                                    .foregroundStyle(.primary)
+                            }
+                        }
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            HapticFeedback.medium()
+                            dismiss()
+                            client.disconnect()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Text(L10n.tr("断开连接", "Disconnect", language: lang))
+                                    .fontWeight(.semibold)
+                                Spacer()
+                            }
+                        }
+                    }
+                }
             }
+            .listStyle(.insetGrouped)
+            .navigationTitle(navigationTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .sheetCloseToolbar(language: lang) { dismiss() }
+            .biometricPasswordSheet(
+                isPresented: $showingBiometricPasswordSheet,
+                hostID: client?.activeHost?.id,
+                hostStore: hostStore,
+                language: lang
+            )
         }
     }
 
-    // MARK: - Read-Only Information (Connection Status & Gestures Guide)
-
-    private var infoSection: some View {
-        Section(L10n.tr("信息", "Info", language: lang)) {
-            NavigationLink {
-                ConnectionStatusView(client: client, language: lang)
-            } label: {
-                LabeledContent {
-                    Text(verbatim: connectionSummaryText)
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } label: {
-                    Label(L10n.tr("连接状态", "Connection", language: lang), systemImage: "waveform.path.ecg")
-                        .foregroundStyle(.primary)
-                }
-            }
-
-            NavigationLink {
-                GesturesReferenceView(language: lang)
-            } label: {
-                Label(L10n.tr("手势说明", "Gestures Guide", language: lang), systemImage: "hand.draw")
-                    .foregroundStyle(.primary)
-            }
-        }
-    }
-
-    private var connectionSummaryText: String {
-        let path: String = {
-            if let st = client.stats {
-                if st.transport == "tailscale" {
-                    return st.tailscaleRelay == "derp"
-                        ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: lang)
-                        : L10n.tr("Tailscale", "Tailscale", language: lang)
-                }
-                return L10n.tr("局域网", "LAN", language: lang)
-            }
-            return client.activeTransport?.displayName ?? L10n.tr("已连接", "Connected", language: lang)
-        }()
+    private func connectionSummaryText(for client: RemoteClient) -> String {
+        let path = ConnectionStatusView.formattedTransport(
+            stats: client.stats,
+            fallbackTransport: client.activeTransport,
+            wireProtocol: nil,
+            language: lang,
+            compact: true
+        )
+        let resolvedPath = path == "—" ? L10n.tr("已连接", "Connected", language: lang) : path
         if let rtt = client.rttMs {
-            return "\(path) · \(rtt) ms"
+            return "\(resolvedPath) · \(rtt) ms"
         }
-        return path
+        return resolvedPath
     }
+}
 
-    // MARK: - Disconnect
-
-    private var disconnectSection: some View {
-        Section {
-            Button(role: .destructive) {
-                HapticFeedback.medium()
-                dismiss()
-                client.disconnect()
-            } label: {
-                HStack {
-                    Spacer()
-                    Text(L10n.tr("断开连接", "Disconnect", language: lang))
-                        .fontWeight(.semibold)
-                    Spacer()
-                }
+extension View {
+    func biometricPasswordSheet(
+        isPresented: Binding<Bool>,
+        hostID: UUID?,
+        hostStore: HostStore,
+        language: AppLanguage
+    ) -> some View {
+        sheet(isPresented: isPresented) {
+            if let hostID {
+                BiometricPasswordSetupSheet(
+                    language: language,
+                    biometricKind: KeychainStore.currentBiometricKind(),
+                    hasExistingPassword: hostStore.hasBiometricPassword(for: hostID),
+                    onSave: { password in
+                        try hostStore.saveBiometricPassword(password, for: hostID)
+                    },
+                    onRemove: {
+                        hostStore.deleteBiometricPassword(for: hostID)
+                    }
+                )
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
             }
         }
     }
@@ -223,32 +334,90 @@ struct ControlCenterSheet: View {
 
 // MARK: - Apple-Native Connection Status Detail View (`连接状态`)
 
-private struct ConnectionStatusView: View {
+struct ConnectionStatusView: View {
+    private struct ExportedDiagnosticsItem: Identifiable {
+        let id = UUID()
+        let report: String
+    }
+
     @ObservedObject var client: RemoteClient
     let language: AppLanguage
+    var showCloseButton: Bool = false
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var isExportingDiagnostics = false
+    @State private var exportedDiagnostics: ExportedDiagnosticsItem?
+
+    nonisolated static func formattedTransport(
+        stats: StatsMessage?,
+        fallbackTransport: TransportRoute?,
+        wireProtocol: String?,
+        language: AppLanguage,
+        compact: Bool = false
+    ) -> String {
+        let base: String = {
+            if let st = stats {
+                if st.transport == "tailscale" {
+                    return st.tailscaleRelay == "derp"
+                        ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: language)
+                        : (compact ? "Tailscale" : L10n.tr("Tailscale 直连", "Tailscale Direct", language: language))
+                }
+                return compact
+                    ? L10n.tr("局域网", "LAN", language: language)
+                    : L10n.tr("局域网直连", "LAN Direct", language: language)
+            }
+            return fallbackTransport?.displayName ?? "—"
+        }()
+        guard !compact, base != "—" else { return base }
+        if (stats?.wireProtocol ?? wireProtocol) == "quic" {
+            return "\(base) · QUIC"
+        }
+        return base
+    }
+
+    private var effectiveWireProtocol: String? {
+        client.stats?.wireProtocol ?? client.activeWireProtocol ?? client.hello?.wireProtocol
+    }
 
     private var transportText: String {
-        if let st = client.stats {
-            if st.transport == "tailscale" {
-                return st.tailscaleRelay == "derp"
-                    ? L10n.tr("Tailscale 中继", "Tailscale Relay", language: language)
-                    : L10n.tr("Tailscale 直连", "Tailscale Direct", language: language)
-            }
-            return L10n.tr("局域网直连", "LAN Direct", language: language)
+        Self.formattedTransport(
+            stats: client.stats,
+            fallbackTransport: client.activeTransport,
+            wireProtocol: effectiveWireProtocol,
+            language: language
+        )
+    }
+
+    private var encryptionText: String {
+        guard client.isEncrypted else { return "—" }
+        return effectiveWireProtocol == "quic" ? "TLS 1.3" : "AES-256-GCM"
+    }
+
+    nonisolated static func formattedCodecName(_ codec: String?) -> String {
+        guard let codec else { return "—" }
+        switch codec {
+        case "videotoolbox-hevc-444": return "HEVC 4:4:4"
+        case "videotoolbox-hevc-422": return "HEVC 4:2:2"
+        case "videotoolbox-hevc": return "HEVC"
+        case "videotoolbox-h264": return "H.264"
+        case "dirty-rect-jpeg": return "JPEG"
+        default: return codec
         }
-        return client.activeTransport?.displayName ?? "—"
     }
 
     private var codecText: String {
-        if let codec = client.stats?.codec {
-            switch codec {
-            case "videotoolbox-hevc": return "HEVC"
-            case "videotoolbox-h264": return "H.264"
-            case "dirty-rect-jpeg": return "JPEG"
-            default: return codec
-            }
-        }
-        return "—"
+        Self.formattedCodecName(client.stats?.codec)
+    }
+
+    nonisolated static func formattedResolution(_ dimensions: CGSize) -> String {
+        let w = Int(dimensions.width)
+        let h = Int(dimensions.height)
+        guard w > 0, h > 0 else { return "—" }
+        return "\(w) × \(h)"
+    }
+
+    private var resolutionText: String {
+        Self.formattedResolution(client.videoDimensions)
     }
 
     private var fpsText: String {
@@ -266,7 +435,7 @@ private struct ConnectionStatusView: View {
         if kbps >= 1000 {
             return String(format: "%.1f Mbps", Double(kbps) / 1000.0)
         }
-        return "\(kbps) Kbps"
+        return "\(kbps) kbps"
     }
 
     private func msText(_ value: Double?) -> String {
@@ -280,12 +449,13 @@ private struct ConnectionStatusView: View {
                 LabeledContent(L10n.tr("连接方式", "Transport", language: language), value: transportText)
                 LabeledContent(
                     L10n.tr("加密", "Encryption", language: language),
-                    value: client.isEncrypted ? "AES-256-GCM" : "—"
+                    value: encryptionText
                 )
                 LabeledContent(L10n.tr("编码", "Codec", language: language), value: codecText)
             }
 
             Section {
+                LabeledContent(L10n.tr("分辨率", "Resolution", language: language), value: resolutionText)
                 LabeledContent(L10n.tr("帧率", "Frame Rate", language: language), value: fpsText)
                 LabeledContent(L10n.tr("延迟", "Latency", language: language), value: rttText)
                 LabeledContent(L10n.tr("码率", "Bitrate", language: language), value: bitrateText)
@@ -298,6 +468,33 @@ private struct ConnectionStatusView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(L10n.tr("连接状态", "Connection", language: language))
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: showCloseButton ? .topBarLeading : .topBarTrailing) {
+                Button {
+                    exportDiagnostics()
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(isExportingDiagnostics)
+                .accessibilityLabel(L10n.tr("导出诊断日志", "Export Diagnostics", language: language))
+            }
+        }
+        .sheetCloseToolbar(isPresented: showCloseButton, language: language) { dismiss() }
+        .sheet(item: $exportedDiagnostics) { item in
+            ActivityShareSheet(items: [item.report])
+                .ignoresSafeArea()
+        }
+    }
+
+    private func exportDiagnostics() {
+        guard !isExportingDiagnostics else { return }
+        isExportingDiagnostics = true
+        HapticFeedback.light()
+        Task { @MainActor in
+            defer { isExportingDiagnostics = false }
+            let report = await client.fetchDiagnosticReport()
+            exportedDiagnostics = ExportedDiagnosticsItem(report: report)
+        }
     }
 }
 
@@ -348,117 +545,147 @@ struct BiometricPasswordSetupSheet: View {
             }
             .navigationTitle(biometricKind.unlockTitle(in: language))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
+            .sheetCancelConfirmToolbar(
+                language: language,
+                confirmLabel: L10n.tr("保存", "Save", language: language),
+                confirmDisabled: password.isEmpty,
+                onCancel: { dismiss() },
+                onConfirm: {
+                    do {
+                        try onSave(password)
+                        HapticFeedback.trigger(.success)
                         dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
+                    } catch {
+                        errorMessage = error.localizedDescription
                     }
-                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        do {
-                            try onSave(password)
-                            HapticFeedback.trigger(.success)
-                            dismiss()
-                        } catch {
-                            errorMessage = error.localizedDescription
-                        }
-                    } label: {
-                        Image(systemName: "checkmark")
-                    }
-                    .accessibilityLabel(L10n.tr("保存", "Save", language: language))
-                    .disabled(password.isEmpty)
-                }
-            }
+            )
         }
     }
 }
 
-// MARK: - Home-Screen Global App Settings (`设置` — Accessible Without Connecting to a Mac)
-
-struct AppSettingsSheet: View {
-    @ObservedObject var hostStore: HostStore
-    @Environment(\.dismiss) private var dismiss
-
-    private var lang: AppLanguage { hostStore.preferences.language }
+private struct DisplaySwitcherView: View {
+    @ObservedObject var client: RemoteClient
+    let displays: [DisplayInfo]
+    let language: AppLanguage
+    let onSelectFinished: () -> Void
 
     var body: some View {
-        NavigationStack {
-            List {
-                Section(L10n.tr("设置", "Settings", language: lang)) {
-                    TrackingSpeedSliderRow(
-                        sensitivity: $hostStore.preferences.trackpadSensitivity,
-                        language: lang
-                    )
-
-                    NavigationLink {
-                        CustomizeCapsuleView(hostStore: hostStore)
-                    } label: {
-                        Label(L10n.tr("边缘胶囊", "Edge Capsule", language: lang), systemImage: "slider.horizontal.3")
-                            .foregroundStyle(.primary)
-                    }
-
-                    Picker(selection: $hostStore.preferences.language) {
-                        ForEach(AppLanguage.allCases) { option in
-                            Text(option.displayName(in: lang)).tag(option)
-                        }
-                    } label: {
-                        Label(L10n.tr("语言", "Language", language: lang), systemImage: "globe")
-                            .foregroundStyle(.primary)
-                    }
-                    .pickerStyle(.menu)
-                }
-
-                Section(L10n.tr("信息", "Info", language: lang)) {
-                    NavigationLink {
-                        GesturesReferenceView(language: lang)
-                    } label: {
-                        Label(L10n.tr("手势说明", "Gestures Guide", language: lang), systemImage: "hand.draw")
-                            .foregroundStyle(.primary)
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle(L10n.tr("设置", "Settings", language: lang))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
+        List {
+            Section {
+                ForEach(displays) { display in
+                    let isSelected = client.activeTarget == ActiveTarget(type: .display, id: display.id)
                     Button {
-                        dismiss()
+                        HapticFeedback.selection()
+                        client.selectTarget(ActiveTarget(type: .display, id: display.id))
+                        onSelectFinished()
                     } label: {
-                        Image(systemName: "xmark")
+                        HStack(spacing: 12) {
+                            Image(systemName: display.isMain ? "laptopcomputer" : "display")
+                                .font(.body)
+                                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                .frame(width: 24)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(verbatim: HostNotice.displayName(display.name, isChinese: language.isChinese))
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(verbatim: "\(String(display.width)) × \(String(display.height))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer()
+
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .accessibilityLabel(L10n.tr("关闭", "Close", language: lang))
+                    .buttonStyle(.plain)
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .navigationTitle(L10n.tr("显示器", "Displays", language: language))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-private struct TrackingSpeedSliderRow: View {
-    @Binding var sensitivity: Double
+private struct DisplayScaleSettingsView: View {
+    @Binding var scaleFactor: Double
     let language: AppLanguage
 
+    private var percentText: String {
+        "\(Int((scaleFactor * 100).rounded()))%"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(L10n.tr("触控灵敏度", "Tracking Speed", language: language))
-                Spacer()
-                Text(verbatim: String(format: "%.2fx", sensitivity))
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+        List {
+            Section {
+                SettingsSliderRow(
+                    title: L10n.tr("文字与界面大小", "Text & UI Scale", language: language),
+                    valueText: percentText,
+                    value: $scaleFactor,
+                    range: UserPreferences.minDisplayScaleFactor...UserPreferences.maxDisplayScaleFactor,
+                    step: 0.05,
+                    leadingCaption: L10n.tr("更多空间", "More Space", language: language),
+                    trailingCaption: L10n.tr("更大文字", "Larger Text", language: language)
+                )
             }
-            Slider(value: $sensitivity, in: 0.4...2.5, step: 0.05)
         }
+        .listStyle(.insetGrouped)
+        .navigationTitle(L10n.tr("显示缩放", "Display Scale", language: language))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-// MARK: - Clean 1-Page Native SF Symbol Gestures Reference
+struct SettingsSliderRow: View {
+    let title: String
+    let valueText: String
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let step: Double
+    var leadingCaption: String? = nil
+    var trailingCaption: String? = nil
 
-private struct GesturesReferenceView: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(verbatim: valueText)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            Slider(value: $value, in: range, step: step)
+                .accessibilityLabel(title)
+
+            if let leadingCaption, let trailingCaption {
+                HStack {
+                    Text(leadingCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(trailingCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+// MARK: - Secondary Level-2 Page: Tracking Speed + Native SF Symbol Gestures Guide
+
+private struct TouchAndGesturesSettingsView: View {
+    @Binding var sensitivity: Double
     let language: AppLanguage
 
     private struct GestureRowItem: Identifiable {
@@ -486,7 +713,7 @@ private struct GesturesReferenceView: View {
                 id: "rightClick",
                 symbol: "hand.tap.fill",
                 gesture: L10n.tr("双指轻点", "2-Finger Tap", language: language),
-                action: L10n.tr("右键菜单", "Right Click", language: language)
+                action: L10n.tr("右键点击", "Right Click", language: language)
             ),
             GestureRowItem(
                 id: "scroll",
@@ -514,7 +741,7 @@ private struct GesturesReferenceView: View {
             GestureRowItem(
                 id: "holdDrag",
                 symbol: "hand.point.up.left.and.text",
-                gesture: L10n.tr("一指按住，另一指滑动", "Hold One Finger & Slide Another", language: language),
+                gesture: L10n.tr("一指按住，另一指滑动", "Hold & Slide 2nd Finger", language: language),
                 action: L10n.tr("持续拖移", "Click and Drag", language: language)
             ),
             GestureRowItem(
@@ -552,6 +779,17 @@ private struct GesturesReferenceView: View {
 
     var body: some View {
         List {
+            Section {
+                SettingsSliderRow(
+                    title: L10n.tr("指针速度", "Cursor Speed", language: language),
+                    valueText: String(format: "%.2f×", sensitivity),
+                    value: $sensitivity,
+                    range: 0.4...2.5,
+                    step: 0.05,
+                    leadingCaption: L10n.tr("较慢", "Slower", language: language),
+                    trailingCaption: L10n.tr("较快", "Faster", language: language)
+                )
+            }
             Section(L10n.tr("指针与缩放", "Pointer & Zoom", language: language)) {
                 ForEach(pointerGestures) { item in
                     gestureRow(item)
@@ -564,7 +802,7 @@ private struct GesturesReferenceView: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle(L10n.tr("手势", "Gestures", language: language))
+        .navigationTitle(L10n.tr("触控与手势", "Touch & Gestures", language: language))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -578,7 +816,6 @@ private struct GesturesReferenceView: View {
                 .foregroundStyle(.primary)
             Spacer(minLength: 8)
             Text(item.action)
-                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.trailing)
         }

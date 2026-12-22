@@ -51,7 +51,7 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>轻远控使用面容 ID 保护您保存在本机钥匙串中的 Mac 解锁密码。</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>轻远控需要麦克风权限以进行语音转文字输入。</string>
+	<string>轻远控需要麦克风权限以进行语音转文字输入及手机麦克风音频转发。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>轻远控需要语音识别权限，以便在不弹出键盘的情况下将你的语音直接转为文字发送到 Mac。</string>
 	<key>NSLocalNetworkUsageDescription</key>

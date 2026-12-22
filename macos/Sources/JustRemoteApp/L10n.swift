@@ -40,16 +40,12 @@ enum AppLanguage: String, CaseIterable, Identifiable, Sendable {
     }
 
     func statusSummary(isRunning: Bool, isPaused: Bool, clientCount: Int) -> String {
-        if !isRunning {
-            return isPaused ? t("已暂停", "Paused") : t("未启动", "Stopped")
-        }
-        if clientCount == 0 {
-            return t("等待连接", "Ready")
-        }
-        if isChinese {
-            return "已连接 \(clientCount) 台"
-        }
-        return clientCount == 1 ? "1 Connected" : "\(clientCount) Connected"
+        RemoteEngine.formatStatusSummary(
+            isRunning: isRunning,
+            isPaused: isPaused,
+            clientCount: clientCount,
+            isChinese: isChinese
+        )
     }
 
     func transportLabel(_ transport: ClientTransport) -> String {

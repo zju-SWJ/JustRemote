@@ -33,10 +33,13 @@ public struct PrivacyInputFilter: Sendable {
         userData: Int64,
         keyCode: UInt16?,
         flags: CGEventFlags,
+        sourceUnixPID: Int64 = 0,
         now: Date = Date()
     ) -> PrivacyFilterDecision {
-        // Always pass through remotely injected CGEvents from JustRemote InputInjector!
-        if userData == Self.remoteEventMagicTag {
+        // Pass through remotely injected JustRemote events (magic tag) AND local app-synthesized
+        // CGEvents (e.g. Typeless/Skydive/Raycast automated Cmd+V or input, where sourceUnixPID > 0).
+        // Physical hardware keyboard/trackpad/mouse events always report sourceUnixPID == 0.
+        if userData == Self.remoteEventMagicTag || sourceUnixPID > 0 {
             return .passThrough
         }
 
@@ -77,33 +80,35 @@ public final class PrivacyCurtainController {
     public private(set) var curtainWindowIDs: [CGWindowID] = []
 
     private final class EventTapBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var eventTap: CFMachPort?
-        private var runLoopSource: CFRunLoopSource?
+        private struct TapState: @unchecked Sendable {
+            var eventTap: CFMachPort?
+            var runLoopSource: CFRunLoopSource?
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: TapState())
 
         func install(tap: CFMachPort, source: CFRunLoopSource?) {
-            lock.lock()
-            eventTap = tap
-            runLoopSource = source
-            lock.unlock()
+            lock.withLockUnchecked { state in
+                state.eventTap = tap
+                state.runLoopSource = source
+            }
         }
 
         func reEnable() {
-            lock.lock()
-            let tap = eventTap
-            lock.unlock()
+            let tap = lock.withLockUnchecked { $0.eventTap }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
         }
 
         func teardown() {
-            lock.lock()
-            let tap = eventTap
-            let source = runLoopSource
-            eventTap = nil
-            runLoopSource = nil
-            lock.unlock()
+            let (tap, source) = lock.withLockUnchecked { state -> (CFMachPort?, CFRunLoopSource?) in
+                let t = state.eventTap
+                let s = state.runLoopSource
+                state.eventTap = nil
+                state.runLoopSource = nil
+                return (t, s)
+            }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 CFMachPortInvalidate(tap)
@@ -114,8 +119,39 @@ public final class PrivacyCurtainController {
         }
     }
 
+    /// Holds live and retiring curtain `NSWindow`s so `deinit` can guarantee window teardown on the main thread.
+    private final class CurtainWindowBox: @unchecked Sendable {
+        var active: [NSWindow] = []
+        var retiring: [NSWindow] = []
+
+        func closeAll() {
+            let remaining = active + retiring
+            active.removeAll()
+            retiring.removeAll()
+            guard !remaining.isEmpty else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    for win in remaining {
+                        win.orderOut(nil)
+                        win.close()
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        for win in remaining {
+                            win.orderOut(nil)
+                            win.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private let isDryRun: Bool
-    private var windows: [NSWindow] = []
+    private let windowBox = CurtainWindowBox()
+    private var retireTask: Task<Void, Never>?
     private let tapBox = EventTapBox()
     private var screenObserverTask: Task<Void, Never>?
     private let filterLock = OSAllocatedUnfairLock(initialState: PrivacyInputFilter())
@@ -126,7 +162,9 @@ public final class PrivacyCurtainController {
 
     deinit {
         screenObserverTask?.cancel()
+        retireTask?.cancel()
         tapBox.teardown()
+        windowBox.closeAll()
     }
 
     /// Enables the pure-black physical screen curtain on all attached displays and activates the local input guard.
@@ -171,12 +209,10 @@ public final class PrivacyCurtainController {
     public func disable() {
         screenObserverTask?.cancel()
         screenObserverTask = nil
+        retireTask?.cancel()
+        retireTask = nil
         removeEventTap()
-        for win in windows {
-            win.orderOut(nil)
-            win.close()
-        }
-        windows.removeAll()
+        windowBox.closeAll()
         curtainWindowIDs = []
         isEnabled = false
         filterLock.withLock { $0.reset() }
@@ -201,35 +237,6 @@ public final class PrivacyCurtainController {
         HostLanguage.isChinese(storedLanguage: storedLanguage, preferredLanguages: preferredLanguages)
     }
 
-    /// Renders an offscreen 2× Retina PNG preview of the OLED Privacy Curtain (for visual QA without locking real monitors).
-    public static func renderPreviewPNG(size: CGSize = CGSize(width: 960, height: 600), isChinese: Bool) -> Data? {
-        let view = PrivacyCurtainContentView(frame: NSRect(origin: .zero, size: size), isChinese: isChinese)
-        view.layoutSubtreeIfNeeded()
-        let pixelW = max(1, Int((size.width * 2).rounded()))
-        let pixelH = max(1, Int((size.height * 2).rounded()))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pixelW,
-            pixelsHigh: pixelH,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            return nil
-        }
-        rep.size = size
-        NSGraphicsContext.saveGraphicsState()
-        defer { NSGraphicsContext.restoreGraphicsState() }
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
-        NSGraphicsContext.current = ctx
-        view.displayIgnoringOpacity(view.bounds, in: ctx)
-        return rep.representation(using: .png, properties: [:])
-    }
-
     /// Builds a pure-black `.screenSaver` Privacy Curtain window configured with `sharingType = .none`
     /// so macOS WindowServer never composites it into ScreenCaptureKit even during display reconfiguration races.
     public static func makeCurtainWindow(frame: NSRect, isChinese: Bool) -> NSWindow {
@@ -242,8 +249,12 @@ public final class PrivacyCurtainController {
         win.title = Self.curtainWindowTitle
         // CRITICAL: Hardware compositor exclusion from millisecond 0 (eliminates SCContentFilter windowID race!).
         win.sharingType = .none
-        win.backgroundColor = .black
-        win.isOpaque = true
+        // CRITICAL: Keep the curtain non-opaque (`isOpaque = false`, `alphaValue = 0.996`, `floor(0.996 * 255) = 253 < 255`)
+        // so macOS WindowServer NEVER marks underlying Electron/Chromium/WeChat windows as occluded
+        // (`occlusionState == []`), which would otherwise pause their GPU compositor repaints while visually remaining pure black.
+        win.backgroundColor = .clear
+        win.isOpaque = false
+        win.alphaValue = 0.996
         win.hasShadow = false
         win.ignoresMouseEvents = true
         win.level = .screenSaver
@@ -258,27 +269,66 @@ public final class PrivacyCurtainController {
         return win
     }
 
-    private func rebuildCurtainWindows() -> [CGWindowID] {
-        let oldWindows = self.windows
-        let isChinese = Self.resolvedIsChinese()
-        var createdWindows: [NSWindow] = []
-        var ids: [CGWindowID] = []
+    /// Reconciles existing curtain windows in-place against `targetFrames` so display resolution/mirror changes
+    /// reuse existing `NSWindow` instances with zero destroy/recreate flicker, only adding or retiring windows
+    /// when the display count actually changes.
+    public static func reconcileCurtainWindows(
+        existing: [NSWindow],
+        targetFrames: [NSRect],
+        isChinese: Bool
+    ) -> (kept: [NSWindow], retired: [NSWindow]) {
+        var kept: [NSWindow] = []
+        kept.reserveCapacity(targetFrames.count)
 
-        for screen in NSScreen.screens {
-            let win = Self.makeCurtainWindow(frame: screen.frame, isChinese: isChinese)
-            win.orderFrontRegardless()
-            createdWindows.append(win)
-            if win.windowNumber > 0 {
-                ids.append(CGWindowID(win.windowNumber))
+        for (index, frame) in targetFrames.enumerated() {
+            if index < existing.count {
+                let win = existing[index]
+                if win.frame != frame {
+                    win.setFrame(frame, display: true)
+                }
+                win.orderFrontRegardless()
+                kept.append(win)
+            } else {
+                let win = makeCurtainWindow(frame: frame, isChinese: isChinese)
+                win.displayIfNeeded()
+                win.orderFrontRegardless()
+                kept.append(win)
             }
         }
 
-        self.windows = createdWindows
+        let retired = existing.count > targetFrames.count ? Array(existing[targetFrames.count...]) : []
+        return (kept, retired)
+    }
+
+    private func rebuildCurtainWindows() -> [CGWindowID] {
+        let isChinese = Self.resolvedIsChinese()
+        let targetFrames = NSScreen.screens.map(\.frame)
+        let (kept, newlyRetired) = Self.reconcileCurtainWindows(
+            existing: windowBox.active,
+            targetFrames: targetFrames,
+            isChinese: isChinese
+        )
+
+        windowBox.active = kept
+        let ids: [CGWindowID] = kept.compactMap { win in
+            win.windowNumber > 0 ? CGWindowID(win.windowNumber) : nil
+        }
         self.curtainWindowIDs = ids
 
-        for old in oldWindows {
-            old.orderOut(nil)
-            old.close()
+        if !newlyRetired.isEmpty {
+            windowBox.retiring.append(contentsOf: newlyRetired)
+            retireTask?.cancel()
+            retireTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                guard !Task.isCancelled, let self, self.isEnabled else { return }
+                let toClose = self.windowBox.retiring
+                self.windowBox.retiring.removeAll()
+                self.retireTask = nil
+                for win in toClose {
+                    win.orderOut(nil)
+                    win.close()
+                }
+            }
         }
         return ids
     }
@@ -296,9 +346,12 @@ public final class PrivacyCurtainController {
             | (1 << CGEventType.leftMouseUp.rawValue)
             | (1 << CGEventType.rightMouseDown.rawValue)
             | (1 << CGEventType.rightMouseUp.rawValue)
+            | (1 << CGEventType.otherMouseDown.rawValue)
+            | (1 << CGEventType.otherMouseUp.rawValue)
             | (1 << CGEventType.mouseMoved.rawValue)
             | (1 << CGEventType.leftMouseDragged.rawValue)
             | (1 << CGEventType.rightMouseDragged.rawValue)
+            | (1 << CGEventType.otherMouseDragged.rawValue)
             | (1 << CGEventType.scrollWheel.rawValue)
 
         let userInfo = Unmanaged.passUnretained(self).toOpaque()
@@ -333,13 +386,20 @@ public final class PrivacyCurtainController {
         }
 
         let userData = event.getIntegerValueField(.eventSourceUserData)
+        let sourceUnixPID = event.getIntegerValueField(.eventSourceUnixProcessID)
         let flags = event.flags
         let keyCode: UInt16? = (type == .keyDown || type == .keyUp)
             ? UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
             : nil
 
         let decision = controller.filterLock.withLock { filter in
-            filter.evaluate(eventType: type, userData: userData, keyCode: keyCode, flags: flags)
+            filter.evaluate(
+                eventType: type,
+                userData: userData,
+                keyCode: keyCode,
+                flags: flags,
+                sourceUnixPID: sourceUnixPID
+            )
         }
 
         switch decision {
@@ -349,8 +409,7 @@ public final class PrivacyCurtainController {
             return nil
         case .emergencyUnlock:
             Task { @MainActor in
-                controller.disable()
-                controller.onEmergencyUnlock?()
+                controller.simulateLocalEmergencyUnlock()
             }
             return nil
         }
@@ -372,10 +431,19 @@ private final class PrivacyCurtainContentView: NSView {
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        let logo = PrivacyFoldedPortalMarkView()
+        let logo = NSImageView()
         logo.translatesAutoresizingMaskIntoConstraints = false
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        logo.contentTintColor = NSColor(white: 0.30, alpha: 1.0)
+        if let brandTemplate = Bundle.main.image(forResource: "MenuBarIcon") {
+            let icon = brandTemplate.copy() as? NSImage ?? brandTemplate
+            icon.isTemplate = true
+            logo.image = icon
+        } else {
+            logo.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)
+        }
         NSLayoutConstraint.activate([
-            logo.widthAnchor.constraint(equalToConstant: 52),
+            logo.widthAnchor.constraint(equalToConstant: 46),
             logo.heightAnchor.constraint(equalToConstant: 46)
         ])
 
@@ -409,61 +477,5 @@ private final class PrivacyCurtainContentView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.setFill()
         dirtyRect.fill()
-    }
-}
-
-@MainActor
-private final class PrivacyFoldedPortalMarkView: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.saveGState()
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-
-        let rect = bounds.insetBy(dx: 2, dy: 2)
-        let w = rect.width
-        let h = rect.height
-        let minX = rect.minX
-        let maxX = rect.maxX
-        let midX = rect.midX
-
-        // Exact separated two-wing Folded Continuity Portal geometry matching AppIcon & MenuBarIcon
-        let halfGap = w * 0.034
-        let outerBottomY = rect.minY + h * 0.04
-        let outerTopY = rect.maxY - h * 0.04
-        let innerBottomY = rect.minY + h * 0.175
-        let innerTopY = rect.maxY - h * 0.175
-        let rOuter = min(w, h) * 0.115
-        let rInner = min(w, h) * 0.028
-
-        func makeFacet(innerX: CGFloat, outerX: CGFloat) -> CGPath {
-            let pInnerBottom = CGPoint(x: innerX, y: innerBottomY)
-            let pOuterBottom = CGPoint(x: outerX, y: outerBottomY)
-            let pOuterTop = CGPoint(x: outerX, y: outerTopY)
-            let pInnerTop = CGPoint(x: innerX, y: innerTopY)
-            let innerMid = CGPoint(x: innerX, y: (innerBottomY + innerTopY) * 0.5)
-
-            let path = CGMutablePath()
-            path.move(to: innerMid)
-            path.addArc(tangent1End: pInnerBottom, tangent2End: pOuterBottom, radius: rInner)
-            path.addArc(tangent1End: pOuterBottom, tangent2End: pOuterTop, radius: rOuter)
-            path.addArc(tangent1End: pOuterTop, tangent2End: pInnerTop, radius: rOuter)
-            path.addArc(tangent1End: pInnerTop, tangent2End: innerMid, radius: rInner)
-            path.closeSubpath()
-            return path
-        }
-
-        // Matte low-luminance silver-gray two-facet depth (zero glare on OLED black!)
-        let leftPath = makeFacet(innerX: midX - halfGap, outerX: minX)
-        ctx.setFillColor(NSColor(white: 0.30, alpha: 1.0).cgColor)
-        ctx.addPath(leftPath)
-        ctx.fillPath()
-
-        let rightPath = makeFacet(innerX: midX + halfGap, outerX: maxX)
-        ctx.setFillColor(NSColor(white: 0.22, alpha: 1.0).cgColor)
-        ctx.addPath(rightPath)
-        ctx.fillPath()
-
-        ctx.restoreGState()
     }
 }

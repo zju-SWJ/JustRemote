@@ -1,11 +1,86 @@
+import Carbon.HIToolbox
+import Compression
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import CryptoKit
 import Foundation
 import Network
+import Security
+import VideoToolbox
 import XCTest
+import os
 @testable import JustRemoteCore
 
 final class JustRemoteCoreTests: XCTestCase {
+
+    /// Shared E2EE v1.3 loopback WebSocket test client (`GET /ws?v=1.3`) matching `URLSessionWebSocketTask`'s API.
+    private final class LoopbackE2EEWebSocket: @unchecked Sendable {
+        private let ws: URLSessionWebSocketTask
+        private let e2ee: E2EESession
+
+        private init(ws: URLSessionWebSocketTask, e2ee: E2EESession) {
+            self.ws = ws
+            self.e2ee = e2ee
+        }
+
+        static func connect(
+            session: URLSession,
+            port: UInt16,
+            token: String,
+            transport: String? = nil
+        ) async throws -> LoopbackE2EEWebSocket {
+            var query = "v=1.3"
+            if let transport { query += "&transport=\(transport)" }
+            let ws = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?\(query)")!)
+            ws.maximumMessageSize = 16 * 1024 * 1024
+            ws.resume()
+            guard case let .string(challengeStr) = try await ws.receive() else {
+                throw NSError(domain: "LoopbackE2EEWebSocket", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected authChallenge"])
+            }
+            let challenge = try JSONDecoder().decode(AuthChallengeMessage.self, from: Data(challengeStr.utf8))
+            let clientHS = try E2EESession.beginClientHandshake(challenge: challenge, pairingToken: token)
+            let respStr = String(decoding: try JSONEncoder().encode(clientHS.responseMessage), as: UTF8.self)
+            try await ws.send(.string(respStr))
+            guard case let .string(okStr) = try await ws.receive() else {
+                throw NSError(domain: "LoopbackE2EEWebSocket", code: 2, userInfo: [NSLocalizedDescriptionKey: "Expected authOk"])
+            }
+            let authOk = try JSONDecoder().decode(AuthOkMessage.self, from: Data(okStr.utf8))
+            try clientHS.verifyServerOk(authOk)
+            return LoopbackE2EEWebSocket(ws: ws, e2ee: clientHS.session)
+        }
+
+        func send(_ message: URLSessionWebSocketTask.Message) async throws {
+            let env: Data
+            switch message {
+            case .string(let text):
+                env = try e2ee.seal(opcode: .textJSON, plaintext: Data(text.utf8))
+            case .data(let data):
+                env = try e2ee.seal(opcode: .binaryJR, plaintext: data)
+            @unknown default:
+                return
+            }
+            try await ws.send(.data(env))
+        }
+
+        func receive() async throws -> URLSessionWebSocketTask.Message {
+            let raw = try await ws.receive()
+            guard case let .data(envData) = raw else {
+                throw NSError(domain: "LoopbackE2EEWebSocket", code: 3, userInfo: [NSLocalizedDescriptionKey: "Expected encrypted binary envelope"])
+            }
+            let (op, plain) = try e2ee.open(envelope: envData)
+            switch op {
+            case .textJSON:
+                return .string(String(decoding: plain, as: UTF8.self))
+            case .binaryJR:
+                return .data(plain)
+            }
+        }
+
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            ws.cancel(with: closeCode, reason: reason)
+        }
+    }
 
     // MARK: - 1. AuthStore Tests
 
@@ -329,8 +404,7 @@ final class JustRemoteCoreTests: XCTestCase {
         injector.injectPrompt(text: mixedPrompt, submit: true)
 
         await injector.writeClipboard("clipboard-sync-测试")
-        let readBack = await injector.readClipboard()
-        XCTAssertEqual(readBack, "clipboard-sync-测试")
+        XCTAssertEqual(injector.mockClipboard, "clipboard-sync-测试")
 
         let actions = injector.recordedActions
         XCTAssertEqual(actions.count, 3)
@@ -399,8 +473,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let engine = RemoteEngine(
             port: 0, // OS chooses ephemeral free port
             mockMode: true,
-            tokenOverride: token,
-            allowLegacyPlaintextAuth: true
+            tokenOverride: token
         )
         try await engine.start()
         defer {
@@ -433,16 +506,14 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(pingJSON["e2ee"] as? String, "1.3")
         XCTAssertEqual(pingJSON["protocolVersion"] as? Int, 1)
 
-        // 3) /api/info rejects missing/wrong token with 401 and accepts valid query & Bearer tokens with 200
+        // 3) Legacy plaintext /api/info is permanently disabled with 403 e2ee_required
         let (_, unauthInfoResp) = try await urlSession.data(from: URL(string: "\(baseURL)/api/info")!)
-        XCTAssertEqual((unauthInfoResp as? HTTPURLResponse)?.statusCode, 401)
+        XCTAssertEqual((unauthInfoResp as? HTTPURLResponse)?.statusCode, 403)
 
         var bearerReq = URLRequest(url: URL(string: "\(baseURL)/api/info")!)
         bearerReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (authInfoData, authInfoResp) = try await urlSession.data(for: bearerReq)
-        XCTAssertEqual((authInfoResp as? HTTPURLResponse)?.statusCode, 200)
-        let infoJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: authInfoData) as? [String: Any])
-        XCTAssertEqual(infoJSON["mockMode"] as? Bool, true)
+        let (_, authInfoResp) = try await urlSession.data(for: bearerReq)
+        XCTAssertEqual((authInfoResp as? HTTPURLResponse)?.statusCode, 403)
 
         // 3b) CORS OPTIONS preflight returns 204 + Access-Control-Allow-Origin: *
         var optReq = URLRequest(url: URL(string: "\(baseURL)/api/ping")!)
@@ -456,15 +527,12 @@ final class JustRemoteCoreTests: XCTestCase {
         let (_, notFoundResp) = try await urlSession.data(from: URL(string: "\(baseURL)/nonexistent")!)
         XCTAssertEqual((notFoundResp as? HTTPURLResponse)?.statusCode, 404)
 
-        // 4) /ws rejects wrong token with 401 before WebSocket upgrade
+        // 4) Legacy plaintext /ws?token= is permanently rejected with 403 before WebSocket upgrade
         let (_, badWSResp) = try await urlSession.data(from: URL(string: "\(baseURL)/ws?token=wrong")!)
-        XCTAssertEqual((badWSResp as? HTTPURLResponse)?.statusCode, 401)
+        XCTAssertEqual((badWSResp as? HTTPURLResponse)?.statusCode, 403)
 
-        // 5) Authenticated WebSocket round-trip
-        let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws?token=\(token)&transport=lan")!
-        let ws = urlSession.webSocketTask(with: wsURL)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        // 5) Authenticated v1.3 E2EE WebSocket round-trip
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: port, token: token, transport: "lan")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sawHello = false
@@ -686,8 +754,7 @@ final class JustRemoteCoreTests: XCTestCase {
             captureSource: mockProvider,
             inputHandler: injector,
             pingIntervalSeconds: 0.15,
-            idleTimeoutSeconds: 0.70,
-            allowLegacyPlaintextAuth: true
+            idleTimeoutSeconds: 0.70
         )
         try await engine.start()
         defer {
@@ -699,9 +766,7 @@ final class JustRemoteCoreTests: XCTestCase {
         defer { urlSession.invalidateAndCancel() }
 
         // 1) Test live disconnectClient(id:) + stream interruption auto-fallback to primary display
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?token=reaper-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: port, token: "reaper-tok")
 
         // Wait until client appears in engine.connectedClients
         let connectDeadline = Date().addingTimeInterval(2.0)
@@ -714,7 +779,6 @@ final class JustRemoteCoreTests: XCTestCase {
         // Switch to single window 1001, then simulate window closing -> must auto-fallback to display 1!
         await engine.selectTarget(ActiveTarget(type: .window, id: 1001))
         XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: 1001))
-        XCTAssertEqual(engine.activeTargetLabel, "Codex — JustRemote") // deduplicated!
 
         mockProvider.simulateStreamInterruption()
         let fallbackDeadline = Date().addingTimeInterval(2.0)
@@ -751,13 +815,51 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(connRes, 0)
 
         let req =
-            "GET /ws?token=reaper-tok HTTP/1.1\r\n" +
+            "GET /ws?v=1.3 HTTP/1.1\r\n" +
             "Host: 127.0.0.1:\(port)\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
             "Sec-WebSocket-Version: 13\r\n\r\n"
         _ = req.withCString { send(fd, $0, strlen($0), 0) }
+
+        // Complete v1.3 handshake on the raw TCP socket, then go completely silent (never answer pings)
+        var rawBuf = Data()
+        var challenge: AuthChallengeMessage?
+        var tmp = [UInt8](repeating: 0, count: 4096)
+        let handshakeDeadline = Date().addingTimeInterval(2.0)
+        while challenge == nil && Date() < handshakeDeadline {
+            let n = recv(fd, &tmp, tmp.count, 0)
+            if n <= 0 { break }
+            rawBuf.append(contentsOf: tmp.prefix(n))
+            if let sep = rawBuf.range(of: Data("\r\n\r\n".utf8)) {
+                var wsBuf = Data(rawBuf[sep.upperBound...])
+                if let frames = try? WebSocketCodec.decode(from: &wsBuf),
+                   let first = frames.first(where: { $0.opcode == .text }),
+                   let decoded = try? JSONDecoder().decode(AuthChallengeMessage.self, from: first.payload) {
+                    challenge = decoded
+                }
+            }
+        }
+        let ch = try XCTUnwrap(challenge, "Expected authChallenge over raw TCP socket")
+        let rawHS = try E2EESession.beginClientHandshake(challenge: ch, pairingToken: "reaper-tok")
+        let respBytes = [UInt8](try JSONEncoder().encode(rawHS.responseMessage))
+        let mask: [UInt8] = [0x11, 0x22, 0x33, 0x44]
+        var maskedFrame = Data([0x81])
+        if respBytes.count < 126 {
+            maskedFrame.append(0x80 | UInt8(respBytes.count))
+        } else {
+            maskedFrame.append(0x80 | 126)
+            maskedFrame.append(UInt8((respBytes.count >> 8) & 0xFF))
+            maskedFrame.append(UInt8(respBytes.count & 0xFF))
+        }
+        maskedFrame.append(contentsOf: mask)
+        for (i, b) in respBytes.enumerated() {
+            maskedFrame.append(b ^ mask[i & 3])
+        }
+        _ = maskedFrame.withUnsafeBytes { ptr in
+            send(fd, ptr.baseAddress, ptr.count, 0)
+        }
 
         // Wait for raw silent client to register
         let ghostConnectDeadline = Date().addingTimeInterval(2.0)
@@ -845,17 +947,17 @@ final class JustRemoteCoreTests: XCTestCase {
             forceKeyframe: true
         ))
         XCTAssertTrue(idr.isKeyframe, "First H.264 unit must be an IDR keyframe")
-        XCTAssertTrue(idr.codecString.hasPrefix("avc1."), "Expected RFC 6381 avc1 codec string, got \(idr.codecString)")
+        XCTAssertEqual(idr.codec, .h264)
         XCTAssertEqual(idr.annexBData.prefix(4), Data([0x00, 0x00, 0x00, 0x01]))
 
         // Parse Annex-B NAL types and verify SPS (7), PPS (8), and IDR (5) are all present!
-        let idrNALTypes = Self.extractAnnexBNALTypes(from: idr.annexBData)
+        let idrNALTypes = Self.extractAnnexBNALTypes(from: idr.annexBData, isHEVC: false)
         XCTAssertTrue(idrNALTypes.contains(7), "IDR keyframe must contain inline SPS (NAL 7), got \(idrNALTypes)")
         XCTAssertTrue(idrNALTypes.contains(8), "IDR keyframe must contain inline PPS (NAL 8), got \(idrNALTypes)")
         XCTAssertTrue(idrNALTypes.contains(5), "IDR keyframe must contain IDR slice (NAL 5), got \(idrNALTypes)")
 
         // Pack & unpack frameType = 3 (hardwareH264)
-        let packed = ImageIOFrameEncoder.packH264Frame(
+        let packed = ImageIOFrameEncoder.packVideoFrame(
             unit: idr,
             frameId: 1,
             displayW: frame.nativeWidth,
@@ -888,7 +990,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let minMs = deltaTimesMs.min() ?? avgMs
         print(String(
             format: "[Benchmark] VideoToolbox H.264 (%@ hw=%@ %dx%d): idr=%.1fms (%d B), delta avg=%.2fms min=%.2fms (%d B)",
-            idr.codecString,
+            idr.codec.statsCodecName,
             idr.isHardwareAccelerated ? "true" : "false",
             idr.width,
             idr.height,
@@ -1007,7 +1109,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
     @MainActor
     func testLiveClientHelloH264DecoupledCursorAndDirtyRectNegotiation() async throws {
-        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "apple-v1-tok", allowLegacyPlaintextAuth: true)
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "apple-v1-tok")
         try await engine.start()
         defer {
             Task { @MainActor in await engine.stop() }
@@ -1018,9 +1120,7 @@ final class JustRemoteCoreTests: XCTestCase {
         defer { urlSession.invalidateAndCancel() }
 
         // Client A: WebCodecs H.264 + Decoupled 120Hz Cursor + Apple Host Actions
-        let wsA = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?token=apple-v1-tok")!)
-        wsA.maximumMessageSize = 16 * 1024 * 1024
-        wsA.resume()
+        let wsA = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: port, token: "apple-v1-tok")
 
         var sawH264IDR = false
         var sawH264Delta = false
@@ -1201,7 +1301,7 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(idr.annexBData.prefix(4), Data([0x00, 0x00, 0x00, 0x01]))
 
         // HEVC 2-byte NAL header: nalType = (nalu[0] >> 1) & 0x3F -> verify VPS(32), SPS(33), PPS(34), and IDR/CRA(19/20/21)
-        let hevcNALTypes = Self.extractAnnexBHEVCNALTypes(from: idr.annexBData)
+        let hevcNALTypes = Self.extractAnnexBNALTypes(from: idr.annexBData, isHEVC: true)
         XCTAssertTrue(hevcNALTypes.contains(32), "HEVC IDR must include inline VPS (32), got \(hevcNALTypes)")
         XCTAssertTrue(hevcNALTypes.contains(33), "HEVC IDR must include inline SPS (33), got \(hevcNALTypes)")
         XCTAssertTrue(hevcNALTypes.contains(34), "HEVC IDR must include inline PPS (34), got \(hevcNALTypes)")
@@ -1239,7 +1339,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let minMs = deltaTimesMs.min() ?? avgMs
         print(String(
             format: "[Benchmark] VideoToolbox HEVC (%@ hw=%@ %dx%d): idr=%.1fms (%d B), delta avg=%.2fms min=%.2fms (%d B)",
-            idr.codecString,
+            idr.codec.statsCodecName,
             idr.isHardwareAccelerated ? "true" : "false",
             idr.width,
             idr.height,
@@ -1250,6 +1350,103 @@ final class JustRemoteCoreTests: XCTestCase {
             lastDeltaBytes
         ))
         XCTAssertLessThan(avgMs, 25.0, "Hardware HEVC delta encode should stay fast")
+    }
+
+    @MainActor
+    func testOnlyAuthenticatedClientCanTakeOverAndHostCanDisconnectIt() async throws {
+        let token = "mock-takeover"
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: token)
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(engine.port)/ws?v=1.3"))
+
+        func connect(_ pairingToken: String) async throws -> URLSessionWebSocketTask {
+            let ws = session.webSocketTask(with: url)
+            ws.maximumMessageSize = 16 * 1024 * 1024
+            ws.resume()
+            guard case let .string(text) = try await ws.receive() else { throw URLError(.badServerResponse) }
+            let challenge = try JSONDecoder().decode(AuthChallengeMessage.self, from: Data(text.utf8))
+            let client = try E2EESession.beginClientHandshake(challenge: challenge, pairingToken: pairingToken)
+            try await ws.send(.string(String(decoding: try JSONEncoder().encode(client.responseMessage), as: UTF8.self)))
+            guard pairingToken == token else { return ws }
+            guard case let .string(ok) = try await ws.receive() else { throw URLError(.badServerResponse) }
+            try client.verifyServerOk(JSONDecoder().decode(AuthOkMessage.self, from: Data(ok.utf8)))
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline, case let .data(packet) = try await ws.receive() {
+                let (opcode, data) = try client.session.open(envelope: packet)
+                if opcode == .textJSON, let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   json["type"] as? String == "hello" { return ws }
+            }
+            throw URLError(.badServerResponse)
+        }
+
+        func expectClose(_ ws: URLSessionWebSocketTask, code: Int, reason: String) async {
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline, (try? await ws.receive()) != nil {}
+            XCTAssertEqual(ws.closeCode.rawValue, code)
+            XCTAssertEqual(ws.closeReason, Data(reason.utf8))
+        }
+
+        let first = try await connect(token)
+        let firstID = try XCTUnwrap(engine.connectedClients.first?.id)
+        let rejected = try await connect("wrong-token")
+        await expectClose(rejected, code: 4001, reason: "Unauthorized")
+        XCTAssertEqual(engine.connectedClients.map(\.id), [firstID])
+
+        let second = try await connect(token)
+        await expectClose(first, code: 1008, reason: "Replaced by another device")
+        XCTAssertEqual(engine.connectedClients.count, 1)
+        let secondID = try XCTUnwrap(engine.connectedClients.first?.id)
+        XCTAssertNotEqual(secondID, firstID)
+        XCTAssertFalse(engine.disconnectClient(id: firstID))
+        XCTAssertTrue(engine.disconnectClient(id: secondID))
+        await expectClose(second, code: 1008, reason: "Disconnected by host")
+    }
+
+    @MainActor
+    func testWebSocketCloseCodesForAuthTimeoutWrongTokenAndReplay() async throws {
+        let token = "test-close-codes"
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: token, authTimeoutSeconds: 0.5)
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForResource = 5
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:\(engine.port)/ws?v=1.3"))
+
+        for expectedCode in [4008, 4001, 1002] {
+            let ws = session.webSocketTask(with: url)
+            ws.maximumMessageSize = 16 * 1024 * 1024
+            ws.resume()
+            defer { ws.cancel() }
+            guard case let .string(text) = try await ws.receive() else { return XCTFail("Missing challenge") }
+            if expectedCode != 4008 {
+                let challenge = try JSONDecoder().decode(AuthChallengeMessage.self, from: Data(text.utf8))
+                let client = try E2EESession.beginClientHandshake(
+                    challenge: challenge, pairingToken: expectedCode == 4001 ? "wrong" : token
+                )
+                try await ws.send(.string(String(decoding: try JSONEncoder().encode(client.responseMessage), as: UTF8.self)))
+                if expectedCode == 1002 {
+                    guard case let .string(ok) = try await ws.receive() else { return XCTFail("Missing authOk") }
+                    try client.verifyServerOk(JSONDecoder().decode(AuthOkMessage.self, from: Data(ok.utf8)))
+                    let ping = try client.session.seal(opcode: .textJSON, plaintext: Data(#"{"type":"ping","ts":1}"#.utf8))
+                    try await ws.send(.data(ping))
+                    try await ws.send(.data(ping))
+                }
+            }
+            // Drain any queued hello/pong frames before the close.
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                do { _ = try await ws.receive() }
+                catch { break }
+            }
+            XCTAssertEqual(ws.closeCode.rawValue, expectedCode)
+        }
     }
 
     // MARK: - 17. Live Loopback v1.3 Zero-Cert E2EE + Hardware HEVC + Decoupled Ping RTT + Rate Limit
@@ -1263,7 +1460,6 @@ final class JustRemoteCoreTests: XCTestCase {
             mockMode: true,
             tokenOverride: token,
             inputHandler: injector,
-            allowLegacyPlaintextAuth: true,
             rateLimiter: AuthRateLimiter(maxFailures: 3, windowSeconds: 60)
         )
         try await engine.start()
@@ -1364,15 +1560,43 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertLessThan(measuredPingRTTMs, 100.0, "Decoupled crispQueue should keep loopback ping RTT low (got \(measuredPingRTTMs)ms)")
         XCTAssertTrue(injector.recordedActions.contains(.promptInject(text: mixedPrompt, submit: true)), "Mixed CN+EN+newline prompt must arrive intact without truncation")
 
-        // Verify per-IP HTTP rate limiting returns 429 after 3 bad auth attempts
-        let badURL = URL(string: "http://127.0.0.1:\(port)/api/info?token=wrong")!
-        let (_, r1) = try await urlSession.data(from: badURL)
-        let (_, r2) = try await urlSession.data(from: badURL)
-        let (_, r3) = try await urlSession.data(from: badURL)
-        let (_, r4) = try await urlSession.data(from: badURL)
-        XCTAssertEqual((r1 as? HTTPURLResponse)?.statusCode, 401)
-        XCTAssertEqual((r2 as? HTTPURLResponse)?.statusCode, 401)
-        XCTAssertEqual((r3 as? HTTPURLResponse)?.statusCode, 429)
+        // A single subscription keeps the app picker current. Activation must leave capture alone.
+        let target = engine.activeTarget
+        func nextApps() async throws -> [SwitchableApp] {
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline, case let .data(packet) = try await ws.receive() {
+                let (op, data) = try e2ee.open(envelope: packet)
+                guard op == .textJSON, let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      json["type"] as? String == "appsUpdate" else { continue }
+                return try JSONDecoder().decode(AppsUpdateMessage.self, from: data).apps
+            }
+            throw URLError(.timedOut)
+        }
+        try await sendEncryptedJSON(#"{"type":"action","name":"watchApps"}"#)
+        let initial = try await nextApps()
+        XCTAssertEqual(initial.map(\.id), [1002, 1003])
+        try await sendEncryptedJSON(#"{"type":"action","name":"activateApp","params":{"id":"1003"}}"#)
+        let next = try await nextApps()
+        XCTAssertEqual(next.map(\.id), [1001, 1002])
+        XCTAssertNil(next.last?.icon, "Do not resend a cached icon")
+        XCTAssertEqual(engine.activeTarget, target)
+
+        // Verify per-IP v1.3 E2EE auth rate limiting returns 4029 on 3rd bad proof and HTTP 429 on 4th attempt
+        for attempt in 1...3 {
+            let badWS = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(port)/ws?v=1.3")!)
+            badWS.resume()
+            if case let .string(chText) = try await badWS.receive(),
+               let ch = try? JSONDecoder().decode(AuthChallengeMessage.self, from: Data(chText.utf8)),
+               let badHS = try? E2EESession.beginClientHandshake(challenge: ch, pairingToken: "wrong-token"),
+               let badResp = try? JSONEncoder().encode(badHS.responseMessage) {
+                try await badWS.send(.string(String(decoding: badResp, as: UTF8.self)))
+                _ = try? await badWS.receive()
+            }
+            let expectedCode = (attempt == 3) ? 4029 : 4001
+            XCTAssertEqual(badWS.closeCode.rawValue, expectedCode, "Attempt \(attempt) should close with \(expectedCode)")
+            badWS.cancel()
+        }
+        let (_, r4) = try await urlSession.data(from: URL(string: "http://127.0.0.1:\(port)/ws?v=1.3")!)
         XCTAssertEqual((r4 as? HTTPURLResponse)?.statusCode, 429)
     }
 
@@ -1388,34 +1612,34 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(duoLandscape.height, 938)
 
         let tinyClamped = VirtualDisplayManager.clampLogicalSize(width: 320, height: 480)
-        XCTAssertEqual(tinyClamped.width, 640)
-        XCTAssertEqual(tinyClamped.height, 960)
+        XCTAssertEqual(tinyClamped.width, 380)
+        XCTAssertEqual(tinyClamped.height, 570)
 
         let hugeClamped = VirtualDisplayManager.clampLogicalSize(width: 3840, height: 2160)
         XCTAssertEqual(hugeClamped.width, 1920)
         XCTAssertEqual(hugeClamped.height, 1080)
 
-        // Verify all Apple form-factor aspect ratios stay exact & even-aligned inside [640, 1920]:
+        // Verify all Apple form-factor aspect ratios stay exact & even-aligned inside [380, 1920]:
         // iPhone Duo half-fold top half (~2.15:1)
         let duoHalfFold = VirtualDisplayManager.clampLogicalSize(width: 1336, height: 620)
-        XCTAssertEqual(duoHalfFold.height, 640)
+        XCTAssertEqual(duoHalfFold.height, 620)
         XCTAssertEqual(duoHalfFold.width % 2, 0)
         XCTAssertEqual(Double(duoHalfFold.width) / Double(duoHalfFold.height), 1336.0 / 620.0, accuracy: 0.01)
 
-        // iPhone 18 Pro slab landscape (19.5:9) & portrait (9:19.5)
+        // iPhone 18 Pro slab landscape (19.5:9) & portrait (9:19.5) fit 1:1 native logical points inside [380, 1920]
         let slabLandscape = VirtualDisplayManager.clampLogicalSize(width: 874, height: 402)
-        XCTAssertEqual(slabLandscape.height, 640)
+        XCTAssertEqual(slabLandscape.height, 402)
         XCTAssertEqual(Double(slabLandscape.width) / Double(slabLandscape.height), 874.0 / 402.0, accuracy: 0.01)
 
         let slabPortrait = VirtualDisplayManager.clampLogicalSize(width: 402, height: 874)
-        XCTAssertEqual(slabPortrait.width, 640)
+        XCTAssertEqual(slabPortrait.width, 402)
         XCTAssertEqual(Double(slabPortrait.width) / Double(slabPortrait.height), 402.0 / 874.0, accuracy: 0.01)
 
         // Verify CGVirtualDisplay SPI class exists in CoreGraphics on this macOS host
         XCTAssertNotNil(NSClassFromString("CGVirtualDisplay"))
 
         // Live loopback test: enable virtual display, rotate/resize, renegotiate HEVC -> H.264, then disconnect auto-cleanup
-        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "vd-fallback-tok", allowLegacyPlaintextAuth: true)
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "vd-fallback-tok")
         try await engine.start()
         defer {
             Task { @MainActor in await engine.stop() }
@@ -1423,9 +1647,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=vd-fallback-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "vd-fallback-tok")
 
         var sentEnableVD = false
         var sentFallbackH264 = false
@@ -1561,13 +1783,19 @@ final class JustRemoteCoreTests: XCTestCase {
             .passThrough
         )
 
-        // Untagged local physical mouse/keyboard input MUST be suppressed
+        // Local software-synthesized CGEvents (e.g. Typeless Cmd+V, Skydive automation: sourceUnixPID > 0) MUST pass through
         XCTAssertEqual(
-            filter.evaluate(eventType: .leftMouseDown, userData: 0, keyCode: nil, flags: [], now: t0),
+            filter.evaluate(eventType: .keyDown, userData: 0, keyCode: UInt16(kVK_ANSI_V), flags: [.maskCommand], sourceUnixPID: 4321, now: t0),
+            .passThrough
+        )
+
+        // Untagged local physical mouse/keyboard input (sourceUnixPID == 0) MUST be suppressed
+        XCTAssertEqual(
+            filter.evaluate(eventType: .leftMouseDown, userData: 0, keyCode: nil, flags: [], sourceUnixPID: 0, now: t0),
             .suppress
         )
         XCTAssertEqual(
-            filter.evaluate(eventType: .keyDown, userData: 0, keyCode: 0, flags: [], now: t0),
+            filter.evaluate(eventType: .keyDown, userData: 0, keyCode: 0, flags: [], sourceUnixPID: 0, now: t0),
             .suppress
         )
 
@@ -1631,8 +1859,7 @@ final class JustRemoteCoreTests: XCTestCase {
             mockMode: true,
             tokenOverride: "v14-live-tok",
             captureSource: mockProvider,
-            inputHandler: injector,
-            allowLegacyPlaintextAuth: true
+            inputHandler: injector
         )
         try await engine.start()
         defer {
@@ -1643,9 +1870,7 @@ final class JustRemoteCoreTests: XCTestCase {
         defer { urlSession.invalidateAndCancel() }
 
         // Session 1: verify default OFF, toggle setAudio + setPrivacyMode ON, then disconnect
-        let ws1 = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=v14-live-tok")!)
-        ws1.maximumMessageSize = 16 * 1024 * 1024
-        ws1.resume()
+        let ws1 = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "v14-live-tok")
 
         var sentV14Actions = false
         var sawAudioOnAck = false
@@ -1702,9 +1927,7 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertNil(mockProvider.latestFrame(), "Cached frame must be cleared after captureSource.stop()")
 
         // Session 2: reconnect and verify clean fresh hello + live frame
-        let ws2 = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=v14-live-tok")!)
-        ws2.maximumMessageSize = 16 * 1024 * 1024
-        ws2.resume()
+        let ws2 = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "v14-live-tok")
         defer { ws2.cancel(with: .normalClosure, reason: nil) }
 
         var sawFreshHello = false
@@ -1803,8 +2026,7 @@ final class JustRemoteCoreTests: XCTestCase {
             mockMode: true,
             tokenOverride: "zero-blur-tok",
             captureSource: mock,
-            inputHandler: InputInjector(isDryRun: true),
-            allowLegacyPlaintextAuth: true
+            inputHandler: InputInjector(isDryRun: true)
         )
         try await engine.start()
         defer {
@@ -1813,9 +2035,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=zero-blur-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "zero-blur-tok")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sentHello = false
@@ -1916,71 +2136,13 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(actions[2], .keyCombo(keyCode: bangChord.keyCode, modifiers: [.shift]))
         XCTAssertEqual(actions[3], .promptInject(text: "a", submit: true))
         XCTAssertEqual(actions[4], .promptInject(text: "你好", submit: false))
-
-        // 3) Serialized ClipboardPasteCoordinator: back-to-back Chinese burst snapshots ONCE, paces FIFO, and restores cleanly
-        var fakeClipboard = "user-original-clipboard"
-        var fakeChangeCount = 10
-        var snapshotCount = 0
-        var pasteEvents: [(text: String, at: Date)] = []
-        var returnCount = 0
-
-        let coordinator = ClipboardPasteCoordinator<String>(
-            minBurstSpacingMs: 30,
-            submitDelayMs: 20,
-            restoreDelayMs: 90,
-            readChangeCount: { fakeChangeCount },
-            captureSnapshot: {
-                snapshotCount += 1
-                return fakeClipboard
-            },
-            writeString: { text in
-                fakeClipboard = text
-                fakeChangeCount += 1
-                return fakeChangeCount
-            },
-            restoreSnapshot: { saved in
-                fakeClipboard = saved
-                fakeChangeCount += 1
-            },
-            performPaste: {
-                pasteEvents.append((fakeClipboard, Date()))
-            },
-            performReturn: {
-                returnCount += 1
-            }
-        )
-
-        coordinator.enqueue(text: "你好", submit: false)
-        coordinator.enqueue(text: "世界", submit: true)
-
-        // Wait for burst + restore window
-        try await Task.sleep(nanoseconds: 250_000_000)
-
-        XCTAssertEqual(snapshotCount, 1, "Back-to-back burst MUST snapshot user clipboard exactly ONCE")
-        XCTAssertEqual(pasteEvents.map(\.text), ["你好", "世界"], "Bursted pastes must deliver in exact FIFO order without overwriting #1")
-        XCTAssertGreaterThanOrEqual(
-            pasteEvents[1].at.timeIntervalSince(pasteEvents[0].at),
-            0.025,
-            "Back-to-back pastes must pace >= 25ms so focused Mac apps finish reading Cmd+V #1"
-        )
-        XCTAssertEqual(returnCount, 1)
-        XCTAssertEqual(fakeClipboard, "user-original-clipboard", "User clipboard must be restored after idle window")
-
-        // 4) External Mac copy during restore window MUST NOT be clobbered!
-        coordinator.enqueue(text: "测试不覆盖", submit: false)
-        try await Task.sleep(nanoseconds: 20_000_000)
-        // Simulate user pressing Cmd+C locally on Mac before 90ms restore fires
-        fakeClipboard = "user-fresh-local-copy"
-        fakeChangeCount += 1
-        try await Task.sleep(nanoseconds: 140_000_000)
-        XCTAssertEqual(fakeClipboard, "user-fresh-local-copy", "Restore timer must respect changeCount and never clobber fresh Mac copy")
     }
 
     // MARK: - 24. Real-Time `privacyState` Remote & Mac Local-Override Alert Broadcast
 
     @MainActor
     func testPrivacyStateRemoteAndLocalOverrideBroadcast() async throws {
-        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "priv-sync-tok", allowLegacyPlaintextAuth: true)
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "priv-sync-tok")
         try await engine.start()
         defer {
             Task { @MainActor in await engine.stop() }
@@ -1988,9 +2150,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=priv-sync-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "priv-sync-tok")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sentEnablePrivacy = false
@@ -2052,54 +2212,18 @@ final class JustRemoteCoreTests: XCTestCase {
         }
         XCTAssertTrue(sawMenuBarLocalOverride, "Host MenuBar disable must broadcast privacyState {enabled:false, reason:\"localOverride\"}")
 
-        // Verify localized OLED Privacy Curtain resolution & offscreen vector rendering (ZH + EN)
+        // Verify localized OLED Privacy Curtain resolution (ZH + EN)
         XCTAssertTrue(PrivacyCurtainController.resolvedIsChinese(storedLanguage: "zh-Hans", preferredLanguages: ["en-US"]))
         XCTAssertFalse(PrivacyCurtainController.resolvedIsChinese(storedLanguage: "en", preferredLanguages: ["zh-Hans-CN"]))
         XCTAssertTrue(PrivacyCurtainController.resolvedIsChinese(storedLanguage: "system", preferredLanguages: ["zh-Hans-CN"]))
         XCTAssertFalse(PrivacyCurtainController.resolvedIsChinese(storedLanguage: "system", preferredLanguages: ["en-US"]))
-
-        let zhPNG = try XCTUnwrap(PrivacyCurtainController.renderPreviewPNG(size: CGSize(width: 640, height: 400), isChinese: true))
-        let enPNG = try XCTUnwrap(PrivacyCurtainController.renderPreviewPNG(size: CGSize(width: 640, height: 400), isChinese: false))
-        XCTAssertEqual(zhPNG.prefix(8), Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
-        XCTAssertEqual(enPNG.prefix(8), Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
     }
 
-    // MARK: - 25. Universal-Clipboard Auto-Sync (Concealed Filter, Anti-Echo) & Direct `clipboardSet(paste: true)`
+    // MARK: - 25. Direct `clipboardSet(paste: true)` & No Unsolicited Mac -> iPhone Sync
 
     @MainActor
     func testUniversalClipboardAutoSyncConcealedFilterAntiEchoAndDirectPaste() async throws {
-        // 1) Pure ClipboardSyncEvaluator safety checks
-        var evaluator = ClipboardSyncEvaluator()
-        evaluator.seed(changeCount: 100)
-
-        // Same changeCount -> nil (O(1) fast path)
-        XCTAssertNil(evaluator.evaluate(changeCount: 100, isInternalWrite: false, types: ["public.utf8-plain-text"], text: "old"))
-
-        // Internal JustRemote write -> nil (anti-echo!)
-        XCTAssertNil(evaluator.evaluate(changeCount: 101, isInternalWrite: true, types: ["public.utf8-plain-text"], text: "from-iphone"))
-
-        // Password managers (1Password / Apple Passwords / Bitwarden) -> nil!
-        for secretType in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType"] {
-            XCTAssertNil(
-                evaluator.evaluate(changeCount: 102 + secretType.count, isInternalWrite: false, types: [secretType, "public.utf8-plain-text"], text: "s3cr3t!"),
-                "Must NEVER sync pasteboard item containing \(secretType)"
-            )
-        }
-
-        // Oversized (>256 KB) or empty text -> nil
-        XCTAssertNil(evaluator.evaluate(changeCount: 200, isInternalWrite: false, types: ["public.utf8-plain-text"], text: ""))
-        XCTAssertNil(evaluator.evaluate(changeCount: 201, isInternalWrite: false, types: ["public.utf8-plain-text"], text: String(repeating: "a", count: 262_145)))
-
-        // Valid new Mac copy -> emits once, then suppresses identical consecutive text
-        XCTAssertEqual(
-            evaluator.evaluate(changeCount: 202, isInternalWrite: false, types: ["public.utf8-plain-text"], text: "https://apple.com"),
-            "https://apple.com"
-        )
-        XCTAssertNil(
-            evaluator.evaluate(changeCount: 203, isInternalWrite: false, types: ["public.utf8-plain-text"], text: "https://apple.com")
-        )
-
-        // 2) Control message parsing for `clipboardSet` (`paste: true` and default `paste: false`)
+        // 1) Control message parsing for `clipboardSet` (`paste: true` and default `paste: false`)
         XCTAssertEqual(
             ClientControlMessage.parse(jsonText: #"{"type":"clipboardSet","text":"hello","paste":true}"#),
             .clipboardSet(text: "hello", paste: true)
@@ -2109,9 +2233,9 @@ final class JustRemoteCoreTests: XCTestCase {
             .clipboardSet(text: "plain", paste: false)
         )
 
-        // 3) Live loopback WebSocket test: `clipboardSet(paste: true)` + silent Mac -> iPhone `clipboardSync` broadcast
+        // 3) Live loopback WebSocket test: explicit `clipboardSet(paste: true)` without unsolicited Mac -> iPhone clipboardSync push
         let injector = InputInjector(isDryRun: true)
-        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "uclip-tok", inputHandler: injector, allowLegacyPlaintextAuth: true)
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "uclip-tok", inputHandler: injector)
         try await engine.start()
         defer {
             Task { @MainActor in await engine.stop() }
@@ -2119,15 +2243,12 @@ final class JustRemoteCoreTests: XCTestCase {
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=uclip-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "uclip-tok")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sentPaste = false
         var sawClipboardAck = false
-        var triggeredMacCopy = false
-        var sawMacClipboardSync = false
+        var sawUnsolicitedClipboardSync = false
 
         let deadline = Date().addingTimeInterval(5.0)
         while Date() < deadline {
@@ -2140,38 +2261,18 @@ final class JustRemoteCoreTests: XCTestCase {
                     try await ws.send(.string(#"{"type":"clipboardSet","text":"从iPhone直接粘贴到Mac","paste":true}"#))
                 } else if type == "clipboardAck" && (obj["ok"] as? Bool) == true {
                     sawClipboardAck = true
-                    if !triggeredMacCopy {
-                        triggeredMacCopy = true
-                        // Concealed item must be silently skipped
-                        engine.processClipboardSnapshotForTesting(
-                            changeCount: 500,
-                            types: ["org.nspasteboard.ConcealedType", "public.utf8-plain-text"],
-                            text: "top-secret-password"
-                        )
-                        // Normal Mac Cmd+C must broadcast immediately!
-                        engine.processClipboardSnapshotForTesting(
-                            changeCount: 501,
-                            types: ["public.utf8-plain-text"],
-                            text: "Mac复制的段落"
-                        )
-                    }
                 } else if type == "clipboardSync" {
-                    let syncedText = obj["text"] as? String
-                    XCTAssertNotEqual(syncedText, "top-secret-password", "Concealed password must never reach iPhone!")
-                    if syncedText == "Mac复制的段落" {
-                        sawMacClipboardSync = true
-                    }
+                    sawUnsolicitedClipboardSync = true
                 }
             }
-            if sawClipboardAck && sawMacClipboardSync {
+            if sawClipboardAck {
                 break
             }
         }
 
         XCTAssertTrue(sawClipboardAck, "Expected clipboardAck for clipboardSet(paste: true)")
-        XCTAssertTrue(sawMacClipboardSync, "Expected silent Mac -> iPhone clipboardSync broadcast")
-        let stored = await injector.readClipboard()
-        XCTAssertEqual(stored, "从iPhone直接粘贴到Mac")
+        XCTAssertFalse(sawUnsolicitedClipboardSync, "Host must never push unsolicited clipboardSync text to iPhone")
+        XCTAssertEqual(injector.mockClipboard, "从iPhone直接粘贴到Mac")
         let vKey = try XCTUnwrap(KeyCodeMapper.virtualKeyCode(for: "KeyV"))
         XCTAssertTrue(
             injector.recordedActions.contains(.keyCombo(keyCode: vKey, modifiers: [.command])),
@@ -2189,8 +2290,7 @@ final class JustRemoteCoreTests: XCTestCase {
             mockMode: true,
             tokenOverride: "pip-mode-tok",
             captureSource: mock,
-            inputHandler: InputInjector(isDryRun: true),
-            allowLegacyPlaintextAuth: true
+            inputHandler: InputInjector(isDryRun: true)
         )
         try await engine.start()
         defer {
@@ -2199,9 +2299,7 @@ final class JustRemoteCoreTests: XCTestCase {
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=pip-mode-tok")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "pip-mode-tok")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sentHello = false
@@ -2362,22 +2460,25 @@ final class JustRemoteCoreTests: XCTestCase {
     // MARK: - 29. Masterpiece Video Profiles (LAN / Tailscale Direct / DERP), Live Bitrate Reconfig & Zero-Copy WS Header
 
     func testMasterpieceVideoProfilesLiveBitrateUpdateAndZeroCopyHeader() async throws {
-        // 1) Smart LAN vs Tailscale Direct vs Tailscale DERP encoding profiles
-        let lanAuto = RemoteEngine.videoEncodingProfile(quality: .auto, isTailscale: false, tailscaleRelay: "unavailable")
-        XCTAssertEqual(lanAuto.maxLongEdge, 2880)
-        XCTAssertEqual(lanAuto.bitrateBps, 16_000_000)
+        // 1) Transport-agnostic cold-start defaults (LAN & Tailscale Direct start at 24 Mbps; DERP at 6 Mbps)
+        let lanAuto = AdaptiveLinkController(isTailscale: false, tailscaleRelay: "unavailable").encodingProfile(quality: .auto)
+        XCTAssertEqual(lanAuto.videoMaxLongEdge, 3840)
+        XCTAssertEqual(lanAuto.bitrateBps, 24_000_000)
 
-        let tsDirectAuto = RemoteEngine.videoEncodingProfile(quality: .auto, isTailscale: true, tailscaleRelay: "direct")
-        XCTAssertEqual(tsDirectAuto.maxLongEdge, 1920)
-        XCTAssertEqual(tsDirectAuto.bitrateBps, 8_000_000)
+        let tsDirect = AdaptiveLinkController(isTailscale: true, tailscaleRelay: "direct")
+        let tsDirectAuto = tsDirect.encodingProfile(quality: .auto)
+        XCTAssertEqual(tsDirectAuto.videoMaxLongEdge, 2880)
+        XCTAssertEqual(tsDirectAuto.bitrateBps, 24_000_000)
+        XCTAssertEqual(tsDirectAuto.crispMaxLongEdge, 3840)
+        XCTAssertEqual(tsDirectAuto.crispPNGBudget, 4_500_000)
 
-        let tsDirectCrisp = RemoteEngine.videoEncodingProfile(quality: .crisp, isTailscale: true, tailscaleRelay: "direct")
-        XCTAssertEqual(tsDirectCrisp.maxLongEdge, 1920)
-        XCTAssertEqual(tsDirectCrisp.bitrateBps, 10_000_000)
+        let tsDirectCrisp = tsDirect.encodingProfile(quality: .crisp)
+        XCTAssertEqual(tsDirectCrisp.videoMaxLongEdge, 2880)
+        XCTAssertEqual(tsDirectCrisp.bitrateBps, 27_600_000)
 
-        let tsDerpAuto = RemoteEngine.videoEncodingProfile(quality: .auto, isTailscale: true, tailscaleRelay: "derp")
-        XCTAssertEqual(tsDerpAuto.maxLongEdge, 1440)
-        XCTAssertEqual(tsDerpAuto.bitrateBps, 2_500_000)
+        let tsDerpAuto = AdaptiveLinkController(isTailscale: true, tailscaleRelay: "derp").encodingProfile(quality: .auto)
+        XCTAssertEqual(tsDerpAuto.videoMaxLongEdge, 1440)
+        XCTAssertEqual(tsDerpAuto.bitrateBps, 6_000_000)
 
         // 2) Live bitrate/quality update on HardwareVideoEncoder MUST NOT tear down VTCompressionSession
         let mock = MockCaptureProvider()
@@ -2396,8 +2497,14 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(encoder.sessionCreationCount, 1, "Bitrate/quality change must apply live via VTSessionSetProperty without session teardown!")
         XCTAssertFalse(u2.isKeyframe, "Live bitrate update must not force an unnecessary IDR spike")
 
+        encoder.requestKeyframe()
+        let recovery = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc, maxLongEdge: 1440, bitrateBps: 8_000_000, quality: 0.78))
+        XCTAssertTrue(recovery.isKeyframe)
+        XCTAssertEqual(encoder.sessionCreationCount, 1)
+
         // Changing geometry (`maxLongEdge`) DOES cleanly recreate the session
-        _ = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc, maxLongEdge: 1024, bitrateBps: 8_000_000, quality: 0.78, forceKeyframe: false))
+        let resized = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc, maxLongEdge: 1024, bitrateBps: 8_000_000, quality: 0.78))
+        XCTAssertTrue(resized.isKeyframe)
         XCTAssertEqual(encoder.sessionCreationCount, 2)
 
         // 3) Zero-copy WebSocketCodec.encodeHeader + payload matches WebSocketCodec.encode byte-for-byte
@@ -2425,12 +2532,11 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(landscape1440.width, portrait1440.height)
         XCTAssertEqual(landscape1440.height, portrait1440.width)
 
-        // 2) LAN video & crisp profiles allow full 2880px long-edge (1:1 native 2× Retina in BOTH orientations!)
-        let lanVideo = RemoteEngine.videoEncodingProfile(quality: .auto, isTailscale: false, tailscaleRelay: "unavailable")
-        let lanCrisp = RemoteEngine.crispEncodingProfile(isTailscale: false, tailscaleRelay: "unavailable")
-        XCTAssertEqual(lanVideo.maxLongEdge, 2880)
-        XCTAssertEqual(lanCrisp.maxLongEdge, 2880)
-        XCTAssertGreaterThanOrEqual(lanCrisp.pngByteBudget, 2_000_000)
+        // 2) LAN video & crisp profiles allow full 3840px long-edge (1:1 native 2× Retina in BOTH orientations!)
+        let lanProfile = AdaptiveLinkController(hint: .lan).encodingProfile(quality: .auto)
+        XCTAssertEqual(lanProfile.videoMaxLongEdge, 3840)
+        XCTAssertEqual(lanProfile.crispMaxLongEdge, 3840)
+        XCTAssertEqual(lanProfile.crispPNGBudget, 4_500_000)
 
         // 3) Mock 2× Retina Portrait (940×1336 -> 1880×2672px) vs Landscape (1336×940 -> 2672×1880px):
         //    Verify HardwareVideoEncoder AND ImageIOFrameEncoder emit EXACT symmetric 2× Retina pixel counts!
@@ -2446,17 +2552,17 @@ final class JustRemoteCoreTests: XCTestCase {
         let landVideo = try XCTUnwrap(vtEncoder.encode(
             pixelBuffer: landPB,
             preferredCodec: .hevc,
-            maxLongEdge: lanVideo.maxLongEdge,
-            bitrateBps: lanVideo.bitrateBps,
-            quality: lanVideo.quality,
+            maxLongEdge: lanProfile.videoMaxLongEdge,
+            bitrateBps: lanProfile.bitrateBps,
+            quality: lanProfile.videoQuality,
             forceKeyframe: true
         ))
         let landCrispData = try XCTUnwrap(frameEncoder.encodeViewportCrisp(
             frame: landFrame,
             frameId: 1,
             viewport: .full,
-            maxLongEdge: lanCrisp.maxLongEdge,
-            pngByteBudget: lanCrisp.pngByteBudget,
+            maxLongEdge: lanProfile.crispMaxLongEdge,
+            pngByteBudget: lanProfile.crispPNGBudget,
             forced: true
         ))
         let landCrisp = try FrameCodec.unpack(landCrispData)
@@ -2468,17 +2574,17 @@ final class JustRemoteCoreTests: XCTestCase {
         let portVideo = try XCTUnwrap(vtEncoder.encode(
             pixelBuffer: portPB,
             preferredCodec: .hevc,
-            maxLongEdge: lanVideo.maxLongEdge,
-            bitrateBps: lanVideo.bitrateBps,
-            quality: lanVideo.quality,
+            maxLongEdge: lanProfile.videoMaxLongEdge,
+            bitrateBps: lanProfile.bitrateBps,
+            quality: lanProfile.videoQuality,
             forceKeyframe: true
         ))
         let portCrispData = try XCTUnwrap(frameEncoder.encodeViewportCrisp(
             frame: portFrame,
             frameId: 2,
             viewport: .full,
-            maxLongEdge: lanCrisp.maxLongEdge,
-            pngByteBudget: lanCrisp.pngByteBudget,
+            maxLongEdge: lanProfile.crispMaxLongEdge,
+            pngByteBudget: lanProfile.crispPNGBudget,
             forced: true
         ))
         let portCrisp = try FrameCodec.unpack(portCrispData)
@@ -2562,27 +2668,123 @@ final class JustRemoteCoreTests: XCTestCase {
 
     // MARK: - 32. Real-Time AIMD Adaptive Bitrate & Clarity Controller (Fast DERP Ramp-Up, Congested LAN Backoff, Hysteresis)
 
+    func testVideoRateRespondsToDemandAndDelivery() {
+        var link = AdaptiveLinkController(hint: .tailscaleDirect)
+        for rate in [0, 500_000, 0, 0] {
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: 15, elapsedSeconds: 3, deliveredVideoBps: rate)
+        }
+        XCTAssertEqual(link.bitrateBps, 24_000_000, "Idle or light content is not a bandwidth probe")
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 250, elapsedSeconds: 2, deliveredVideoBps: 20_000_000)
+        XCTAssertEqual(link.bitrateBps, 18_000_000)
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 250, elapsedSeconds: 2)
+        XCTAssertEqual(link.bitrateBps, 18_000_000, "Stale RTT must not cause repeated reductions")
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 20, elapsedSeconds: 2,
+                    deliveredVideoBps: 14_000_000, deliveryLimited: true)
+        XCTAssertEqual(link.bitrateBps, 14_000_000)
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 20, elapsedSeconds: 2, deliveredVideoBps: 14_000_000)
+        XCTAssertGreaterThan(link.bitrateBps, 14_000_000)
+
+        // A fast, high-latency path can fill the ACK window while meeting its target.
+        for _ in 0..<10 {
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: 200, elapsedSeconds: 2,
+                        deliveredVideoBps: link.bitrateBps, deliveryLimited: true)
+        }
+        XCTAssertGreaterThan(link.bitrateBps, 24_000_000)
+    }
+
+    func testGrowingDelayPausesProbesUntilDeliveryStabilizes() {
+        var link = AdaptiveLinkController(hint: .tailscaleDirect)
+        func sample(_ rtt: Double) {
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: rtt, elapsedSeconds: 1.8,
+                        deliveredVideoBps: 18_000_000, deliveryLimited: true)
+        }
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 10, elapsedSeconds: 1.8,
+                    deliveredVideoBps: 18_000_000)
+        for rtt in [300.0, 350, 400, 450, 500] {
+            sample(rtt)
+            XCTAssertEqual(link.bitrateBps, 18_000_000)
+        }
+        sample(500)
+        sample(500)
+        XCTAssertGreaterThan(link.bitrateBps, 18_000_000)
+    }
+
+    func testFullVideoQueueSkipsBeforeEncodingAndBacksOffOnceWithoutACKs() throws {
+        let (conn, session, tracker) = Self.makeDummyTracker()
+        defer { conn.cancel() }
+        let initial = tracker.currentBitrateBps
+        // An unstarted connection holds the first write and parks the next video packet.
+        XCTAssertTrue(session.sendBinary(Data([1]), priority: .video))
+        XCTAssertFalse(session.hasPendingVideo)
+        XCTAssertTrue(session.sendBinary(Data([2]), priority: .video))
+        let now = Date()
+        for interval in 1...4 {
+            XCTAssertNil(tracker.reserveDynamicFrameWithSkipped(dirtyRects: []))
+            let stats = tracker.sampleStats(now: now.addingTimeInterval(Double(interval)))
+            XCTAssertEqual(stats.droppedFrames, 0)
+            XCTAssertEqual(tracker.currentBitrateBps, initial * 3 / 4)
+        }
+        XCTAssertEqual(tracker.inFlightDynamicCount, 0)
+        XCTAssertTrue(tracker.takeVideoFrameOptions().paced)
+    }
+
+    func testSmoothLowerResolutionCanRecoverButCannotProbePastPriorBudget() {
+        var link = AdaptiveLinkController(hint: .tailscaleDirect)
+        for _ in 0..<8 { link.update(droppedFrames: 1, queueSaturated: false, rttMs: 50, elapsedSeconds: 2) }
+        XCTAssertEqual(link.resolutionTier, .compact)
+        for _ in 0..<9 {
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: 50, elapsedSeconds: 2,
+                        deliveredVideoBps: 1_500_000, smoothDelivery: true)
+        }
+        XCTAssertEqual(link.bitrateBps, 24_000_000)
+        XCTAssertEqual(link.resolutionTier, .ultra)
+    }
+
+    func testRateRecoveryAfterSustainedCongestion() {
+        for highRTT in [false, true] {
+            let rtt = highRTT ? 200.0 : 25.0
+            var link = AdaptiveLinkController(hint: .lan)
+            let initial = link.bitrateBps
+            for _ in 0..<8 {
+                link.update(droppedFrames: 1, queueSaturated: true, rttMs: rtt, elapsedSeconds: 1.8)
+            }
+            let reduced = link.bitrateBps
+            XCTAssertLessThan(reduced, initial / 9)
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: rtt, elapsedSeconds: 1.8)
+            XCTAssertEqual(link.bitrateBps, reduced, "Idle video should not trigger recovery")
+            for _ in 0..<7 {
+                link.update(droppedFrames: 0, queueSaturated: false, rttMs: rtt, elapsedSeconds: 1.8,
+                            deliveredVideoBps: link.bitrateBps, deliveryLimited: highRTT)
+            }
+            XCTAssertEqual(link.bitrateBps, initial)
+            link.update(droppedFrames: 0, queueSaturated: false, rttMs: rtt, elapsedSeconds: 2,
+                        deliveredVideoBps: initial)
+            XCTAssertGreaterThan(link.bitrateBps, initial, "The previous target is not a ceiling")
+        }
+    }
+
     func testAdaptiveLinkControllerFastDERPRampUpCongestedLANBackoffAndHysteresis() async throws {
-        // 1) Fast DERP link (25ms RTT, 0 drops) starts at 4 Mbps / compact, ramps up smoothly up to 14 Mbps,
-        //    and unlocks full 2200px -> 2880px Retina clarity!
+        // A fast relay can exceed the previous route-specific ceilings.
         var derp = AdaptiveLinkController(isTailscale: true, tailscaleRelay: "derp")
-        XCTAssertEqual(derp.bitrateBps, 4_000_000)
+        XCTAssertEqual(derp.bitrateBps, 6_000_000)
         XCTAssertEqual(derp.resolutionTier, .compact)
 
         for _ in 0..<14 {
-            derp.update(droppedFrames: 0, queueSaturated: false, rttMs: 25.0, elapsedSeconds: 2.0)
+            derp.update(droppedFrames: 0, queueSaturated: false, rttMs: 25.0, elapsedSeconds: 2.0, deliveredVideoBps: derp.bitrateBps)
         }
-        XCTAssertEqual(derp.bitrateBps, 14_000_000, "Fast DERP link must ramp all the way up to 14 Mbps ceiling")
-        XCTAssertEqual(derp.resolutionTier, .ultra, "Fast 25ms DERP link must unlock full 2880px Retina clarity!")
+        XCTAssertGreaterThan(derp.bitrateBps, 24_000_000)
+        XCTAssertLessThanOrEqual(derp.bitrateBps, AdaptiveLinkController.maxBitrateBps)
+        XCTAssertEqual(derp.resolutionTier, .native, "Fast 25ms DERP link must unlock full 3840px native Retina clarity!")
         let fastDERPProfile = derp.encodingProfile(quality: .auto)
-        XCTAssertEqual(fastDERPProfile.videoMaxLongEdge, 2880)
-        XCTAssertEqual(fastDERPProfile.crispMaxLongEdge, 2880)
-        XCTAssertEqual(fastDERPProfile.crispPNGBudget, 2_400_000)
+        XCTAssertEqual(fastDERPProfile.videoMaxLongEdge, 3840)
+        XCTAssertEqual(fastDERPProfile.crispMaxLongEdge, 3840)
+        XCTAssertGreaterThanOrEqual(fastDERPProfile.crispPNGBudget, 4_500_000)
+        XCTAssertEqual(fastDERPProfile.crispJPEGQuality, 0.96, accuracy: 0.001)
 
         // 2) Congested LAN backs off multiplicatively (0.75×) without tearing down VTCompressionSession
         var lan = AdaptiveLinkController(isTailscale: false, tailscaleRelay: "unavailable")
-        XCTAssertEqual(lan.bitrateBps, 16_000_000)
-        XCTAssertEqual(lan.resolutionTier, .ultra)
+        XCTAssertEqual(lan.bitrateBps, 24_000_000)
+        XCTAssertEqual(lan.resolutionTier, .native)
 
         let mock = MockCaptureProvider()
         _ = try await mock.start(target: ActiveTarget(type: .display, id: 1))
@@ -2593,13 +2795,17 @@ final class JustRemoteCoreTests: XCTestCase {
         let encoder = HardwareVideoEncoder()
         defer { encoder.reset() }
         let p0 = lan.encodingProfile(quality: .auto)
+        XCTAssertEqual(p0.videoMaxLongEdge, 3840)
+        XCTAssertEqual(p0.videoQuality, 0.87, accuracy: 0.005)
+        XCTAssertEqual(p0.crispPNGBudget, 4_500_000)
+        XCTAssertEqual(p0.microPatchMaxBytes, 500_000)
         _ = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc, maxLongEdge: p0.videoMaxLongEdge, bitrateBps: p0.bitrateBps, quality: p0.videoQuality, forceKeyframe: true))
         XCTAssertEqual(encoder.sessionCreationCount, 1)
 
-        // Single congestion tick (dropped frames) -> bitrate drops 16M -> 12M, resolution tier stays stable (hysteresis!)
+        // Single congestion tick (dropped frames) -> bitrate drops 24M -> 18M, resolution tier stays stable (hysteresis!)
         lan.update(droppedFrames: 2, queueSaturated: true, rttMs: 18.0, elapsedSeconds: 1.8)
-        XCTAssertEqual(lan.bitrateBps, 12_000_000)
-        XCTAssertEqual(lan.resolutionTier, .ultra)
+        XCTAssertEqual(lan.bitrateBps, 18_000_000)
+        XCTAssertEqual(lan.resolutionTier, .native)
 
         // Live bitrate update on HardwareVideoEncoder MUST reuse session (zero teardown!)
         let p1 = lan.encodingProfile(quality: .auto)
@@ -2608,21 +2814,120 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertFalse(u1.isKeyframe)
 
         // 3) Hysteresis prevents resolution-tier thrashing on brief 1-2s congestion blips
-        lan.update(droppedFrames: 1, queueSaturated: false, rttMs: 18.0, elapsedSeconds: 1.8) // 12M -> 9M (wants .high, 1.8s < 4.0s)
-        XCTAssertEqual(lan.bitrateBps, 9_000_000)
-        XCTAssertEqual(lan.resolutionTier, .ultra, "1.8s blip below 10 Mbps must NOT thrash resolution tier yet!")
+        lan.update(droppedFrames: 1, queueSaturated: false, rttMs: 18.0, elapsedSeconds: 1.8) // 18M -> 13.5M (wants .ultra, 3.6s < 4.0s)
+        XCTAssertEqual(lan.bitrateBps, 13_500_000)
+        XCTAssertEqual(lan.resolutionTier, .native, "Brief blip below 20 Mbps must NOT thrash resolution tier yet!")
 
-        // Link recovers quickly -> stays .ultra cleanly
-        lan.update(droppedFrames: 0, queueSaturated: false, rttMs: 12.0, elapsedSeconds: 2.0) // 9M -> 10.35M
-        XCTAssertGreaterThanOrEqual(lan.bitrateBps, 10_000_000)
-        XCTAssertEqual(lan.resolutionTier, .ultra)
+        // Link recovers quickly -> stays .native cleanly
+        lan.update(droppedFrames: 0, queueSaturated: false, rttMs: 12.0, elapsedSeconds: 2.0, deliveredVideoBps: lan.bitrateBps)
+        XCTAssertGreaterThanOrEqual(lan.bitrateBps, 20_000_000)
+        XCTAssertEqual(lan.resolutionTier, .native)
 
         // Sustained severe congestion (>= 4.0s below 5 Mbps) DOES step resolution down cleanly to protect 60fps
-        for _ in 0..<8 {
+        for _ in 0..<10 {
             lan.update(droppedFrames: 3, queueSaturated: true, rttMs: 220.0, elapsedSeconds: 1.5)
         }
-        XCTAssertEqual(lan.bitrateBps, 4_000_000, "LAN congestion must clamp cleanly at 4 Mbps floor")
+        XCTAssertLessThan(lan.bitrateBps, 2_000_000)
         XCTAssertEqual(lan.resolutionTier, .compact, "Sustained >= 4s congestion must step down to compact 1440px/1600px tier")
+        let compactProfile = lan.encodingProfile(quality: .auto)
+        XCTAssertEqual(compactProfile.videoMaxLongEdge, 1440)
+        XCTAssertEqual(compactProfile.crispMaxLongEdge, 1600)
+        XCTAssertTrue((120_000...250_000).contains(compactProfile.crispPNGBudget))
+        XCTAssertEqual(compactProfile.crispJPEGQuality, 0.86, accuracy: 0.001)
+    }
+
+    func testRateDrivenQualityScalingBitrateCeilingAndOLEDVideoCap() {
+        // 1) Continuous rate-derived profile (zero transport/tier cliffs) + 60 Mbps ceiling.
+        var lan = AdaptiveLinkController(hint: .lan)
+        XCTAssertEqual(lan.bitrateBps, 24_000_000)
+        XCTAssertEqual(lan.resolutionTier, .native)
+
+        let p24 = lan.encodingProfile(quality: .auto)
+        let p24Crisp = lan.encodingProfile(quality: .crisp)
+        XCTAssertEqual(p24.videoQuality, 0.87, accuracy: 0.005)
+        XCTAssertGreaterThan(p24Crisp.videoQuality, p24.videoQuality)
+        XCTAssertLessThanOrEqual(p24Crisp.videoQuality, 0.97)
+        XCTAssertEqual(p24.crispPNGBudget, 4_500_000)
+        XCTAssertEqual(p24.microPatchMaxBytes, 500_000)
+        XCTAssertEqual(p24.crispMaxLongEdge, 3840)
+
+        // 65% utilization triggers +20% probe (no deadlock below 80%).
+        lan.update(droppedFrames: 0, queueSaturated: false, rttMs: 8.0, elapsedSeconds: 2.0, deliveredVideoBps: 15_600_000)
+        XCTAssertEqual(lan.bitrateBps, 28_800_000)
+
+        // Repeated healthy probes cap cleanly at 60 Mbps ceiling.
+        for _ in 0..<12 {
+            lan.update(droppedFrames: 0, queueSaturated: false, rttMs: 8.0, elapsedSeconds: 2.0, deliveredVideoBps: lan.bitrateBps)
+        }
+        XCTAssertEqual(lan.bitrateBps, AdaptiveLinkController.maxBitrateBps)
+        let pMax = lan.encodingProfile(quality: .auto)
+        XCTAssertEqual(pMax.videoQuality, 0.96, accuracy: 0.001)
+        XCTAssertEqual(pMax.crispPNGBudget, 8_000_000)
+        XCTAssertEqual(pMax.microPatchMaxBytes, 600_000)
+
+        // 1b) Crisp-tile ACK throughput discovery on static reading screens (no video traffic required!).
+        let (conn, _, derpTracker) = Self.makeDummyTracker(remoteIP: "100.64.0.1", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { conn.cancel() }
+        XCTAssertEqual(derpTracker.currentBitrateBps, 6_000_000)
+        let t0 = Date()
+        // 1.0 MB crisp tile ACKed in 120ms (~66.7 Mbps real throughput) -> ramps 6M -> 33M immediately!
+        derpTracker.registerCrispInFlight(frameId: 101, bytes: 1_000_000, now: t0)
+        _ = derpTracker.handleAck(frameId: 101, now: t0.addingTimeInterval(0.12))
+        XCTAssertGreaterThan(derpTracker.currentBitrateBps, 25_000_000, "Fast crisp-tile ACK must lift cold-start DERP bitrate immediately")
+        XCTAssertGreaterThanOrEqual(derpTracker.currentEncodingProfile().crispPNGBudget, 4_500_000)
+
+        // Small RTT-dominated tile (100 KB in 55ms) must NOT falsely back off a fast link.
+        let beforeSmall = derpTracker.currentBitrateBps
+        derpTracker.registerCrispInFlight(frameId: 102, bytes: 100_000, now: t0)
+        _ = derpTracker.handleAck(frameId: 102, now: t0.addingTimeInterval(0.055))
+        XCTAssertEqual(derpTracker.currentBitrateBps, beforeSmall)
+
+        // Genuinely bandwidth-limited slow crisp tile (500 KB taking 1.4s = 2.86 Mbps) backs off cleanly.
+        derpTracker.registerCrispInFlight(frameId: 103, bytes: 500_000, now: t0)
+        _ = derpTracker.handleAck(frameId: 103, now: t0.addingTimeInterval(1.4))
+        XCTAssertLessThan(derpTracker.currentBitrateBps, beforeSmall)
+
+        // 1c) Continuous RTT-driven crisp settle delay & transport-agnostic file chunk pacing (zero transport cliffs).
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: true, rttMs: 80, quality: .auto), 60)
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 5, quality: .auto), 66)
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 39, quality: .auto), 107)
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 80, quality: .auto), 156)
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 39, quality: .crisp), 87)
+        XCTAssertEqual(RemoteEngine.fileFetchChunkPacingNs(rttMs: 10, queueSaturated: false), 2_000_000)
+        XCTAssertEqual(RemoteEngine.fileFetchChunkPacingNs(rttMs: 100, queueSaturated: false), 12_000_000)
+        XCTAssertEqual(RemoteEngine.fileFetchChunkPacingNs(rttMs: 10, queueSaturated: true), 15_000_000)
+
+        // 2) Client-OLED-aware video cap: 1:1 pass-through within 1.35× OLED, smart cap above 1.35×, full tier when zoomed.
+        let nativeProfile = AdaptiveLinkController(hint: .lan).encodingProfile(quality: .auto)
+        let duoUnzoomed = ViewportRect(x: 0, y: 0, w: 1, h: 1, cssW: 740, cssH: 540, dpr: 3.0, zoom: 1.0) // 2220px OLED
+        XCTAssertFalse(duoUnzoomed.isZoomed)
+        XCTAssertEqual(
+            RemoteEngine.resolvedVideoMaxLongEdge(sourceLongEdge: 2560, viewport: duoUnzoomed, profile: nativeProfile),
+            3840,
+            "2560px source on 2220px OLED (1.15× <= 1.35×) must pass through 1:1 with zero double-resampling"
+        )
+        XCTAssertEqual(
+            RemoteEngine.resolvedVideoMaxLongEdge(sourceLongEdge: 3656, viewport: duoUnzoomed, profile: nativeProfile),
+            2880,
+            "3656px unzoomed source on 2220px OLED (>1.35×) should cap 60fps video at 2880px"
+        )
+        let duoZoomed = ViewportRect(x: 0.2, y: 0.2, w: 0.5, h: 0.5, cssW: 740, cssH: 540, dpr: 3.0, zoom: 2.0)
+        XCTAssertEqual(
+            RemoteEngine.resolvedVideoMaxLongEdge(sourceLongEdge: 3656, viewport: duoZoomed, profile: nativeProfile),
+            3840,
+            "Zoomed viewport must keep full tier resolution"
+        )
+        XCTAssertEqual(
+            RemoteEngine.resolvedVideoMaxLongEdge(sourceLongEdge: 3656, viewport: .full, profile: nativeProfile),
+            3840,
+            "Legacy viewport without cssW/cssH/dpr must keep tierMax"
+        )
+        let derpProfile = AdaptiveLinkController(hint: .tailscaleDERP).encodingProfile(quality: .auto)
+        XCTAssertEqual(
+            RemoteEngine.resolvedVideoMaxLongEdge(sourceLongEdge: 3656, viewport: duoUnzoomed, profile: derpProfile),
+            1440,
+            "Low-rate DERP tier must always respect tierMax"
+        )
     }
 
     // MARK: - 33. Default E2EE-Only Plaintext Rejection & Strict Tailscale IPv6 / Public IPv4 Classification
@@ -2640,7 +2945,7 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(NetworkDiscovery.classifyClientAddress("127.0.0.1"), .loopback)
         XCTAssertEqual(NetworkDiscovery.classifyClientAddress("::1"), .loopback)
 
-        // 2) Default RemoteEngine (allowLegacyPlaintextAuth == false) MUST reject plaintext /api/info & /ws?token=
+        // 2) RemoteEngine unconditionally rejects legacy plaintext /api/info & /ws?token= with 403 e2ee_required
         let token = "strict-e2ee-default-tok"
         let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: token)
         try await engine.start()
@@ -2674,30 +2979,16 @@ final class JustRemoteCoreTests: XCTestCase {
     func testStage2TypePasswordImageClipboardFileDropAndWOLMAC() async throws {
         // 1) typePassword never mutates clipboard and never stores raw password text
         let injector = InputInjector(isDryRun: true)
-        let originalClip = await injector.readClipboard()
+        let originalClip = injector.mockClipboard
         injector.typePassword("S3cr3t!Pass9", submit: true)
-        let afterClip = await injector.readClipboard()
-        XCTAssertEqual(afterClip, originalClip, "typePassword must NEVER touch clipboard")
+        XCTAssertEqual(injector.mockClipboard, originalClip, "typePassword must NEVER touch clipboard")
         XCTAssertEqual(injector.recordedActions, [.typePassword(length: 12, submit: true)])
         XCTAssertEqual(
             ClientControlMessage.parse(jsonText: #"{"type":"typePassword","password":"abc","submit":true}"#),
             .typePassword(password: "abc", submit: true)
         )
 
-        // 2) ClipboardSyncEvaluator image anti-echo, concealed filter, and 6 MB cap
-        var eval = ClipboardSyncEvaluator()
-        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03])
-        XCTAssertNil(eval.evaluateImage(changeCount: 1, isInternalWrite: true, types: ["public.png"], pngData: pngBytes))
-        XCTAssertNil(eval.evaluateImage(changeCount: 2, isInternalWrite: false, types: ["org.nspasteboard.ConcealedType", "public.png"], pngData: pngBytes))
-        eval.noteRemoteImageWrite(pngData: pngBytes)
-        XCTAssertNil(eval.evaluateImage(changeCount: 3, isInternalWrite: false, types: ["public.png"], pngData: pngBytes), "Anti-echo must suppress recently pushed iPhone image")
-        let freshPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB])
-        XCTAssertEqual(eval.evaluateImage(changeCount: 4, isInternalWrite: false, types: ["public.png"], pngData: freshPNG), freshPNG)
-        XCTAssertNil(eval.evaluateImage(changeCount: 5, isInternalWrite: false, types: ["public.png"], pngData: freshPNG), "Duplicate SHA-256 digest must dedupe")
-        let oversized = Data(repeating: 0x11, count: ClipboardSyncEvaluator.maxImageBytes + 1)
-        XCTAssertNil(eval.evaluateImage(changeCount: 6, isInternalWrite: false, types: ["public.png"], pngData: oversized))
-
-        // 3) FileDropReceiver sanitization, chunking, auto-dedupe, 50 MB limit, and disconnect cleanup
+        // 2) FileDropReceiver sanitization, chunking, auto-dedupe, 50 MB limit, and disconnect cleanup
         XCTAssertEqual(FileDropReceiver.sanitizeFileName("../../../etc/passwd"), "passwd")
         XCTAssertEqual(FileDropReceiver.sanitizeFileName(".env"), "env")
         XCTAssertEqual(FileDropReceiver.sanitizeFileName("C:\\Users\\test\\photo.png"), "photo.png")
@@ -2793,13 +3084,12 @@ final class JustRemoteCoreTests: XCTestCase {
         }
 
         let iphonePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x10, 0x20, 0x30, 0x40])
-        let macScreenshotPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xDE, 0xAD, 0xBE, 0xEF])
         let filePart1 = Data("Stage2 ".utf8)
         let filePart2 = Data("AirDrop!".utf8)
 
         var sentCommands = false
         var sawImageAck = false
-        var sawMacClipboardImageFrame = false
+        var sawUnsolicitedClipboardImageFrame = false
         var sawFileDropSuccess = false
 
         let deadline = Date().addingTimeInterval(6.0)
@@ -2829,13 +3119,6 @@ final class JustRemoteCoreTests: XCTestCase {
                     try await sendEnc(["type": "fileDropFinish", "id": "fd-1", "revealInFinder": false])
                 } else if type == "clipboardAck" && (obj["ok"] as? Bool) == true && (obj["length"] as? Int) == iphonePNG.count {
                     sawImageAck = true
-                    engine.processClipboardImageSnapshotForTesting(
-                        changeCount: 777,
-                        types: ["public.png"],
-                        pngData: macScreenshotPNG,
-                        width: 640,
-                        height: 480
-                    )
                 } else if type == "fileDropResult" && (obj["id"] as? String) == "fd-1" {
                     XCTAssertEqual(obj["ok"] as? Bool, true)
                     XCTAssertEqual(obj["savedName"] as? String, "demo.txt")
@@ -2843,21 +3126,18 @@ final class JustRemoteCoreTests: XCTestCase {
                 }
             case .binaryJR:
                 let decoded = try FrameCodec.unpack(plain)
-                if decoded.header.frameType == .clipboardImage && decoded.header.encoding == .png {
-                    XCTAssertEqual(decoded.payload, macScreenshotPNG)
-                    XCTAssertEqual(decoded.header.displayW, 640)
-                    XCTAssertEqual(decoded.header.displayH, 480)
-                    sawMacClipboardImageFrame = true
+                if decoded.header.frameType == .clipboardImage {
+                    sawUnsolicitedClipboardImageFrame = true
                 }
             }
 
-            if sawImageAck && sawMacClipboardImageFrame && sawFileDropSuccess {
+            if sawImageAck && sawFileDropSuccess {
                 break
             }
         }
 
         XCTAssertTrue(sawImageAck, "Expected clipboardAck for clipboardImageSet")
-        XCTAssertTrue(sawMacClipboardImageFrame, "Expected Mac -> iPhone frameType=6 clipboardImage PNG frame")
+        XCTAssertFalse(sawUnsolicitedClipboardImageFrame, "Host must not push unsolicited frameType=6 clipboardImage frames")
         XCTAssertTrue(sawFileDropSuccess, "Expected fileDropResult(ok: true, savedName: demo.txt)")
         XCTAssertEqual(injector.readMockClipboardImage(), iphonePNG)
         XCTAssertTrue(injector.recordedActions.contains(.typePassword(length: 10, submit: true)))
@@ -2938,95 +3218,38 @@ final class JustRemoteCoreTests: XCTestCase {
             .promptDiff(deleteCount: 4, text: "", submit: false),
             .promptDiff(deleteCount: 2, text: "替换文本", submit: false)
         ])
-
-        // 3) Simulated 3-pass WeChat Voice ASR rapid revision burst + delete-only pass inside ClipboardPasteCoordinator
-        var macTextBuffer = ""
-        var fakeClipboard = "user-original-clipboard"
-        var fakeChangeCount = 20
-        var snapshotCount = 0
-        var writeCount = 0
-        var eventLog: [String] = []
-
-        let coordinator = ClipboardPasteCoordinator<String>(
-            minBurstSpacingMs: 12,
-            backspaceDelayMs: 1,
-            submitDelayMs: 10,
-            restoreDelayMs: 70,
-            readChangeCount: { fakeChangeCount },
-            captureSnapshot: {
-                snapshotCount += 1
-                return fakeClipboard
-            },
-            writeString: { text in
-                writeCount += 1
-                fakeClipboard = text
-                fakeChangeCount += 1
-                return fakeChangeCount
-            },
-            restoreSnapshot: { saved in
-                fakeClipboard = saved
-                fakeChangeCount += 1
-            },
-            performBackspace: {
-                eventLog.append("BS")
-                if !macTextBuffer.isEmpty {
-                    macTextBuffer.removeLast()
-                }
-            },
-            performPaste: {
-                eventLog.append("PASTE:\(fakeClipboard)")
-                macTextBuffer.append(fakeClipboard)
-            },
-            performReturn: {
-                eventLog.append("RET")
-            }
-        )
-
-        // Rapid back-to-back streaming ASR revisions queued simultaneously:
-        // Pass 1: "不是你是，是怎么" (8 chars)
-        coordinator.enqueue(text: "不是你是，是怎么", submit: false, deleteCount: 0)
-        // Pass 2: replace all 8 chars -> "你是怎么区分这个的？" (10 chars)
-        coordinator.enqueue(text: "你是怎么区分这个的？", submit: false, deleteCount: 8)
-        // Pass 3: keep common prefix "你是怎么区分" (6 chars), delete 4 chars ("这个的？"), insert "到底要指纹解锁还是面部解锁的呢？"
-        coordinator.enqueue(text: "到底要指纹解锁还是面部解锁的呢？", submit: false, deleteCount: 4)
-        // Pass 4: delete-only trailing "？" (must NOT touch clipboard!)
-        coordinator.enqueue(text: "", submit: false, deleteCount: 1)
-
-        try await Task.sleep(nanoseconds: 250_000_000)
-
-        XCTAssertEqual(
-            macTextBuffer,
-            "你是怎么区分到底要指纹解锁还是面部解锁的呢",
-            "Reconstructed Mac text after 3-pass Voice ASR burst must have ZERO duplication"
-        )
-        XCTAssertEqual(snapshotCount, 1, "Whole Voice ASR burst must snapshot user clipboard once")
-        XCTAssertEqual(writeCount, 3, "Delete-only request must NOT mutate clipboard")
-        XCTAssertEqual(fakeClipboard, "user-original-clipboard", "User clipboard must be cleanly restored after burst")
-        // Verify exact serialized ordering: Pass 1 paste -> 8x BS -> Pass 2 paste -> 4x BS -> Pass 3 paste -> 1x BS
-        XCTAssertEqual(eventLog.first, "PASTE:不是你是，是怎么")
-        XCTAssertEqual(eventLog.last, "BS")
-        XCTAssertEqual(eventLog.filter { $0 == "BS" }.count, 13)
     }
 
     // MARK: - 38. Pinch-Zoom 1:1 Native Retina Viewport Crisp Over 5G / Tailscale DERP + Sticky Settle
 
     @MainActor
     func testZoomedViewportRetina1to1CrispCropOverDERPLinkAndStickyMotionSettle() async throws {
-        // 1) Verify AdaptiveLinkController DERP compact profile caps full-screen crisp at 1600px,
-        //    while zoomed sub-viewports unlock 1:1 native Retina (up to 3200px) & lossless PNG headroom!
-        let derpProfile = AdaptiveLinkController(hint: .tailscaleDERP).encodingProfile(quality: .auto)
+        // 1) Verify a genuinely constrained (< 3 Mbps) link caps full-screen crisp at 1600px / 500 KB,
+        //    while zoomed sub-viewports unlock 1:1 native Retina (up to 3840px) & 1.6 MB lossless PNG headroom!
+        var constrainedDERP = AdaptiveLinkController(hint: .tailscaleDERP)
+        for _ in 0..<4 {
+            constrainedDERP.update(droppedFrames: 1, queueSaturated: true, rttMs: 140.0, elapsedSeconds: 1.5)
+        }
+        XCTAssertLessThan(constrainedDERP.bitrateBps, 3_000_000)
+        let derpProfile = constrainedDERP.encodingProfile(quality: .auto)
         XCTAssertEqual(derpProfile.videoMaxLongEdge, 1440)
-        XCTAssertEqual(derpProfile.crispMaxLongEdge, 1600)
+        XCTAssertTrue((1600...2000).contains(derpProfile.crispMaxLongEdge))
+        XCTAssertEqual(derpProfile.crispMaxLongEdge % 16, 0)
 
         let fullLimits = RemoteEngine.resolvedCrispLimits(viewport: .full, profile: derpProfile)
-        XCTAssertEqual(fullLimits.maxLongEdge, 1600)
-        XCTAssertEqual(fullLimits.pngBudget, 500_000)
+        XCTAssertEqual(fullLimits.maxLongEdge, derpProfile.crispMaxLongEdge)
+        XCTAssertTrue((120_000...250_000).contains(fullLimits.pngBudget))
 
         let zoom25x = ViewportRect(x: 0.25, y: 0.25, w: 0.4, h: 0.4)
         XCTAssertTrue(zoom25x.isZoomed)
         let zoomLimits = RemoteEngine.resolvedCrispLimits(viewport: zoom25x, profile: derpProfile)
-        XCTAssertGreaterThanOrEqual(zoomLimits.maxLongEdge, 3200)
-        XCTAssertGreaterThanOrEqual(zoomLimits.pngBudget, 1_200_000)
+        XCTAssertGreaterThanOrEqual(zoomLimits.maxLongEdge, 3840)
+        XCTAssertEqual(zoomLimits.pngBudget, derpProfile.crispPNGBudget, "Slow-link zoom must respect profile.crispPNGBudget instead of forcing 1.6 MB")
+        let lanZoomLimits = RemoteEngine.resolvedCrispLimits(
+            viewport: zoom25x,
+            profile: AdaptiveLinkController(hint: .lan).encodingProfile(quality: .auto)
+        )
+        XCTAssertEqual(lanZoomLimits.pngBudget, 4_500_000, "LAN zoom keeps full lossless budget")
 
         // 2) Encode zoomed crops directly from a native 2x Retina 2672×1880 CVPixelBuffer under DERP limits
         let provider = MockCaptureProvider()
@@ -3088,17 +3311,14 @@ final class JustRemoteCoreTests: XCTestCase {
             port: 0,
             mockMode: true,
             tokenOverride: "zoom-crisp-tok",
-            captureSource: mockSource,
-            allowLegacyPlaintextAuth: true
+            captureSource: mockSource
         )
         try await engine.start()
         defer { Task { @MainActor in await engine.stop() } }
 
         let urlSession = URLSession(configuration: .ephemeral)
         defer { urlSession.invalidateAndCancel() }
-        let ws = urlSession.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=zoom-crisp-tok&transport=tailscale")!)
-        ws.maximumMessageSize = 16 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "zoom-crisp-tok", transport: "tailscale")
         defer { ws.cancel(with: .normalClosure, reason: nil) }
 
         var sentSetup = false
@@ -3163,38 +3383,52 @@ final class JustRemoteCoreTests: XCTestCase {
     // MARK: - 39. High-RTT 5G Dynamic In-Flight Window, Congestion Separation & Micro-Dirty Overwrite Recovery
 
     func testHighRTTDynamicInFlightWindowCongestionSeparationAndCrispOverwriteRecovery() async throws {
-        // 1) Dynamic maxInFlightDynamic(forRTTMs:) thresholds: <25ms -> 2, 25...65ms -> 3, >65ms -> 4
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: nil), 2)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 8.0), 2)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 24.9), 2)
+        // 1) Continuous BDP maxInFlightDynamic(forRTTMs:): min(8, max(3, ceil(60 * rtt / 1000) + 1))
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: nil), 3)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 5.0), 3)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 15.0), 3)
         XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 25.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 50.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 65.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 65.1), 4)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 80.0), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 39.0), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 80.0), 6)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 120.0), 8)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 200.0), 8)
 
-        // 2) Live ClientStreamTracker at 80ms 5G/DERP RTT: allows 4 in-flight frames & separates window-full skips from AIMD drops
-        let q = DispatchQueue(label: "test.ws.congestion")
-        let dummyConn = NWConnection(host: "127.0.0.1", port: 9, using: .tcp)
-        defer { dummyConn.cancel() }
-        let session = WebSocketClientSession(
-            connection: dummyConn,
-            queue: q,
+        // 1b) RTT-anchored in-flight dynamic frame expiry (`min(6.0, max(1.5, rttSec * 3.0))`)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: nil), 1.5, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: -10.0), 1.5, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: .nan), 1.5, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: 10.0), 1.5, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: 600.0), 1.8, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: 1000.0), 3.0, accuracy: 0.001)
+        XCTAssertEqual(RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: 3000.0), 6.0, accuracy: 0.001)
+
+        let (expConn, _, expTracker) = Self.makeDummyTracker(remoteIP: "100.64.5.5", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { expConn.cancel() }
+        expTracker.recordPingRTT(ms: 600.0)
+        let expT0 = Date()
+        XCTAssertNotNil(expTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: expT0))
+        // At +1.6s (< 1.8s expiry for 600ms RTT), frame #1 must stay in-flight (not falsely evicted as stalled)
+        XCTAssertNotNil(expTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: expT0.addingTimeInterval(1.6)))
+        XCTAssertEqual(expTracker.inFlightDynamicCount, 2)
+        // At +1.9s (> 1.8s expiry), frame #1 expires cleanly while frame #2 remains
+        XCTAssertNotNil(expTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: expT0.addingTimeInterval(1.9)))
+        XCTAssertEqual(expTracker.inFlightDynamicCount, 2)
+
+        // 2) Live ClientStreamTracker at 39ms RTT (4-frame BDP window): separates window-full skips from AIMD drops
+        let (dummyConn, session, tracker) = Self.makeDummyTracker(
             remoteIP: "100.64.10.20",
             transportHint: "tailscale",
-            userAgent: "JustRemoteTest",
-            onClosed: { _ in }
+            tailscaleRelay: "derp"
         )
-
-        let tracker = ClientStreamTracker(session: session, initialQuality: .auto, tailscaleRelay: "derp")
+        defer { dummyConn.cancel() }
         let initialBitrate = tracker.currentBitrateBps
-        tracker.recordPingRTT(ms: 80.0)
+        tracker.recordPingRTT(ms: 39.0)
 
-        let f1 = tracker.tryReserveDynamicFrame()
-        let f2 = tracker.tryReserveDynamicFrame()
-        let f3 = tracker.tryReserveDynamicFrame()
-        let f4 = tracker.tryReserveDynamicFrame()
-        let f5 = tracker.tryReserveDynamicFrame() // window-full pacing skip (NOT congestion!)
+        let f1 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
+        let f2 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
+        let f3 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
+        let f4 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
+        let f5 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId // window-full pacing skip (NOT congestion!)
         XCTAssertNotNil(f1)
         XCTAssertNotNil(f2)
         XCTAssertNotNil(f3)
@@ -3202,30 +3436,43 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertNil(f5, "5th concurrent frame at 80ms RTT should wait on the 4-frame window")
         XCTAssertEqual(tracker.inFlightDynamicCount, 4)
         XCTAssertEqual(tracker.windowFullSkipCount, 1)
+        XCTAssertFalse(tracker.takeVideoFrameOptions().paced, "ACK pacing should preserve the actual frame interval")
 
-        // Wait past the 0.5s AIMD update interval and verify window-full skip NEVER lowers bitrate or increments droppedFrames!
-        try await Task.sleep(nanoseconds: 550_000_000)
-        let statsAfterWindowSkip = tracker.sampleStats()
+        let now = Date()
+        _ = tracker.recordDynamicSent(frameId: f2!, bytes: 0, accepted: false, codec: "hevc", encodeMs: nil)
+        let statsAfterWindowSkip = tracker.sampleStats(now: now.addingTimeInterval(1))
         XCTAssertEqual(statsAfterWindowSkip.droppedFrames, 0, "Window-full pacing skip must NOT count as a congestion drop")
         XCTAssertGreaterThanOrEqual(tracker.currentBitrateBps, initialBitrate, "Window-full pacing skip must NOT trigger AIMD 0.75x backoff")
 
         // Verify a genuine outbound send rejection DOES count as a drop and backs off bitrate
-        _ = tracker.recordDynamicSent(frameId: f1!, bytes: 0, accepted: false, codec: "hevc", encodeMs: nil, markBaseInitialized: false)
-        try await Task.sleep(nanoseconds: 550_000_000)
-        let statsAfterGenuineDrop = tracker.sampleStats()
+        _ = tracker.recordDynamicSent(frameId: f1!, bytes: 1200, accepted: false, codec: "hevc", encodeMs: nil)
+        XCTAssertEqual(tracker.currentBitrateBps, initialBitrate * 3 / 4)
+        let statsAfterGenuineDrop = tracker.sampleStats(now: now.addingTimeInterval(2))
         XCTAssertEqual(statsAfterGenuineDrop.droppedFrames, 1, "Genuine send rejection must be counted")
-        XCTAssertLessThan(tracker.currentBitrateBps, initialBitrate, "Genuine send rejection must trigger AIMD backoff")
+        XCTAssertEqual(tracker.currentBitrateBps, initialBitrate * 3 / 4, "Do not back off twice for one rejection")
 
         // 3) Weak-network micro-dirty patch overwrite detection, inFlightDynamic eviction & full crisp recovery lifecycle
         // Clear prior inFlightDynamic entries cleanly via acks first
-        tracker.handleAck(frameId: f2!)
+        tracker.markDynamicDispatchTime(frameId: f3!, videoBytes: 400_000)
         tracker.handleAck(frameId: f3!)
-        tracker.handleAck(frameId: f4!)
+        tracker.handleAck(frameId: f3!) // Duplicate ACK.
+        tracker.handleAck(frameId: f4!) // No video bytes.
+        let backedOffBitrate = initialBitrate * 3 / 4
+        _ = tracker.sampleStats(now: now.addingTimeInterval(4))
+        XCTAssertEqual(tracker.currentBitrateBps, backedOffBitrate)
+        let video = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+        tracker.markDynamicDispatchTime(frameId: video, videoBytes: 750_000)
+        tracker.handleAck(frameId: video)
+        _ = tracker.sampleStats(now: now.addingTimeInterval(6))
+        XCTAssertGreaterThan(tracker.currentBitrateBps, backedOffBitrate)
         XCTAssertEqual(tracker.inFlightDynamicCount, 0)
 
         // On an unstarted NWConnection, first .crisp occupies `isSending`, second occupies `pendingCrisp`,
         // and third overwrites `pendingCrisp` (`overwrotePendingCrisp == true`).
-        let p1 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
+        // Re-assert weak-network RTT (39ms -> 4-frame BDP window) since the local ACK assertions above ran in <1ms.
+        tracker.recordPingRTT(ms: 39.0)
+        let rect = CGRect(x: 20, y: 30, width: 40, height: 50)
+        let p1 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
         let out1 = session.sendBinaryWithOutcome(Data([1, 2, 3]), priority: .crisp)
         XCTAssertTrue(out1.accepted)
         XCTAssertFalse(out1.queuedInPendingCrisp)
@@ -3234,13 +3481,14 @@ final class JustRemoteCoreTests: XCTestCase {
             frameId: p1,
             bytes: 2048,
             accepted: out1.accepted,
+            dirtyRect: rect,
             queuedInPendingCrisp: out1.queuedInPendingCrisp,
             overwrotePendingCrisp: out1.overwrotePendingCrisp,
             encodeMs: 0.3
         ))
         XCTAssertEqual(tracker.inFlightDynamicCount, 1)
 
-        let p2 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
+        let p2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
         let out2 = session.sendBinaryWithOutcome(Data([4, 5, 6]), priority: .crisp)
         XCTAssertTrue(out2.accepted)
         XCTAssertTrue(out2.queuedInPendingCrisp)
@@ -3249,6 +3497,7 @@ final class JustRemoteCoreTests: XCTestCase {
             frameId: p2,
             bytes: 2048,
             accepted: out2.accepted,
+            dirtyRect: rect,
             queuedInPendingCrisp: out2.queuedInPendingCrisp,
             overwrotePendingCrisp: out2.overwrotePendingCrisp,
             encodeMs: 0.3
@@ -3257,45 +3506,82 @@ final class JustRemoteCoreTests: XCTestCase {
 
         // Third micro-dirty patch overwrites unsent p2 in pendingCrisp: p2 MUST be evicted immediately
         // from inFlightDynamic (staying at 2 instead of leaking to 3 and stalling for 1.5s!).
-        let p3 = try XCTUnwrap(tracker.tryReserveDynamicFrame())
+        let p3 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
         let out3 = session.sendBinaryWithOutcome(Data([7, 8, 9]), priority: .crisp)
         XCTAssertTrue(out3.accepted)
         XCTAssertTrue(out3.queuedInPendingCrisp)
         XCTAssertTrue(out3.overwrotePendingCrisp, "Overwriting unsent pendingCrisp slot must be reported")
         XCTAssertEqual(session.overwrittenCrispFrames, 1)
 
-        XCTAssertFalse(tracker.needsFullCrispRecovery)
         let recoveryToken1 = tracker.recordMicroDirtyPatchSent(
             frameId: p3,
             bytes: 4096,
             accepted: true,
+            dirtyRect: rect,
             queuedInPendingCrisp: out3.queuedInPendingCrisp,
             overwrotePendingCrisp: out3.overwrotePendingCrisp,
             encodeMs: 0.4
         )
         XCTAssertNotNil(recoveryToken1, "Overwritten micro-dirty patch must return a full crisp recovery token")
-        XCTAssertTrue(tracker.needsFullCrispRecovery)
         XCTAssertEqual(tracker.inFlightDynamicCount, 2, "Overwritten unsent micro-dirty frameId (p2) must be evicted immediately from inFlightDynamic!")
 
-        // Subsequent clean micro-patch must NOT silently clear needsFullCrispRecovery before full viewport crisp heals!
+        // A successful patch must leave the original recovery deadline intact.
         let recoveryToken2 = tracker.recordMicroDirtyPatchSent(
             frameId: 101,
             bytes: 3200,
             accepted: true,
+            dirtyRect: rect,
             queuedInPendingCrisp: false,
             overwrotePendingCrisp: false,
             encodeMs: 0.3
         )
-        XCTAssertNotNil(recoveryToken2, "Pending full crisp recovery must remain armed until full crisp tile sends")
-        XCTAssertTrue(tracker.needsFullCrispRecovery)
-        XCTAssertTrue(tracker.shouldEmitCrisp(forToken: recoveryToken2!))
+        XCTAssertNil(recoveryToken2)
+        let token = try XCTUnwrap(recoveryToken1)
+        XCTAssertTrue(tracker.shouldEmitCrisp(forToken: token))
 
         // Full current-viewport crisp tile overwriting unsent p3 ALSO evicts p3 from inFlightDynamic and clears recovery!
-        tracker.recordCrispSent(bytes: 95_000, crispMs: 9.2, clearedFullRecovery: true, overwrotePendingCrisp: true)
-        XCTAssertFalse(tracker.needsFullCrispRecovery)
+        tracker.recordCrispSent(bytes: 95_000, crispMs: 9.2, token: token, overwrotePendingCrisp: true)
+        XCTAssertFalse(tracker.shouldEmitCrisp(forToken: token))
         XCTAssertEqual(tracker.inFlightDynamicCount, 1, "Full crisp overwriting unsent p3 must evict p3, leaving only live in-flight p1")
         tracker.handleAck(frameId: p1)
         XCTAssertEqual(tracker.inFlightDynamicCount, 0)
+    }
+
+    func testViewportAndSkippedChangesSurviveCleanPatches() throws {
+        let (connection, _, tracker) = Self.makeDummyTracker()
+        defer { connection.cancel() }
+        let viewport = tracker.setViewport(ViewportRect(x: 0.5, y: 0.25, w: 0.5, h: 0.5))
+        let first = CGRect(x: 800, y: 400, width: 30, height: 30)
+        let patch = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+        XCTAssertNil(tracker.recordMicroDirtyPatchSent(frameId: patch, bytes: 100, accepted: true, dirtyRect: first, encodeMs: nil))
+        XCTAssertTrue(tracker.shouldEmitCrisp(forToken: viewport))
+        let second = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+        let third = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+        for _ in 0..<2 { XCTAssertNil(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])) }
+        let skipped = tracker.bumpCrispToken()
+        tracker.handleAck(frameId: patch)
+        tracker.handleAck(frameId: second)
+        tracker.handleAck(frameId: third)
+        let initial = tracker.currentBitrateBps
+        _ = tracker.sampleStats(now: Date().addingTimeInterval(1))
+        XCTAssertEqual(tracker.currentBitrateBps, initial, "Patch pacing is not a video stall")
+        _ = tracker.beginCrispSnapshot()
+        var changes = CGRect.null
+        for n in 0..<24 {
+            let rect = CGRect(x: 1000 + n * 20, y: 700, width: 10, height: 10)
+            let id = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+            XCTAssertNil(tracker.recordMicroDirtyPatchSent(frameId: id, bytes: 100, accepted: true, dirtyRect: rect, encodeMs: nil))
+            tracker.handleAck(frameId: id)
+            changes = changes.union(rect)
+        }
+        XCTAssertFalse(tracker.shouldEmitCrisp(forToken: viewport))
+        XCTAssertTrue(tracker.shouldEmitCrisp(forToken: skipped))
+        XCTAssertEqual(tracker.recordCrispSent(bytes: 1000, crispMs: nil, token: skipped), changes)
+        XCTAssertFalse(tracker.shouldEmitCrisp(forToken: skipped))
+
+        let fresh = tracker.bumpCrispToken()
+        _ = tracker.beginCrispSnapshot()
+        XCTAssertNil(tracker.recordCrispSent(bytes: 1000, crispMs: nil, token: fresh))
     }
 
     // MARK: - 40. Mac Lock-Screen Detection, HelloPayload.screenLocked & ScreenLockStateMessage JSON Roundtrip
@@ -3370,17 +3656,14 @@ final class JustRemoteCoreTests: XCTestCase {
             port: 0,
             mockMode: true,
             tokenOverride: "file-fetch-tok",
-            captureSource: MockCaptureProvider(),
-            allowLegacyPlaintextAuth: true
+            captureSource: MockCaptureProvider()
         )
         try await engine.start()
         defer { Task { @MainActor in await engine.stop() } }
 
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
-        let ws = session.webSocketTask(with: URL(string: "ws://127.0.0.1:\(engine.port)/ws?token=file-fetch-tok")!)
-        ws.maximumMessageSize = 8 * 1024 * 1024
-        ws.resume()
+        let ws = try await LoopbackE2EEWebSocket.connect(session: session, port: engine.port, token: "file-fetch-tok")
 
         // Wait for initial hello
         _ = try await ws.receive()
@@ -3475,28 +3758,2309 @@ final class JustRemoteCoreTests: XCTestCase {
         ws.cancel(with: .goingAway, reason: nil)
     }
 
-    private static func extractAnnexBNALTypes(from data: Data) -> [UInt8] {
-        var types: [UInt8] = []
-        let bytes = Array(data)
-        var i = 0
-        while i + 4 < bytes.count {
-            if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                types.append(bytes[i + 4] & 0x1F)
-                i += 4
-            } else {
-                i += 1
-            }
-        }
-        return types
+    @MainActor
+    func testVirtualDisplayPhysicalResolverZoomDirtyClippingAndPasteCoalescing() async throws {
+        // 1) VirtualDisplayManager.resolvePhysicalDisplayID strictly ignores virtual displays
+        let vdID: CGDirectDisplayID = 999
+        let physBuiltin: CGDirectDisplayID = 10
+        let physExt: CGDirectDisplayID = 20
+
+        let resolvedWhenPreferredIsVirtual = VirtualDisplayManager.resolvePhysicalDisplayID(
+            preferred: vdID,
+            onlineDisplays: [vdID, physExt, physBuiltin],
+            mainDisplayID: vdID,
+            isVirtual: { $0 == vdID },
+            isBuiltin: { $0 == physBuiltin }
+        )
+        XCTAssertEqual(resolvedWhenPreferredIsVirtual, physBuiltin, "Must never pick virtual display even when it is main/preferred")
+
+        let resolvedPreferredPhysical = VirtualDisplayManager.resolvePhysicalDisplayID(
+            preferred: physExt,
+            onlineDisplays: [vdID, physExt, physBuiltin],
+            mainDisplayID: physBuiltin,
+            isVirtual: { $0 == vdID },
+            isBuiltin: { $0 == physBuiltin }
+        )
+        XCTAssertEqual(resolvedPreferredPhysical, physExt)
+
+        let resolvedNoneWhenOnlyVirtual = VirtualDisplayManager.resolvePhysicalDisplayID(
+            preferred: vdID,
+            onlineDisplays: [vdID],
+            mainDisplayID: vdID,
+            isVirtual: { $0 == vdID },
+            isBuiltin: { _ in false }
+        )
+        XCTAssertNil(resolvedNoneWhenOnlyVirtual)
+
+        // 2) Zoomed viewport dirty-rect clipping prevents off-viewport updates from blowing away zoomed crisp tiles
+        let zoomedVP = ViewportRect(x: 0.25, y: 0.25, w: 0.5, h: 0.5, cssW: 393, cssH: 852, dpr: 3, zoom: 2.0)
+        XCTAssertNil(ImageIOFrameEncoder.clipDirtyRectsToViewport(
+            [CGRect(x: 10, y: 10, width: 40, height: 20)],
+            viewport: .full,
+            displayW: 2000,
+            displayH: 1000
+        ))
+
+        // Menu bar clock + Dock update strictly outside zoomed [500..1500, 250..750] -> empty array (skip video!)
+        let offViewportOnly = try XCTUnwrap(ImageIOFrameEncoder.clipDirtyRectsToViewport(
+            [CGRect(x: 1850, y: 4, width: 120, height: 32), CGRect(x: 800, y: 940, width: 80, height: 50)],
+            viewport: zoomedVP,
+            displayW: 2000,
+            displayH: 1000
+        ))
+        XCTAssertTrue(offViewportOnly.isEmpty)
+
+        // Distant off-viewport clock + in-viewport blinking caret: unclipped union > 15% (returns nil),
+        // while viewport-clipped dirty rects keep only the tiny caret (< 1%)!
+        let mixedDirty = [
+            CGRect(x: 1850, y: 4, width: 120, height: 32),
+            CGRect(x: 600, y: 500, width: 8, height: 36)
+        ]
+        XCTAssertNil(ImageIOFrameEncoder.unionMicroDirtyRect(mixedDirty, displayW: 2000, displayH: 1000, maxAreaRatio: 0.15))
+        let clippedMixed = try XCTUnwrap(ImageIOFrameEncoder.clipDirtyRectsToViewport(
+            mixedDirty,
+            viewport: zoomedVP,
+            displayW: 2000,
+            displayH: 1000
+        ))
+        XCTAssertEqual(clippedMixed.count, 1)
+        let microCaret = try XCTUnwrap(ImageIOFrameEncoder.unionMicroDirtyRect(
+            clippedMixed,
+            displayW: 2000,
+            displayH: 1000,
+            maxAreaRatio: 0.15
+        ))
+        XCTAssertLessThan(microCaret.width, 20)
     }
 
-    private static func extractAnnexBHEVCNALTypes(from data: Data) -> [UInt8] {
+    // MARK: - 39. Single-Window Focus Mode (Frame Fitting, Snapshot-Once Invariant & Guaranteed Restoration)
+
+    @MainActor
+    func testWindowFocusManagerFrameComputationSnapshotInvariantAndEndToEndLifecycle() async throws {
+        // 1) Pure frame computation: fits requested aspect inside visible bounds, centered, min 360x360
+        let visible = CGRect(x: 0, y: 28, width: 1440, height: 872)
+        let portraitFit = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 544,
+            requestedHeight: 1180,
+            visibleDisplayBounds: visible
+        )
+        XCTAssertLessThanOrEqual(portraitFit.height, visible.height)
+        XCTAssertGreaterThanOrEqual(portraitFit.width, 360)
+        XCTAssertGreaterThanOrEqual(portraitFit.minY, visible.minY)
+        XCTAssertLessThanOrEqual(portraitFit.maxY, visible.maxY)
+        XCTAssertEqual(portraitFit.midX, visible.midX, accuracy: 1.0)
+
+        // Expanded virtual display (e.g. after WeChat widened 544x1180 -> 720x1564): computeTargetFrame MUST scale UP
+        // to fill visible bounds (720x1536 -> 708x1536) at the exact phone aspect ratio instead of capping at 544x1180!
+        let expandedVisible = CGRect(x: 0, y: 28, width: 720, height: 1536)
+        let scaledUpFit = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 544,
+            requestedHeight: 1180,
+            visibleDisplayBounds: expandedVisible
+        )
+        XCTAssertEqual(scaledUpFit.width, 708)
+        XCTAssertEqual(scaledUpFit.height, 1536)
+        XCTAssertEqual(scaledUpFit.width / scaledUpFit.height, 544.0 / 1180.0, accuracy: 0.002)
+
+        // Switching apps after virtual-display expansion: evaluatePostSettleAdjustment detects both
+        // vertical under-stretch (refit) and wider minWidth (virtual-display expansion with 28pt Menu Bar allowance).
+        let underStretched = CGRect(x: 10, y: 28, width: 700, height: 1180)
+        let refitAction = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: underStretched,
+            targetFrame: scaledUpFit,
+            requestedWidth: 544,
+            requestedHeight: 1180,
+            visibleDisplayBounds: expandedVisible,
+            currentVirtualDisplaySize: (720, 1564)
+        )
+        XCTAssertEqual(refitAction, .refitWindow(width: 700, height: 1518))
+
+        let widerApp = CGRect(x: 0, y: 28, width: 840, height: 1536)
+        let expandAction = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: widerApp,
+            targetFrame: scaledUpFit,
+            requestedWidth: 544,
+            requestedHeight: 1180,
+            visibleDisplayBounds: expandedVisible,
+            currentVirtualDisplaySize: (720, 1564)
+        )
+        if case .expandVirtualDisplay(let w, let h) = expandAction {
+            XCTAssertGreaterThanOrEqual(w, 840)
+            XCTAssertGreaterThan(h, 1800)
+            // After subtracting 28pt Menu Bar, the expanded visible display matches phone aspect ratio.
+            XCTAssertEqual(Double(w) / Double(h - 28), 544.0 / 1180.0, accuracy: 0.01)
+        } else {
+            XCTFail("Expected .expandVirtualDisplay, got \(expandAction)")
+        }
+
+        // Exact aspect-matched settled window needs no extra resize or expansion.
+        let exactMatch = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: scaledUpFit,
+            targetFrame: scaledUpFit,
+            requestedWidth: 544,
+            requestedHeight: 1180,
+            visibleDisplayBounds: expandedVisible,
+            currentVirtualDisplaySize: (720, 1564)
+        )
+        XCTAssertEqual(exactMatch, .none)
+
+        // Exact iPhone Duo screenshot regression: 1406×2000 (aspect 0.7030), 682×970 virtual display with 30pt Menu Bar
+        // leaves 682×940 (aspect 0.7255, +3.2% wider -> 62px top/bottom black bars). MUST expand virtual display to 682×1000!
+        let duoVisibleWithMenuBar = CGRect(x: 0, y: 30, width: 682, height: 940)
+        let duoTarget = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 1406,
+            requestedHeight: 2000,
+            visibleDisplayBounds: duoVisibleWithMenuBar
+        )
+        let duoFullWidthApp = CGRect(x: 0, y: 30, width: 682, height: 940)
+        let duoExpand = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: duoFullWidthApp,
+            targetFrame: duoTarget,
+            requestedWidth: 1406,
+            requestedHeight: 2000,
+            visibleDisplayBounds: duoVisibleWithMenuBar,
+            currentVirtualDisplaySize: (682, 970)
+        )
+        XCTAssertEqual(duoExpand, .expandVirtualDisplay(width: 682, height: 1000))
+
+        // Small vertical under-stretch (e.g. 12pt bottom gap on Electron/Chromium) triggers direct vertical refit.
+        let smallGapApp = CGRect(x: 10, y: 30, width: 661, height: 924)
+        let smallGapRefit = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: smallGapApp,
+            targetFrame: duoTarget,
+            requestedWidth: 1406,
+            requestedHeight: 2000,
+            visibleDisplayBounds: duoVisibleWithMenuBar,
+            currentVirtualDisplaySize: (682, 970)
+        )
+        XCTAssertEqual(smallGapRefit, .refitWindow(width: 661, height: 940))
+
+        // Minimum 360x360 floor still holds on tiny visible bounds.
+        let tinyVisible = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let tinyFit = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 120,
+            requestedHeight: 200,
+            visibleDisplayBounds: tinyVisible
+        )
+        XCTAssertEqual(tinyFit.width, 360)
+        XCTAssertEqual(tinyFit.height, 360)
+
+        // 2) Dry-run snapshot-once & switching invariants
+        let manager = WindowFocusManager(isDryRun: true)
+        let winA = WindowInfo(
+            id: 5001,
+            title: "Document.md",
+            appName: "Notes",
+            bundleId: "com.apple.Notes",
+            displayId: 1,
+            width: 1100,
+            height: 760,
+            originX: 80,
+            originY: 90,
+            ownerPID: 4242
+        )
+        let winB = WindowInfo(
+            id: 5002,
+            title: "Inbox",
+            appName: "Mail",
+            bundleId: "com.apple.mail",
+            displayId: 1,
+            width: 980,
+            height: 700,
+            originX: 120,
+            originY: 110,
+            ownerPID: 4343
+        )
+
+        XCTAssertTrue(manager.focusAndFit(window: winA, requestedWidth: 544, requestedHeight: 1180, visibleDisplayBounds: visible).applied)
+        XCTAssertTrue(manager.hasSavedFrames)
+        XCTAssertEqual(manager.savedFrame(for: winA.id)?.originalFrame, CGRect(x: 80, y: 90, width: 1100, height: 760))
+
+        // Re-fitting the same window after rotation MUST preserve its original pre-focus bounds
+        let rotatedWinA = WindowInfo(
+            id: winA.id,
+            title: winA.title,
+            appName: winA.appName,
+            bundleId: winA.bundleId,
+            displayId: winA.displayId,
+            width: 402,
+            height: 872,
+            originX: 519,
+            originY: 28,
+            ownerPID: winA.ownerPID
+        )
+        XCTAssertTrue(manager.focusAndFit(window: rotatedWinA, requestedWidth: 1180, requestedHeight: 544, visibleDisplayBounds: visible).applied)
+        XCTAssertEqual(manager.savedFrame(for: winA.id)?.originalFrame, CGRect(x: 80, y: 90, width: 1100, height: 760))
+
+        // Switching to window B restores window A first and snapshots window B
+        XCTAssertTrue(manager.focusAndFit(window: winB, requestedWidth: 544, requestedHeight: 1180, visibleDisplayBounds: visible).applied)
+        XCTAssertNil(manager.savedFrame(for: winA.id))
+        XCTAssertEqual(manager.savedFrame(for: winB.id)?.originalFrame, CGRect(x: 120, y: 110, width: 980, height: 700))
+
+        manager.restoreAll()
+        XCTAssertFalse(manager.hasSavedFrames)
+
+        // 2b) Clipboard-free Unicode chunking preserves CJK, Emoji surrogate pairs, tabs & newlines under 16 UTF-16 units
+        let sampleText = "你好轻远控😄👍\t第二栏\n第二行测试文本超过十六个字符边界检查"
+        let tokens = InputInjector.splitIntoUnicodeTokens(sampleText, maxUTF16Units: 16)
+        XCTAssertTrue(tokens.contains(.tabKey))
+        XCTAssertTrue(tokens.contains(.returnKey))
+        var reconstructed = ""
+        for token in tokens {
+            switch token {
+            case .unicode(let units):
+                XCTAssertLessThanOrEqual(units.count, 16)
+                reconstructed += String(utf16CodeUnits: units, count: units.count)
+            case .returnKey:
+                reconstructed += "\n"
+            case .tabKey:
+                reconstructed += "\t"
+            }
+        }
+        XCTAssertEqual(reconstructed, sampleText)
+
+        // 2c) VirtualDisplayManager supports smooth Display Scale down to 380pt logical dimension
+        XCTAssertEqual(VirtualDisplayManager.minLogicalDimension, 380)
+        let compact380 = VirtualDisplayManager.clampLogicalSize(width: 394, height: 854)
+        XCTAssertEqual(compact380.width, 394)
+        XCTAssertEqual(compact380.height, 854)
+
+        // 3) Live loopback RemoteEngine test: focusWindow -> setVirtualDisplay preserves focus -> exitFocusWindow -> disconnect restores
+        let mock = MockCaptureProvider()
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "win-focus-tok",
+            captureSource: mock,
+            inputHandler: InputInjector(isDryRun: true)
+        )
+        try await engine.start()
+        defer {
+            Task { @MainActor in await engine.stop() }
+        }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "win-focus-tok")
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        var mockWindowID: UInt32?
+        var sawWindowFocusCap = false
+        var sawFocusAck = false
+        var sawVirtualDisplayResizeAck = false
+        var sawExitAck = false
+        var sawInvalidFocusReject = false
+        var step = 0
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline {
+            let msg = try await ws.receive()
+            guard case .string(let text) = msg,
+                  let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  let type = obj["type"] as? String else {
+                continue
+            }
+
+            if type == "hello" && step == 0 {
+                if let caps = obj["capabilities"] as? [String: Any],
+                   let features = caps["features"] as? [String] {
+                    sawWindowFocusCap = features.contains("windowFocus") && features.contains("windowFocusMode")
+                }
+                if let wins = obj["windows"] as? [[String: Any]],
+                   let firstID = wins.first?["id"] as? UInt32 ?? (wins.first?["id"] as? Int).map(UInt32.init) {
+                    mockWindowID = firstID
+                }
+                step = 1
+                try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"544","height":"1180"}}"#))
+            } else if type == "actionResult" {
+                let name = obj["name"] as? String
+                let ok = obj["ok"] as? Bool ?? false
+                if name == "setWindowFocusMode" && step == 1 {
+                    sawFocusAck = ok
+                    XCTAssertTrue(engine.isWindowFocusModeEnabled)
+                    XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID ?? 0))
+                    XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+                    step = 2
+                    // Resizing virtual display (e.g. device rotation) MUST preserve single-window focus!
+                    try await ws.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":"true","width":"1180","height":"544"}}"#))
+                } else if name == "setVirtualDisplay" && step == 2 {
+                    sawVirtualDisplayResizeAck = ok
+                    XCTAssertTrue(engine.isWindowFocusModeEnabled)
+                    XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID ?? 0))
+                    XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+                    step = 3
+                    try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"false"}}"#))
+                } else if name == "setWindowFocusMode" && step == 3 {
+                    sawExitAck = ok
+                    XCTAssertFalse(engine.isWindowFocusModeEnabled)
+                    XCTAssertEqual(engine.activeTarget.type, .display)
+                    XCTAssertEqual(engine.activeTarget.id, MockCaptureProvider.mockVirtualDisplayID)
+                    XCTAssertFalse(engine.hasSavedFocusWindowFrames)
+                    step = 4
+                    // Invalid window ID must return ok: false without corrupting focus state
+                    try await ws.send(.string(#"{"type":"action","name":"focusWindow","params":{"id":"999999","width":"544","height":"1180"}}"#))
+                } else if name == "focusWindow" && step == 4 {
+                    sawInvalidFocusReject = !ok
+                    XCTAssertFalse(engine.hasSavedFocusWindowFrames)
+                    // Re-enter focus mode once more, then disconnect to verify disconnect cleanup
+                    step = 5
+                    try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"544","height":"1180"}}"#))
+                } else if name == "setWindowFocusMode" && step == 5 {
+                    XCTAssertTrue(ok)
+                    XCTAssertTrue(engine.isWindowFocusModeEnabled)
+                    XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+                    break
+                }
+            }
+        }
+
+        XCTAssertTrue(sawWindowFocusCap, "hello.capabilities.features must advertise windowFocus & windowFocusMode")
+        XCTAssertTrue(sawFocusAck)
+        XCTAssertTrue(sawVirtualDisplayResizeAck)
+        XCTAssertTrue(sawExitAck)
+        XCTAssertTrue(sawInvalidFocusReject)
+
+        // Disconnect must restore saved window bounds, disable focus mode, AND reset activeTarget back to display
+        ws.cancel(with: .normalClosure, reason: nil)
+        for _ in 0..<40 where engine.hasSavedFocusWindowFrames || engine.activeTarget.type == .window || engine.isWindowFocusModeEnabled {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertFalse(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.hasSavedFocusWindowFrames, "Disconnect must restore all saved focus window frames")
+        XCTAssertEqual(engine.activeTarget.type, .display, "Disconnect must reset activeTarget to display")
+    }
+
+    @MainActor
+    func testWindowFocusModeOverlayPassThroughAndReturn() async throws {
+        let mock = MockCaptureProvider()
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "win-overlay-tok",
+            captureSource: mock,
+            inputHandler: InputInjector(isDryRun: true)
+        )
+        try await engine.start()
+        defer {
+            Task { @MainActor in await engine.stop() }
+        }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "win-overlay-tok")
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        func receiveJSON(matching predicate: ([String: Any]) -> Bool) async throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                let msg = try await ws.receive()
+                if case .string(let text) = msg,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   predicate(obj) {
+                    return obj
+                }
+            }
+            XCTFail("Timed out waiting for matching WebSocket message")
+            return [:]
+        }
+
+        // 1) Wait for hello and enter Single-Window Focus Mode
+        let hello = try await receiveJSON { ($0["type"] as? String) == "hello" }
+        let wins = try XCTUnwrap(hello["windows"] as? [[String: Any]])
+        let mockWindowID = try XCTUnwrap(
+            (wins.first?["id"] as? UInt32) ?? (wins.first?["id"] as? Int).map(UInt32.init)
+        )
+
+        try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"544","height":"1180"}}"#))
+        let focusAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "setWindowFocusMode" }
+        XCTAssertEqual(focusAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+
+        // 2) Trigger Launchpad -> temporary full-display pass-through while preserving focus mode & saved frames
+        try await ws.send(.string(#"{"type":"action","name":"launchpad","params":{}}"#))
+        let launchpadOpenAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "launchpad" }
+        XCTAssertEqual(launchpadOpenAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget.type, .display)
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames, "Overlay pass-through must NOT restore saved window frames")
+
+        // 2b) Rotating / resizing virtual display while overlay is open MUST preserve focus mode, overlay state, and saved frames!
+        try await ws.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":"true","width":"1180","height":"544"}}"#))
+        let overlayResizeAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "setVirtualDisplay" }
+        XCTAssertEqual(overlayResizeAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isWindowFocusModeEnabled, "Virtual display resize during overlay must NOT exit Window Focus Mode")
+        XCTAssertTrue(engine.isShowingFocusOverlay, "Virtual display resize during overlay must preserve overlay pass-through")
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .display, id: MockCaptureProvider.mockVirtualDisplayID))
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames, "Virtual display resize during overlay must NOT restore saved window frames")
+
+        // 3) Trigger Launchpad again -> toggles overlay closed & snaps back to pre-overlay focused window
+        try await ws.send(.string(#"{"type":"action","name":"launchpad","params":{}}"#))
+        let launchpadCloseAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "launchpad" }
+        XCTAssertEqual(launchpadCloseAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+
+        // 3b) Show Desktop -> temporary full-display pass-through & toggle back to focused window
+        try await ws.send(.string(#"{"type":"action","name":"showDesktop","params":{}}"#))
+        let showDesktopOpen = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "showDesktop" }
+        XCTAssertEqual(showDesktopOpen["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget.type, .display)
+
+        try await ws.send(.string(#"{"type":"action","name":"showDesktop","params":{}}"#))
+        let showDesktopClose = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "showDesktop" }
+        XCTAssertEqual(showDesktopClose["ok"] as? Bool, true)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+
+        // 4) Mission Control + Escape -> enters overlay then snaps back after ~220ms
+        try await ws.send(.string(#"{"type":"action","name":"missionControl","params":{}}"#))
+        let mcAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "missionControl" }
+        XCTAssertEqual(mcAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget.type, .display)
+
+        try await ws.send(.string(#"{"type":"keyCombo","key":"Escape","code":"Escape","modifiers":[]}"#))
+        for _ in 0..<40 where engine.isShowingFocusOverlay || engine.activeTarget != ActiveTarget(type: .window, id: mockWindowID) {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+
+        // 5) Cmd+Space Spotlight + Return -> enters overlay then snaps back after ~350ms
+        try await ws.send(.string(#"{"type":"keyCombo","key":" ","code":"Space","modifiers":["command"]}"#))
+        for _ in 0..<40 where !engine.isShowingFocusOverlay || engine.activeTarget.type != .display {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget.type, .display)
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+
+        try await ws.send(.string(#"{"type":"keyCombo","key":"Enter","code":"Enter","modifiers":[]}"#))
+        for _ in 0..<45 where engine.isShowingFocusOverlay || engine.activeTarget != ActiveTarget(type: .window, id: mockWindowID) {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+
+        // 5b) Cmd+Space Spotlight + click -> enters overlay then snaps back after ~550ms
+        try await ws.send(.string(#"{"type":"keyCombo","key":" ","code":"Space","modifiers":["command"]}"#))
+        for _ in 0..<40 where !engine.isShowingFocusOverlay || engine.activeTarget.type != .display {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+
+        try await ws.send(.string(#"{"type":"click","x":0.5,"y":0.5,"button":"left","clickCount":1}"#))
+        for _ in 0..<50 where engine.isShowingFocusOverlay || engine.activeTarget != ActiveTarget(type: .window, id: mockWindowID) {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertTrue(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertEqual(engine.activeTarget, ActiveTarget(type: .window, id: mockWindowID))
+
+        // 6) App Expose while overlay active -> disconnect cleans up overlay, focus mode & saved frames
+        try await ws.send(.string(#"{"type":"action","name":"appExpose","params":{}}"#))
+        let exposeAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "appExpose" }
+        XCTAssertEqual(exposeAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine.isShowingFocusOverlay)
+
+        ws.cancel(with: .normalClosure, reason: nil)
+        for _ in 0..<40 where engine.isShowingFocusOverlay || engine.isWindowFocusModeEnabled || engine.hasSavedFocusWindowFrames {
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertFalse(engine.isShowingFocusOverlay)
+        XCTAssertFalse(engine.isWindowFocusModeEnabled)
+        XCTAssertFalse(engine.hasSavedFocusWindowFrames)
+    }
+
+    @MainActor
+    func testConcurrentPrivacyModeAndAudioEnableDoNotCancelPrivacyBroadcast() async throws {
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "audio-priv-tok",
+            captureSource: MockCaptureProvider(),
+            inputHandler: InputInjector(isDryRun: true)
+        )
+        try await engine.start()
+        defer {
+            Task { @MainActor in await engine.stop() }
+        }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "audio-priv-tok")
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        // Wait for hello
+        let helloDeadline = Date().addingTimeInterval(4.0)
+        while Date() < helloDeadline {
+            if case .string(let text) = try await ws.receive(),
+               let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+               (obj["type"] as? String) == "hello" {
+                break
+            }
+        }
+
+        // Send setPrivacyMode(true) and setAudio(true) back-to-back as iOS does on connect.
+        try await ws.send(.string(#"{"type":"action","name":"setPrivacyMode","params":{"enabled":"true"}}"#))
+        try await ws.send(.string(#"{"type":"action","name":"setAudio","params":{"enabled":"true","muteMac":"true"}}"#))
+
+        var sawPrivacyStateTrue = false
+        var sawPrivacyResult = false
+        var sawAudioResult = false
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline && !(sawPrivacyStateTrue && sawPrivacyResult && sawAudioResult) {
+            if case .string(let text) = try await ws.receive(),
+               let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+               let type = obj["type"] as? String {
+                if type == "privacyState", (obj["enabled"] as? Bool) == true {
+                    sawPrivacyStateTrue = true
+                } else if type == "actionResult" {
+                    let name = obj["name"] as? String
+                    if name == "setPrivacyMode", (obj["ok"] as? Bool) == true {
+                        sawPrivacyResult = true
+                    } else if name == "setAudio", (obj["ok"] as? Bool) == true {
+                        sawAudioResult = true
+                    }
+                }
+            }
+        }
+
+        XCTAssertTrue(sawPrivacyStateTrue, "Concurrent setAudio must NOT cancel setPrivacyMode's privacyState broadcast")
+        XCTAssertTrue(sawPrivacyResult)
+        XCTAssertTrue(sawAudioResult)
+        XCTAssertTrue(engine.isPrivacyModeEnabled)
+        XCTAssertTrue(engine.isAudioEnabled)
+    }
+
+    func testSkippedTrailingFrameFlushesImmediatelyOnAck() throws {
+        let (connection, _, tracker) = Self.makeDummyTracker()
+        defer { connection.cancel() }
+
+        // Fill the 3-frame LAN window.
+        let f1 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 10, y: 10, width: 40, height: 20)]))
+        XCTAssertEqual(f1.priorSkipped, .none)
+        let f2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 50, y: 10, width: 40, height: 20)]))
+        XCTAssertEqual(f2.priorSkipped, .none)
+        let f3 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 90, y: 10, width: 40, height: 20)]))
+        XCTAssertEqual(f3.priorSkipped, .none)
+
+        // Two trailing frames arrive while window is full (e.g. final text chunk + Return sent bubble).
+        let r3 = CGRect(x: 100, y: 200, width: 120, height: 40)
+        let r4 = CGRect(x: 120, y: 80, width: 200, height: 60)
+        XCTAssertNil(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [r3]))
+        XCTAssertNil(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [r4]))
+
+        // First ACK immediately returns the coalesced union of skipped dirty rects so the screen never stalls 140ms.
+        let flushed = tracker.handleAck(frameId: f1.frameId)
+        XCTAssertEqual(flushed, .rects(r3.union(r4)))
+
+        // Subsequent ACKs see nothing left pending.
+        XCTAssertNil(tracker.handleAck(frameId: f2.frameId))
+        XCTAssertNil(tracker.handleAck(frameId: f3.frameId))
+    }
+
+    // MARK: - 42. Zero-Dep QOI+LZFSE Lossless Codec, Hardware HEVC 4:4:4 vs 4:2:0 Benchmark, OWD & Burst CC
+
+    private static func makeSyntheticBGRAPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var pb: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
+              let pb else { return nil }
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, .shouldPropagate)
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        for y in 0..<height {
+            let row = base.advanced(by: y * bpr)
+            for x in 0..<width {
+                let off = x * 4
+                let (r, g, b): (UInt8, UInt8, UInt8) =
+                    y < 12 ? (242, 242, 246)
+                    : x < 32 ? ((x + y) % 5 == 0 ? (80, 180, 255) : (30, 32, 38))
+                    : y > height - 20 ? (UInt8((x * 255) / max(1, width)), UInt8((y * 255) / max(1, height)), 180)
+                    : ((x % 7 == 0 && y % 5 == 0) ? (215, 38, 56) : (250, 251, 253))
+                row[off] = b; row[off + 1] = g; row[off + 2] = r; row[off + 3] = 255
+            }
+        }
+        return pb
+    }
+
+    private static func decodeQOILZFSE(_ compressed: Data) -> (width: Int, height: Int, rgba: Data)? {
+        guard compressed.count > 4 else { return nil }
+        let rawLen = Int(UInt32(compressed[0]) << 24 | UInt32(compressed[1]) << 16 | UInt32(compressed[2]) << 8 | UInt32(compressed[3]))
+        guard rawLen >= 22, rawLen <= 64 * 1024 * 1024 else { return nil }
+        var qoi = Data(count: rawLen)
+        let got = qoi.withUnsafeMutableBytes { dst in
+            compressed.withUnsafeBytes { src in
+                compression_decode_buffer(
+                    dst.baseAddress!.assumingMemoryBound(to: UInt8.self), rawLen,
+                    src.baseAddress!.assumingMemoryBound(to: UInt8.self).advanced(by: 4), compressed.count - 4,
+                    nil, COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard got == rawLen, qoi[0] == 0x71, qoi[1] == 0x6F, qoi[2] == 0x69, qoi[3] == 0x66 else { return nil }
+        let w = Int(UInt32(qoi[4]) << 24 | UInt32(qoi[5]) << 16 | UInt32(qoi[6]) << 8 | UInt32(qoi[7]))
+        let h = Int(UInt32(qoi[8]) << 24 | UInt32(qoi[9]) << 16 | UInt32(qoi[10]) << 8 | UInt32(qoi[11]))
+        guard w > 0, h > 0 else { return nil }
+        var rgba = Data(count: w * h * 4)
+        var index = [UInt8](repeating: 0, count: 64 * 4)
+        var (r, g, b, a): (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 255)
+        var p = 14, run = 0
+        let end = rawLen - 8
+        qoi.withUnsafeBytes { rawSrc in
+            rgba.withUnsafeMutableBytes { rawDst in
+                let src = rawSrc.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                let dst = rawDst.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                for out in stride(from: 0, to: w * h * 4, by: 4) {
+                    if run > 0 {
+                        run -= 1
+                    } else if p < end {
+                        let b1 = src[p]; p += 1
+                        if b1 == 0xFE, p + 2 < end {
+                            r = src[p]; g = src[p + 1]; b = src[p + 2]; p += 3
+                        } else if b1 == 0xFF, p + 3 < end {
+                            r = src[p]; g = src[p + 1]; b = src[p + 2]; a = src[p + 3]; p += 4
+                        } else if (b1 & 0xC0) == 0x00 {
+                            let idx = Int(b1 & 0x3F) * 4
+                            r = index[idx]; g = index[idx + 1]; b = index[idx + 2]; a = index[idx + 3]
+                        } else if (b1 & 0xC0) == 0x40 {
+                            r = r &+ ((b1 >> 4) & 0x03) &- 2
+                            g = g &+ ((b1 >> 2) & 0x03) &- 2
+                            b = b &+ (b1 & 0x03) &- 2
+                        } else if (b1 & 0xC0) == 0x80, p < end {
+                            let b2 = src[p]; p += 1
+                            let vg = Int(b1 & 0x3F) - 32
+                            r = r &+ UInt8(truncatingIfNeeded: vg - 8 + Int((b2 >> 4) & 0x0F))
+                            g = g &+ UInt8(truncatingIfNeeded: vg)
+                            b = b &+ UInt8(truncatingIfNeeded: vg - 8 + Int(b2 & 0x0F))
+                        } else {
+                            run = Int(b1 & 0x3F)
+                        }
+                        let idx = ((Int(r) * 3 + Int(g) * 5 + Int(b) * 7 + Int(a) * 11) & 63) * 4
+                        index[idx] = r; index[idx + 1] = g; index[idx + 2] = b; index[idx + 3] = a
+                    }
+                    dst[out] = r; dst[out + 1] = g; dst[out + 2] = b; dst[out + 3] = a
+                }
+            }
+        }
+        return (w, h, rgba)
+    }
+
+    func testQOILZFSERoundtripAndCrispTile() throws {
+        let w = 128, h = 64
+        let pb = try XCTUnwrap(Self.makeSyntheticBGRAPixelBuffer(width: w, height: h))
+
+        // 1) Bit-exact QOI+LZFSE encode & decode roundtrip directly from 32BGRA CVPixelBuffer
+        let qoiPayload = try XCTUnwrap(QOICodec.encodePixelBufferBGRA32ToQOILZFSE(pb, cropX: 0, cropY: 0, cropW: w, cropH: h))
+        let decoded = try XCTUnwrap(Self.decodeQOILZFSE(qoiPayload))
+        XCTAssertEqual(decoded.width, w)
+        XCTAssertEqual(decoded.height, h)
+        XCTAssertEqual(decoded.rgba.count, w * h * 4)
+
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let srcBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self))
+        let srcBPR = CVPixelBufferGetBytesPerRow(pb)
+        decoded.rgba.withUnsafeBytes { raw in
+            let dst = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let s = y * srcBPR + x * 4, d = (y * w + x) * 4
+                    XCTAssertEqual(dst[d], srcBase[s + 2])
+                    XCTAssertEqual(dst[d + 1], srcBase[s + 1])
+                    XCTAssertEqual(dst[d + 2], srcBase[s])
+                    XCTAssertEqual(dst[d + 3], 255)
+                }
+            }
+        }
+
+        // 2) Viewport crisp tile (PNG vs QOI+LZFSE) + micro-dirty patch wire headers
+        let frame = CapturedFrame(
+            image: nil, pixelBuffer: pb, nativeWidth: w, nativeHeight: h,
+            target: ActiveTarget(type: .display, id: 1),
+            logicalBounds: CGRect(x: 0, y: 0, width: w / 2, height: h / 2), timestampMs: 1234
+        )
+        let encoder = ImageIOFrameEncoder()
+        let pngPacket = try XCTUnwrap(encoder.encodeViewportCrisp(
+            frame: frame, frameId: 1, viewport: .full, maxLongEdge: 3840, pngByteBudget: 8_000_000,
+            jpegFallbackQuality: 0.95, forced: true, preferQOILZFSE: false
+        ))
+        XCTAssertEqual(try FrameCodec.unpack(pngPacket).header.encoding, .png)
+
+        let qoiPacket = try XCTUnwrap(encoder.encodeViewportCrisp(
+            frame: frame, frameId: 2, viewport: .full, maxLongEdge: 3840, pngByteBudget: 8_000_000,
+            jpegFallbackQuality: 0.95, forced: true, preferQOILZFSE: true
+        ))
+        let unpackedQoi = try FrameCodec.unpack(qoiPacket)
+        XCTAssertEqual(unpackedQoi.header.frameType, .viewportCrisp)
+        XCTAssertEqual(unpackedQoi.header.encoding, .qoiLzfse)
+        XCTAssertTrue(unpackedQoi.header.flags.contains(.retinaNativeCrop))
+
+        let patchPacket = try XCTUnwrap(encoder.encodeLosslessDirtyRectPatch(
+            frame: frame, frameId: 3, dirtyRect: CGRect(x: 32, y: 16, width: 32, height: 16),
+            maxBytes: 300_000, preferQOILZFSE: true
+        ))
+        let unpackedPatch = try FrameCodec.unpack(patchPacket)
+        XCTAssertEqual(unpackedPatch.header.frameType, .dirtyRectPatch)
+        XCTAssertEqual(unpackedPatch.header.encoding, .qoiLzfse)
+    }
+
+    func testHardwareHEVC444Encode() throws {
+        guard HardwareVideoEncoder.supportsHardwareHEVC444 else {
+            throw XCTSkip("Host does not expose hardware HEVC Main 4:4:4")
+        }
+        let pb = try XCTUnwrap(Self.makeSyntheticBGRAPixelBuffer(width: 256, height: 128))
+        let encoder = HardwareVideoEncoder()
+        defer { encoder.reset() }
+
+        let idr = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc444, maxLongEdge: 256, bitrateBps: 12_000_000, quality: 0.90, forceKeyframe: true))
+        XCTAssertEqual(idr.codec, .hevc444)
+        XCTAssertEqual(idr.codec.statsCodecName, "videotoolbox-hevc-444")
+        XCTAssertTrue(idr.isHardwareAccelerated)
+        XCTAssertTrue(idr.isKeyframe)
+        let nals = Self.extractAnnexBNALTypes(from: idr.annexBData, isHEVC: true)
+        XCTAssertTrue(nals.contains(32) && nals.contains(33) && nals.contains(34), "HEVC 4:4:4 IDR must contain VPS/SPS/PPS, got \(nals)")
+
+        let delta = try XCTUnwrap(encoder.encode(pixelBuffer: pb, preferredCodec: .hevc444, maxLongEdge: 256, bitrateBps: 12_000_000, quality: 0.90, forceKeyframe: false))
+        XCTAssertEqual(delta.codec, .hevc444)
+        XCTAssertFalse(delta.isKeyframe)
+        XCTAssertFalse(delta.annexBData.isEmpty)
+    }
+
+    func testOWDQueueDelayBackoffBurstDeliveryRampUpScrollAccumulatorAndCapabilities() throws {
+        // 1) ClientHelloCapabilities & AckMessage.recvTimeUs backwards-compatible wire parsing
+        let modernHello = ClientControlMessage.parse(jsonText: #"{"type":"clientHello","capabilities":{"webcodecs":true,"hevc":true,"hevc444":true,"hevc42210":true,"crispQoiLzfse":true,"decoupledCursor":true,"dirtyRects":true}}"#)
+        if case .clientHello(let caps) = modernHello {
+            XCTAssertTrue(caps.hevc444)
+            XCTAssertTrue(caps.hevc42210)
+            XCTAssertTrue(caps.crispQoiLzfse)
+            if HardwareVideoEncoder.supportsHardwareHEVC444 {
+                XCTAssertEqual(RemoteEngine.preferredVideoCodec(for: caps), .hevc444)
+            }
+        } else {
+            XCTFail("Expected clientHello")
+        }
+        let legacyHello = ClientControlMessage.parse(jsonText: #"{"type":"clientHello","capabilities":{"webcodecs":true,"hevc":true}}"#)
+        if case .clientHello(let caps) = legacyHello {
+            XCTAssertFalse(caps.hevc444)
+            XCTAssertFalse(caps.hevc42210)
+            XCTAssertFalse(caps.crispQoiLzfse)
+            XCTAssertEqual(RemoteEngine.preferredVideoCodec(for: caps), .hevc)
+        } else {
+            XCTFail("Expected legacy clientHello")
+        }
+
+        let ackWithOWD = ClientControlMessage.parse(jsonText: #"{"type":"ack","frameId":7,"frameType":3,"recvTimeUs":987654321}"#)
+        if case .ack(let fid, _, _, _, let recvUs) = ackWithOWD {
+            XCTAssertEqual(fid, 7)
+            XCTAssertEqual(recvUs, 987_654_321)
+        } else {
+            XCTFail("Expected ack with recvTimeUs")
+        }
+
+        // 2) Post-encode dispatch timestamping excludes Mac encode duration from RTT/OWD,
+        //    and OWD backoff requires either single >35ms spike or 2 consecutive >25ms frames (no single-jitter sawtooth!).
+        let (conn, _, tracker) = Self.makeDummyTracker(remoteIP: "192.168.1.50")
+        defer { conn.cancel() }
+        let startBps = tracker.currentBitrateBps
+        let t0 = Date()
+
+        // 2a) Simulate 22ms Mac encode time between reserve and post-encode dispatch:
+        //     RTT & OWD must measure ONLY the 6ms wire transit, NOT 28ms!
+        let f1 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 1_000_000))
+        tracker.markDynamicDispatchTime(frameId: f1.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(0.022), sentTimeUs: 1_022_000)
+        _ = tracker.handleAck(frameId: f1.frameId, recvTimeUs: 51_028_000, now: t0.addingTimeInterval(0.028))
+        XCTAssertEqual(tracker.currentRTTMs ?? 999, 6.0, accuracy: 0.5, "Post-encode dispatch timestamp must exclude 22ms Mac encode time from RTT")
+
+        // 2b) Single-frame 28ms OWD jitter (25 < q <= 35) must NOT slash bitrate!
+        let f2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(0.10), sentTimeUs: 1_100_000))
+        tracker.markDynamicDispatchTime(frameId: f2.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(0.10), sentTimeUs: 1_100_000)
+        _ = tracker.handleAck(frameId: f2.frameId, recvTimeUs: 51_134_000, now: t0.addingTimeInterval(0.134)) // +28ms OWD (1 frame only)
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(1.0))
+        XCTAssertEqual(tracker.currentBitrateBps, startBps, "Single isolated 28ms OWD jitter frame must NOT trigger backoff")
+
+        // 2c) Clean frame resets consecutive counter, then 2 consecutive >25ms OWD frames MUST trigger backoff!
+        let fClean = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.10), sentTimeUs: 2_100_000))
+        tracker.markDynamicDispatchTime(frameId: fClean.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.10), sentTimeUs: 2_100_000)
+        _ = tracker.handleAck(frameId: fClean.frameId, recvTimeUs: 52_106_000, now: t0.addingTimeInterval(1.106)) // 0ms queue
+        let f3 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.20), sentTimeUs: 2_200_000))
+        tracker.markDynamicDispatchTime(frameId: f3.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.20), sentTimeUs: 2_200_000)
+        _ = tracker.handleAck(frameId: f3.frameId, recvTimeUs: 52_234_000, now: t0.addingTimeInterval(1.234)) // +28ms (#1)
+        let f4 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.30), sentTimeUs: 2_300_000))
+        tracker.markDynamicDispatchTime(frameId: f4.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.30), sentTimeUs: 2_300_000)
+        _ = tracker.handleAck(frameId: f4.frameId, recvTimeUs: 52_334_000, now: t0.addingTimeInterval(1.334)) // +28ms (#2 consecutive!)
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(tracker.currentBitrateBps, startBps * 3 / 4, "Two consecutive >25ms OWD frames must trigger smooth early backoff")
+
+        // 2d) Single severe >35ms OWD spike MUST trigger backoff immediately!
+        let bpsAfterConsec = tracker.currentBitrateBps
+        let f5 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000))
+        tracker.markDynamicDispatchTime(frameId: f5.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000)
+        _ = tracker.handleAck(frameId: f5.frameId, recvTimeUs: 53_144_000, now: t0.addingTimeInterval(2.144)) // +38ms > 35ms
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(3.0))
+        XCTAssertEqual(tracker.currentBitrateBps, bpsAfterConsec * 3 / 4, "Single >35ms OWD spike must trigger immediate backoff")
+
+        // 2e) Healthy 9ms LAN with +60ms cross-device clock offset jump MUST re-anchor immediately (ZERO false owdBackoff!)
+        let (lanConn, _, lanTracker) = Self.makeDummyTracker(remoteIP: "192.168.1.88")
+        defer { lanConn.cancel() }
+        let lanStartBps = lanTracker.currentBitrateBps
+        let lf0 = try XCTUnwrap(lanTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 1_000_000))
+        lanTracker.markDynamicDispatchTime(frameId: lf0.frameId, videoBytes: 120_000, now: t0, sentTimeUs: 1_000_000)
+        _ = lanTracker.handleAck(frameId: lf0.frameId, recvTimeUs: 51_009_000, now: t0.addingTimeInterval(0.009))
+        for step in 1...5 {
+            let ts = t0.addingTimeInterval(Double(step))
+            let sentUs = UInt64(1_000_000 + step * 1_000_000)
+            let lf = try XCTUnwrap(lanTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: ts, sentTimeUs: sentUs))
+            lanTracker.markDynamicDispatchTime(frameId: lf.frameId, videoBytes: 120_000, now: ts, sentTimeUs: sentUs)
+            // +60ms phantom clock jump while actual single-clock RTT stays 9ms
+            _ = lanTracker.handleAck(frameId: lf.frameId, recvTimeUs: sentUs + 50_069_000, now: ts.addingTimeInterval(0.009))
+            _ = lanTracker.sampleStats(now: ts.addingTimeInterval(0.5))
+        }
+        XCTAssertGreaterThanOrEqual(lanTracker.currentBitrateBps, lanStartBps, "9ms LAN with +60ms clock offset jump must NEVER trigger owdBackoff")
+
+        // 2f) 10s sliding min-OWD baseline window absorbs gradual clock drift on an 80ms WAN link
+        let (wanConn, _, wanTracker) = Self.makeDummyTracker(remoteIP: "100.64.1.9", transportHint: "tailscale", tailscaleRelay: "direct")
+        defer { wanConn.cancel() }
+        let wf0 = try XCTUnwrap(wanTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 1_000_000))
+        wanTracker.markDynamicDispatchTime(frameId: wf0.frameId, videoBytes: 120_000, now: t0, sentTimeUs: 1_000_000)
+        _ = wanTracker.handleAck(frameId: wf0.frameId, recvTimeUs: 51_040_000, now: t0.addingTimeInterval(0.080))
+        // Drift +20ms during second half of window (t=6s), then cross 10s boundary (t=11s) -> baseline rotates cleanly
+        let wf1 = try XCTUnwrap(wanTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(6.0), sentTimeUs: 7_000_000))
+        wanTracker.markDynamicDispatchTime(frameId: wf1.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(6.0), sentTimeUs: 7_000_000)
+        _ = wanTracker.handleAck(frameId: wf1.frameId, recvTimeUs: 57_060_000, now: t0.addingTimeInterval(6.080))
+        _ = wanTracker.sampleStats(now: t0.addingTimeInterval(7.0))
+        let bpsBeforeSlide = wanTracker.currentBitrateBps
+        let wf2 = try XCTUnwrap(wanTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(11.0), sentTimeUs: 12_000_000))
+        wanTracker.markDynamicDispatchTime(frameId: wf2.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(11.0), sentTimeUs: 12_000_000)
+        _ = wanTracker.handleAck(frameId: wf2.frameId, recvTimeUs: 62_080_000, now: t0.addingTimeInterval(11.080)) // +40ms vs old t0, +20ms vs promoted t6
+        _ = wanTracker.sampleStats(now: t0.addingTimeInterval(12.0))
+        XCTAssertGreaterThanOrEqual(wanTracker.currentBitrateBps, bpsBeforeSlide, "10s sliding min-OWD window must absorb gradual clock drift without false owdBackoff")
+
+        // 2g) High-RTT DERP (450ms): RTT-adaptive OWD thresholds ignore normal 35ms jitter, sustained congestion
+        //     never drops below pixel-area adaptive legible floor (0.80 bps/px), DataRateLimits scales IDR burst
+        //     headroom monotonically with pixel area (0.30 B/px), slow crisp budget tightens to <= 250 KB, and
+        //     consecutive encode failures escalate HEVC 4:4:4 -> HEVC 4:2:0 -> H.264 once per rung (recovering >= 4 Mbps).
+        let lanThresh = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 10.0)
+        XCTAssertEqual(lanThresh.consecutive, 25.0, accuracy: 0.1)
+        XCTAssertEqual(lanThresh.singleFrame, 35.0, accuracy: 0.1)
+        let derpThresh = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 450.0)
+        XCTAssertEqual(derpThresh.consecutive, 67.5, accuracy: 0.1)
+        XCTAssertEqual(derpThresh.singleFrame, 112.5, accuracy: 0.1)
+
+        // Pixel-area adaptive floor (0.80 bps/px) & IDR burst headroom (0.30 B/px) scale monotonically across resolutions
+        let smallMin = HardwareVideoEncoder.minLegibleBitrateBps(width: 800, height: 600)
+        let midMin = HardwareVideoEncoder.minLegibleBitrateBps(width: 1440, height: 1012)
+        let largeMin = HardwareVideoEncoder.minLegibleBitrateBps(width: 1920, height: 1350)
+        XCTAssertEqual(smallMin, 400_000, "Small 800x600 window must clamp to 400 kbps floor without wasting bandwidth")
+        XCTAssertEqual(midMin, 1_165_824, "1440x1012 desktop should keep ~1.17 Mbps legibility floor")
+        XCTAssertEqual(largeMin, 2_073_600, "1920x1350 desktop should scale to ~2.07 Mbps legibility floor")
+        XCTAssertLessThan(smallMin, midMin)
+        XCTAssertLessThan(midMin, largeMin)
+        XCTAssertEqual(HardwareVideoEncoder.minLegibleBitrateBps(width: 3840, height: 2400), 2_500_000)
+
+        let smallLimit = HardwareVideoEncoder.dataRateLimitBytesPerSecond(forBitrateBps: smallMin, width: 800, height: 600)
+        let midLimit = HardwareVideoEncoder.dataRateLimitBytesPerSecond(forBitrateBps: midMin, width: 1440, height: 1012)
+        let largeLimit = HardwareVideoEncoder.dataRateLimitBytesPerSecond(forBitrateBps: largeMin, width: 1920, height: 1350)
+        XCTAssertEqual(smallLimit, 144_000, "0.30 B/px IDR headroom at 800x600")
+        XCTAssertEqual(midLimit, 437_184, "0.30 B/px IDR headroom at 1440x1012")
+        XCTAssertEqual(largeLimit, 777_600, "0.30 B/px IDR headroom at 1920x1350")
+        XCTAssertLessThan(smallLimit, midLimit)
+        XCTAssertLessThan(midLimit, largeLimit)
+        XCTAssertEqual(HardwareVideoEncoder.dataRateLimitBytesPerSecond(forBitrateBps: 4_000_000, width: 1440, height: 1012), 1_250_000)
+
+        XCTAssertEqual(AdaptiveLinkController.minBitrateBps(for: .compact), 1_036_800)
+        XCTAssertLessThan(AdaptiveLinkController.minBitrateBps(for: .compact), AdaptiveLinkController.minBitrateBps(for: .high))
+        XCTAssertLessThan(AdaptiveLinkController.minBitrateBps(for: .high), AdaptiveLinkController.minBitrateBps(for: .ultra))
+
+        var slowDerp = AdaptiveLinkController(hint: .tailscaleDERP)
+        slowDerp.update(droppedFrames: 0, queueSaturated: false, rttMs: 450.0, elapsedSeconds: 1.0, deliveredVideoBps: 4_000_000, queueDelayMs: 38.0, owdConsecutiveElevated: true)
+        XCTAssertEqual(slowDerp.bitrateBps, 6_000_000, "Normal 38ms jitter on 450ms DERP must NOT trigger false owdBackoff")
+        for _ in 0..<40 {
+            slowDerp.update(droppedFrames: 2, queueSaturated: true, rttMs: 480.0, elapsedSeconds: 1.0, deliveredVideoBps: 100_000, queueDelayMs: 180.0, owdConsecutiveElevated: true)
+        }
+        XCTAssertEqual(slowDerp.bitrateBps, AdaptiveLinkController.minBitrateBps(for: .compact), "Sustained congestion must NEVER drop bitrate below compact tier's pixel-area floor")
+        XCTAssertEqual(slowDerp.encodingProfile(quality: .auto).crispPNGBudget, 120_000)
+
+        let caps444 = ClientHelloCapabilities(webcodecs: true, hevc: true, hevc444: true, hevc42210: true, crispQoiLzfse: true, h264Profiles: [], decoupledCursor: true, dirtyRects: true)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: caps444, bitrateBps: 1_800_000, forceStandardHEVCFallback: false), .hevc)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: caps444, bitrateBps: 12_000_000, forceStandardHEVCFallback: true), .hevc)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: caps444, bitrateBps: 12_000_000, forceStandardHEVCFallback: true, forceH264Fallback: true), .h264)
+        let (fbConn, _, fbTracker) = Self.makeDummyTracker(remoteIP: "100.64.2.2", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { fbConn.cancel() }
+        // 3 failures in HEVC 4:4:4 -> escalate to HEVC 4:2:0 once
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .hevc444))
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .hevc444))
+        XCTAssertEqual(fbTracker.recordEncodeFailure(currentCodec: .hevc444), .hevc, "3rd consecutive HEVC 4:4:4 failure must trigger HEVC 4:2:0 fallback + encoder reset")
+        XCTAssertTrue(fbTracker.isStandardHEVCFallbackActive)
+        XCTAssertFalse(fbTracker.isH264FallbackActive)
+        // 3 further failures in HEVC 4:2:0 -> escalate to H.264 once
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .hevc))
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .hevc))
+        XCTAssertEqual(fbTracker.recordEncodeFailure(currentCodec: .hevc), .h264, "3rd consecutive HEVC 4:2:0 failure must fall back to H.264 once")
+        XCTAssertTrue(fbTracker.isH264FallbackActive)
+        // Further failures once already at H.264 must NOT trigger infinite reset loops
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .h264))
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .h264))
+        XCTAssertNil(fbTracker.recordEncodeFailure(currentCodec: .h264), "Must not trigger infinite encoder reset loop once already in H.264 fallback")
+        fbTracker.recordEncodeSuccess(bitrateBps: 2_000_000)
+        XCTAssertTrue(fbTracker.isStandardHEVCFallbackActive, "Fallback stays active while bitrate < 4 Mbps")
+        XCTAssertTrue(fbTracker.isH264FallbackActive, "H.264 fallback stays active while bitrate < 4 Mbps")
+        fbTracker.recordEncodeSuccess(bitrateBps: 4_500_000)
+        XCTAssertFalse(fbTracker.isStandardHEVCFallbackActive, "Fallback clears cleanly once bitrate recovers >= 4 Mbps")
+        XCTAssertFalse(fbTracker.isH264FallbackActive, "H.264 fallback clears cleanly once bitrate recovers >= 4 Mbps")
+
+        // 3) Active 200ms burst delivery probes upward cleanly without idle-gap dilution
+        let (derpConn, _, derpTracker) = Self.makeDummyTracker(remoteIP: "100.64.0.9", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { derpConn.cancel() }
+        let derpStart = derpTracker.currentBitrateBps
+        let b1 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 2_000_000))
+        derpTracker.markDynamicDispatchTime(frameId: b1.frameId, videoBytes: 250_000, now: t0, sentTimeUs: 2_000_000)
+        _ = derpTracker.handleAck(frameId: b1.frameId, recvTimeUs: 52_000_000, now: t0.addingTimeInterval(0.08))
+        let b2 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(0.10), sentTimeUs: 2_100_000))
+        derpTracker.markDynamicDispatchTime(frameId: b2.frameId, videoBytes: 250_000, now: t0.addingTimeInterval(0.10), sentTimeUs: 2_100_000)
+        _ = derpTracker.handleAck(frameId: b2.frameId, recvTimeUs: 52_100_000, now: t0.addingTimeInterval(0.20))
+        _ = derpTracker.sampleStats(now: t0.addingTimeInterval(2.1))
+        XCTAssertGreaterThan(derpTracker.currentBitrateBps, derpStart, "200ms burst delivery rate must probe upward cleanly without idle-gap dilution")
+
+        // 4) Fractional scroll remainder accumulator carries sub-pixel deltas smoothly
+        var rem = 0.0
+        XCTAssertEqual(InputInjector.accumulateScrollStep(delta: 0.4, remainder: &rem), 0)
+        XCTAssertEqual(InputInjector.accumulateScrollStep(delta: 0.4, remainder: &rem), 0)
+        XCTAssertEqual(InputInjector.accumulateScrollStep(delta: 0.4, remainder: &rem), 1)
+        XCTAssertEqual(rem, 0.2, accuracy: 0.0001)
+    }
+
+    // MARK: - 43. Privacy-Safe Host DiagnosticLog Ring Buffer, getDiagnostics Action & Fast Overwrite Recovery
+
+    @MainActor
+    func testDiagnosticLogRingBufferCapGetDiagnosticsActionAndZeroSecretLeakage() async throws {
+        // 1) Ring buffer enforces maxEntries cap (evicts oldest, keeps newest in chronological order)
+        let ring = DiagnosticLog(maxEntries: 4)
+        for i in 1...7 {
+            ring.record("net", "event-\(i)")
+        }
+        let entries = ring.formattedEntries()
+        XCTAssertEqual(entries.count, 4)
+        XCTAssertTrue(entries[0].contains("[net] event-4"))
+        XCTAssertTrue(entries[3].contains("[net] event-7"))
+        XCTAssertFalse(entries.joined(separator: "\n").contains("event-1"))
+
+        // 2) Faster LAN micro-dirty overwrite recovery uses resolvedCrispSettleDelayMs (< 100ms on LAN vs old 140ms)
+        XCTAssertLessThan(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 5.0, quality: .auto), 100)
+        XCTAssertEqual(RemoteEngine.resolvedCrispSettleDelayMs(isFirstFrame: false, rttMs: 5.0, quality: .crisp), 55)
+
+        // 3) Live loopback WebSocket test: "getDiagnostics" returns sanitized telemetry with ZERO secret/PII leakage
+        let secretToken = "diag-secret-token-998877"
+        let secretPassword = "TopSecretPassword!42"
+        let secretUserText = "PrivateDictatedMessage99"
+        let secretClipboard = "PrivateClipboardBody77"
+
+        let injector = InputInjector(isDryRun: true)
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: secretToken,
+            inputHandler: injector
+        )
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: secretToken)
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        var sentActions = false
+        var diagnosticsReport: String?
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            let msg = try await ws.receive()
+            if case .string(let text) = msg,
+               let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+               let type = obj["type"] as? String {
+                if type == "hello" && !sentActions {
+                    sentActions = true
+                    try await ws.send(.string(#"{"type":"clientHello","capabilities":{"webcodecs":true,"hevc":true,"hevc444":true,"crispQoiLzfse":true,"dirtyRects":true}}"#))
+                    try await ws.send(.string(#"{"type":"typePassword","password":"\#(secretPassword)","submit":false}"#))
+                    try await ws.send(.string(#"{"type":"promptInject","text":"\#(secretUserText)","submit":false}"#))
+                    try await ws.send(.string(#"{"type":"clipboardSet","text":"\#(secretClipboard)","paste":false}"#))
+                    try await ws.send(.string(#"{"type":"action","name":"getDiagnostics","params":{}}"#))
+                } else if type == "actionResult",
+                          (obj["name"] as? String) == "getDiagnostics",
+                          (obj["ok"] as? Bool) == true {
+                    diagnosticsReport = obj["message"] as? String
+                    break
+                }
+            }
+        }
+
+        let report = try XCTUnwrap(diagnosticsReport, "Expected actionResult for getDiagnostics")
+        XCTAssertTrue(report.contains("macOS Host v"), "Expected host header in diagnostics report")
+        XCTAssertTrue(report.contains("[net] connect"), "Expected connect event in diagnostics report")
+        XCTAssertTrue(report.contains("[caps]"), "Expected negotiated caps event in diagnostics report")
+        XCTAssertFalse(report.contains(secretToken), "Diagnostics must NEVER leak pairing token")
+        XCTAssertFalse(report.contains("token="), "Diagnostics must NEVER leak token URLs")
+        XCTAssertFalse(report.contains(secretPassword), "Diagnostics must NEVER leak passwords")
+        XCTAssertFalse(report.contains(secretUserText), "Diagnostics must NEVER leak typed/dictated text")
+        XCTAssertFalse(report.contains(secretClipboard), "Diagnostics must NEVER leak clipboard contents")
+    }
+
+    // MARK: - 44. Apple-Native NWProtocolQUIC 4-Stream Transport, Mutual HMAC Auth, Security & Zero-HoL Benchmark
+
+    private final class LoopbackQUICClient: @unchecked Sendable {
+        let queue = DispatchQueue(label: "test.quic.client")
+        let group: NWConnectionGroup
+        var streams: [QUICFraming.StreamRole: NWConnection] = [:]
+
+        init(port: UInt16, expectedCertSHA256: String) {
+            let quicOpts = NWProtocolQUIC.Options(alpn: [QUICFraming.alpn])
+            quicOpts.initialMaxStreamsBidirectional = 16
+            quicOpts.initialMaxData = 16_000_000
+            quicOpts.initialMaxStreamDataBidirectionalLocal = 4_000_000
+            quicOpts.initialMaxStreamDataBidirectionalRemote = 4_000_000
+            quicOpts.idleTimeout = 30_000
+            sec_protocol_options_set_verify_block(quicOpts.securityProtocolOptions, { _, trust, complete in
+                let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard let chain = SecTrustCopyCertificateChain(secTrust) as? [SecCertificate],
+                      let leaf = chain.first else {
+                    complete(false)
+                    return
+                }
+                let der = SecCertificateCopyData(leaf) as Data
+                let got = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+                complete(QUICFraming.constantTimeEqual(got, expectedCertSHA256))
+            }, queue)
+            let params = NWParameters(quic: quicOpts)
+            params.serviceClass = .interactiveVideo
+            let mux = NWMultiplexGroup(to: .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: port)!))
+            self.group = NWConnectionGroup(with: mux, using: params)
+        }
+
+        func connect(roles: [QUICFraming.StreamRole] = [.control, .video, .crisp, .audio]) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let once = OSAllocatedUnfairLock(initialState: false)
+                group.setReceiveHandler(maximumMessageSize: 65536, rejectOversizedMessages: false) { _, _, _ in }
+                group.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        if once.withLock({ let d = $0; $0 = true; return !d }) {
+                            cont.resume()
+                        }
+                    case .failed(let err):
+                        if once.withLock({ let d = $0; $0 = true; return !d }) {
+                            cont.resume(throwing: err)
+                        }
+                    default:
+                        break
+                    }
+                }
+                group.start(queue: queue)
+            }
+
+            for role in roles {
+                let sOpts = NWProtocolQUIC.Options(alpn: [QUICFraming.alpn])
+                sOpts.direction = .bidirectional
+                guard let conn = NWConnection(from: group, using: sOpts) else {
+                    throw NSError(domain: "QUICTest", code: -1)
+                }
+                streams[role] = conn
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let once = OSAllocatedUnfairLock(initialState: false)
+                    conn.stateUpdateHandler = { st in
+                        switch st {
+                        case .ready:
+                            conn.send(content: Data([role.rawValue]), completion: .contentProcessed { err in
+                                if once.withLock({ let d = $0; $0 = true; return !d }) {
+                                    if let err { cont.resume(throwing: err) } else { cont.resume() }
+                                }
+                            })
+                        case .failed(let err):
+                            if once.withLock({ let d = $0; $0 = true; return !d }) {
+                                cont.resume(throwing: err)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    conn.start(queue: queue)
+                }
+            }
+        }
+
+        func sendJSON(_ obj: [String: Any], on role: QUICFraming.StreamRole = .control) async throws {
+            guard let conn = streams[role] else { throw NSError(domain: "QUICTest", code: -2) }
+            let data = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+            let frame = QUICFraming.encodeFrame(kind: .textJSON, payload: data)
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                conn.send(content: frame, completion: .contentProcessed { err in
+                    if let err { cont.resume(throwing: err) } else { cont.resume() }
+                })
+            }
+        }
+
+        func sendBinary(_ payload: Data, on role: QUICFraming.StreamRole) async throws {
+            guard let conn = streams[role] else { throw NSError(domain: "QUICTest", code: -2) }
+            let frame = QUICFraming.encodeFrame(kind: .binaryJR, payload: payload)
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                conn.send(content: frame, completion: .contentProcessed { err in
+                    if let err { cont.resume(throwing: err) } else { cont.resume() }
+                })
+            }
+        }
+
+        func readFrame(on role: QUICFraming.StreamRole) async throws -> (QUICFraming.FrameKind, Data) {
+            guard let conn = streams[role] else { throw NSError(domain: "QUICTest", code: -2) }
+            let hdr = try await readExact(on: conn, count: QUICFraming.headerSize)
+            guard let (len, kind) = QUICFraming.decodeHeader(hdr) else {
+                throw NSError(domain: "QUICTest", code: -3)
+            }
+            let body = len > 0 ? try await readExact(on: conn, count: len) : Data()
+            return (kind, body)
+        }
+
+        private func readExact(on conn: NWConnection, count: Int) async throws -> Data {
+            var acc = Data()
+            while acc.count < count {
+                let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                    conn.receive(minimumIncompleteLength: 1, maximumLength: count - acc.count) { data, _, isComplete, err in
+                        if let err {
+                            cont.resume(throwing: err)
+                        } else if let data, !data.isEmpty {
+                            cont.resume(returning: data)
+                        } else if isComplete {
+                            cont.resume(throwing: NSError(domain: "QUICTest", code: -4))
+                        } else {
+                            cont.resume(returning: Data())
+                        }
+                    }
+                }
+                acc.append(chunk)
+            }
+            return acc
+        }
+
+        func authenticate(
+            token: String,
+            proofCertSHA256: String,
+            transportHint: String = "lan"
+        ) async throws -> (challenge: [String: Any], response: [String: Any], clientNonce: String, serverNonce: String) {
+            let (_, chData) = try await readFrame(on: .control)
+            let ch = try XCTUnwrap(try JSONSerialization.jsonObject(with: chData) as? [String: Any])
+            let srvNonce = try XCTUnwrap(ch["nonce"] as? String)
+            let cliNonce = QUICFraming.randomNonceHex()
+            let proof = QUICFraming.clientProof(pairingToken: token, serverNonce: srvNonce, clientNonce: cliNonce, certSHA256: proofCertSHA256)
+            try await sendJSON(["type": "quicAuth", "clientNonce": cliNonce, "proof": proof, "transportHint": transportHint])
+            let (_, respData) = try await readFrame(on: .control)
+            let resp = try XCTUnwrap(try JSONSerialization.jsonObject(with: respData) as? [String: Any])
+            return (ch, resp, cliNonce, srvNonce)
+        }
+
+        func readControlJSON(type expectedType: String, maxMessages: Int = 12) async throws -> [String: Any] {
+            for _ in 0..<maxMessages {
+                let (_, data) = try await readFrame(on: .control)
+                if let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   (obj["type"] as? String) == expectedType {
+                    return obj
+                }
+            }
+            XCTFail("Expected control message type=\(expectedType)")
+            return [:]
+        }
+
+        func close() {
+            for s in streams.values { s.cancel() }
+            streams.removeAll()
+            group.cancel()
+        }
+    }
+
+    @MainActor
+    func testQUICMultiStreamLoopbackAuthSecurityAndZeroHoLBlocking() async throws {
+        // 1) Framing & mutual HMAC unit invariants
+        let sample = Data("hello-quic".utf8)
+        let encoded = QUICFraming.encodeFrame(kind: .textJSON, payload: sample)
+        let decodedHdr = try XCTUnwrap(QUICFraming.decodeHeader(encoded))
+        XCTAssertEqual(decodedHdr.length, sample.count)
+        XCTAssertEqual(decodedHdr.kind, .textJSON)
+        XCTAssertNil(QUICFraming.decodeHeader(Data([0xFF, 0xFF, 0xFF, 0xFF, 0x01])), "Oversized payload must be rejected")
+        XCTAssertNil(QUICFraming.decodeHeader(Data([0x00, 0x00, 0x00, 0x04, 0x99])), "Unknown frame kind must be rejected")
+
+        // 2) Start host and verify `/api/ping` advertises `quicPort` + 64-hex `quicCertSHA256`
+        let token = "quic-test-token-2026"
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: token)
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let quicInfo = try XCTUnwrap(engine.quicDiscoveryInfo, "QUIC server must start alongside WebSocket server")
+        XCTAssertEqual(quicInfo.certSHA256.count, 64)
+        XCTAssertGreaterThan(quicInfo.port, 0)
+
+        let (pingData, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(engine.port)/api/ping")!)
+        let pingJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: pingData) as? [String: Any])
+        XCTAssertEqual(pingJSON["quicPort"] as? Int, Int(quicInfo.port))
+        XCTAssertEqual(pingJSON["quicCertSHA256"] as? String, quicInfo.certSHA256)
+
+        // 3) Security: wrong pairing token & tampered certSHA256 MUST both be rejected with quicAuthError (4001)
+        for (badTok, badHash) in [("wrong-token", quicInfo.certSHA256), (token, String(repeating: "a", count: 64))] {
+            let badClient = LoopbackQUICClient(port: quicInfo.port, expectedCertSHA256: quicInfo.certSHA256)
+            defer { badClient.close() }
+            try await badClient.connect(roles: [.control])
+            let auth = try await badClient.authenticate(token: badTok, proofCertSHA256: badHash)
+            XCTAssertEqual(auth.response["type"] as? String, "quicAuthError")
+            XCTAssertEqual(auth.response["code"] as? Int, 4001)
+        }
+
+        // 4) Valid 4-stream QUIC connect, mutual HMAC verification, hello(wireProtocol="quic"), video & crisp delivery
+        let client = LoopbackQUICClient(port: quicInfo.port, expectedCertSHA256: quicInfo.certSHA256)
+        defer { client.close() }
+        try await client.connect()
+        let auth = try await client.authenticate(token: token, proofCertSHA256: quicInfo.certSHA256)
+        XCTAssertEqual(auth.challenge["type"] as? String, "quicChallenge")
+        XCTAssertEqual(auth.challenge["certSHA256"] as? String, quicInfo.certSHA256)
+        XCTAssertEqual(auth.response["type"] as? String, "quicAuthOk")
+        XCTAssertEqual(
+            auth.response["serverProof"] as? String,
+            QUICFraming.serverProof(pairingToken: token, clientNonce: auth.clientNonce, serverNonce: auth.serverNonce, certSHA256: quicInfo.certSHA256)
+        )
+
+        let hello = try await client.readControlJSON(type: "hello")
+        XCTAssertEqual(hello["wireProtocol"] as? String, "quic")
+
+        try await client.sendJSON([
+            "type": "clientHello",
+            "capabilities": ["webcodecs": true, "hevc": true, "crispQoiLzfse": true, "dirtyRects": true]
+        ])
+        try await client.sendJSON(["type": "requestCrisp"])
+
+        let (vKind, vData) = try await client.readFrame(on: .video)
+        XCTAssertEqual(vKind, .binaryJR)
+        XCTAssertEqual(try FrameCodec.unpack(vData).header.frameType, .hardwareH264)
+
+        let (cKind, cData) = try await client.readFrame(on: .crisp)
+        XCTAssertEqual(cKind, .binaryJR)
+        let cUnpacked = try FrameCodec.unpack(cData)
+        XCTAssertEqual(cUnpacked.header.frameType, .viewportCrisp)
+        XCTAssertEqual(cUnpacked.header.encoding, .qoiLzfse)
+
+        // 5) Intentional host disconnect MUST deliver explicit `quicClose` (1008) on Control stream 0x01
+        let activeClientID = try XCTUnwrap(engine.connectedClients.first?.id)
+        XCTAssertTrue(engine.disconnectClient(id: activeClientID))
+        let closeObj = try await client.readControlJSON(type: "quicClose")
+        XCTAssertEqual(closeObj["code"] as? Int, 1008)
+        XCTAssertEqual(closeObj["reason"] as? String, "Disconnected by host")
+    }
+
+    // MARK: - 52. Input-Triggered Crisp Settle, Capture Dedupe Bypass & Prompt Completion
+
+    @MainActor
+    func testInputCrispSettleCaptureBypassAndPromptCompletion() async throws {
+        // 1) ScreenCaptureKitProvider.shouldSkipDuplicateFrame:
+        //    Idle desktops still dedupe empty dirtyRects and matching 24x24 sparse hashes,
+        //    while post-input windows MUST bypass both so 1-glyph Backspace edits never drop.
+        XCTAssertFalse(
+            ScreenCaptureKitProvider.shouldSkipDuplicateFrame(
+                hasPreviousFrame: false,
+                rawDirtyRectsCount: 0,
+                sameSize: true,
+                contentHash: 0xABCD,
+                lastContentHash: 0xABCD,
+                isInputBypassActive: false
+            )
+        )
+        XCTAssertTrue(
+            ScreenCaptureKitProvider.shouldSkipDuplicateFrame(
+                hasPreviousFrame: true,
+                rawDirtyRectsCount: 0,
+                sameSize: true,
+                contentHash: nil,
+                lastContentHash: nil,
+                isInputBypassActive: false
+            ),
+            "Idle desktop must still skip empty dirtyRects"
+        )
+        XCTAssertFalse(
+            ScreenCaptureKitProvider.shouldSkipDuplicateFrame(
+                hasPreviousFrame: true,
+                rawDirtyRectsCount: 0,
+                sameSize: true,
+                contentHash: nil,
+                lastContentHash: nil,
+                isInputBypassActive: true
+            ),
+            "Post-input window must NOT drop empty-dirtyRect frames"
+        )
+        XCTAssertTrue(
+            ScreenCaptureKitProvider.shouldSkipDuplicateFrame(
+                hasPreviousFrame: true,
+                rawDirtyRectsCount: nil,
+                sameSize: true,
+                contentHash: 0x1234,
+                lastContentHash: 0x1234,
+                isInputBypassActive: false
+            ),
+            "Idle desktop must still dedupe matching content hashes"
+        )
+        XCTAssertFalse(
+            ScreenCaptureKitProvider.shouldSkipDuplicateFrame(
+                hasPreviousFrame: true,
+                rawDirtyRectsCount: nil,
+                sameSize: true,
+                contentHash: 0x1234,
+                lastContentHash: 0x1234,
+                isInputBypassActive: true
+            ),
+            "Post-input window must NOT drop frames whose 1-char edit missed the 24x24 sparse hash grid"
+        )
+
+        // 2) ClientStreamTracker bounded input crisp coalescing (caps continuous Backspace repeat wait)
+        let (dummyConn, _, tracker) = Self.makeDummyTracker(remoteIP: "192.168.1.50")
+        defer { dummyConn.cancel() }
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(tracker.recordInputCrispDelayMs(baseDelayMs: 75, now: t0), 75)
+        XCTAssertEqual(tracker.recordInputCrispDelayMs(baseDelayMs: 75, now: t0.addingTimeInterval(0.08)), 75)
+        XCTAssertEqual(
+            tracker.recordInputCrispDelayMs(baseDelayMs: 75, now: t0.addingTimeInterval(0.19)),
+            35,
+            "Continuous Backspace/typing beyond 180ms coalesce cap must flush within 35ms (2 VSyncs)"
+        )
+        let token = tracker.bumpCrispToken()
+        tracker.recordCrispSent(bytes: 100_000, crispMs: 8.0, token: token)
+        XCTAssertEqual(
+            tracker.recordInputCrispDelayMs(baseDelayMs: 75, now: t0.addingTimeInterval(0.25)),
+            75,
+            "recordCrispSent must reset firstUnflushedInputAt"
+        )
+
+        // 3) InputInjector.injectPrompt completion callback fires for single-char, multi-line & empty inputs
+        let injector = InputInjector(isDryRun: true)
+        let completionCount = OSAllocatedUnfairLock(initialState: 0)
+        injector.injectPrompt(text: "a", submit: false, deleteCount: 0) {
+            completionCount.withLock { $0 += 1 }
+        }
+        injector.injectPrompt(text: "line1\nline2\nline3", submit: false, deleteCount: 2) {
+            completionCount.withLock { $0 += 1 }
+        }
+        injector.injectPrompt(text: "", submit: false, deleteCount: 0) {
+            completionCount.withLock { $0 += 1 }
+        }
+        XCTAssertEqual(completionCount.withLock { $0 }, 3)
+
+        // 4) Live mock RemoteEngine:
+        //    - Individual keyCombo("Backspace") keeps lightweight microDirty patches (NO unnecessary forced crisp tile)
+        //    - Multi-line promptInject completion STILL emits a forced viewportCrisp tile!
+        let mockCap = MockCaptureProvider()
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "input-crisp-tok",
+            captureSource: mockCap,
+            inputHandler: injector
+        )
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let qInfo = try XCTUnwrap(engine.quicDiscoveryInfo)
+        let client = LoopbackQUICClient(port: qInfo.port, expectedCertSHA256: qInfo.certSHA256)
+        defer { client.close() }
+        try await client.connect()
+        let (_, chData) = try await client.readFrame(on: .control)
+        let srvNonce = try XCTUnwrap((try JSONSerialization.jsonObject(with: chData) as? [String: Any])?["nonce"] as? String)
+        let cliNonce = QUICFraming.randomNonceHex()
+        let proof = QUICFraming.clientProof(
+            pairingToken: "input-crisp-tok",
+            serverNonce: srvNonce,
+            clientNonce: cliNonce,
+            certSHA256: qInfo.certSHA256
+        )
+        try await client.sendJSON([
+            "type": "quicAuth",
+            "clientNonce": cliNonce,
+            "proof": proof,
+            "transportHint": "lan"
+        ])
+        _ = try await client.readFrame(on: .control) // quicAuthOk
+        _ = try await client.readFrame(on: .control) // hello
+
+        try await client.sendJSON([
+            "type": "clientHello",
+            "capabilities": [
+                "webcodecs": true,
+                "hevc": true,
+                "hevc444": true,
+                "dirtyRects": true,
+                "crispQoiLzfse": true,
+                "decoupledCursor": true
+            ]
+        ])
+
+        func readNextCrispTile(expectForced: Bool, maxFrames: Int = 24) async throws -> BinaryFrameHeader {
+            for _ in 0..<maxFrames {
+                let (kind, data) = try await client.readFrame(on: .crisp)
+                XCTAssertEqual(kind, .binaryJR)
+                let hdr = (try FrameCodec.unpack(data)).header
+                try await client.sendJSON([
+                    "type": "ack",
+                    "frameId": Int(hdr.frameId),
+                    "frameType": Int(hdr.frameType.rawValue)
+                ])
+                if hdr.frameType == .viewportCrisp && (!expectForced || hdr.flags.contains(.forcedCrisp)) {
+                    return hdr
+                }
+            }
+            XCTFail("Expected viewportCrisp (forced=\(expectForced)) within \(maxFrames) crisp-stream frames")
+            throw NSError(domain: "JustRemoteCoreTests", code: 1)
+        }
+
+        // Wait for the initial settle crisp tile so `hasActiveCrispScreen == true`
+        let initHeader = try await readNextCrispTile(expectForced: false)
+        XCTAssertEqual(initHeader.frameType, .viewportCrisp)
+
+        // Send Backspace keyCombo -> must still be delivered to InputInjector cleanly without wasting bandwidth
+        // on a forced full-screen crisp tile (handled by lightweight microDirty patches + 600ms dedupe bypass).
+        try await client.sendJSON([
+            "type": "keyCombo",
+            "key": "Backspace",
+            "code": "Backspace",
+            "modifiers": []
+        ])
+
+        // Send a multi-line promptInject -> MUST produce a forced viewportCrisp tile after completion!
+        try await client.sendJSON([
+            "type": "promptInject",
+            "text": "First half of paragraph\nSecond half of paragraph",
+            "submit": false
+        ])
+        let promptHeader = try await readNextCrispTile(expectForced: true)
+        XCTAssertEqual(promptHeader.frameType, .viewportCrisp)
+        XCTAssertTrue(promptHeader.flags.contains(.forcedCrisp), "promptInject completion must trigger a forced crisp tile")
+        XCTAssertTrue(
+            injector.recordedActions.contains(where: {
+                if case .keyCombo(let keyCode, _) = $0 { return keyCode == 51 } // kVK_Delete (Backspace)
+                return false
+            }),
+            "Backspace keyCombo must still be dispatched to InputInjector"
+        )
+    }
+
+    // MARK: - 53. InputFocusProbe Classification, Dedupe, Protocol & Live RemoteEngine Delivery
+
+    @MainActor
+    func testInputFocusProbeClassificationDedupeAndLiveEngineDelivery() async throws {
+        // 1) Protocol contract: feature flag advertised, protocolVersion stays 1, wire JSON matches schema
+        XCTAssertEqual(JustRemoteProtocol.version, 1)
+        XCTAssertTrue(ServerCapabilities().features.contains("inputFocus"))
+
+        let wireMsg = InputFocusMessage(editable: true, secure: true, trigger: .poll)
+        let encoded = try JSONEncoder().encode(wireMsg)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(obj["type"] as? String, "inputFocus")
+        XCTAssertEqual(obj["editable"] as? Bool, true)
+        XCTAssertEqual(obj["secure"] as? Bool, true)
+        XCTAssertEqual(obj["trigger"] as? String, "poll")
+
+        // 2) Table-driven classification: secure fields, Chromium residual guard, SecurityAgent/PID corroboration,
+        //    read-only/disabled filters, click bounding-box hit-testing, and zero I-beam fallback (all 20 scenarios)
+        let secureState = InputFocusState(editable: true, secure: true)
+        let editableState = InputFocusState(editable: true, secure: false)
+        let bottomInput = AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: CGRect(x: 100, y: 600, width: 800, height: 80))
+        let framelessInput = AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: nil)
+        let secureBox = AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: true, frame: CGRect(x: 100, y: 400, width: 300, height: 32))
+        let cases: [(AXFocusedElementSnapshot?, SecureInputEnvironmentSnapshot, InputFocusTrigger, CGPoint?, AXFocusedElementSnapshot?, InputFocusState, String)] = [
+            (AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: true), .inactive, .click, nil, nil, secureState, "secure subrole"),
+            (AXFocusedElementSnapshot(role: "AXSecureTextField", subrole: nil, isEnabled: true), .inactive, .poll, nil, nil, secureState, "secure role"),
+            (AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: false), .inactive, .click, nil, nil, .none, "disabled secure"),
+            (AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.google.Chrome", frontmostAppPID: 4200, topmostVisibleWindowBundleID: "com.google.Chrome", consoleSecureInputPIDs: [9999]), .poll, nil, nil, .none, "Chromium residual secure input"),
+            (nil, SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.apple.Terminal", frontmostAppPID: 1234, topmostVisibleWindowBundleID: "com.apple.SecurityAgent", consoleSecureInputPIDs: []), .poll, nil, nil, secureState, "SecurityAgent"),
+            (nil, SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.apple.Terminal", frontmostAppPID: 1234, topmostVisibleWindowBundleID: "com.apple.Terminal", consoleSecureInputPIDs: [1234]), .poll, nil, nil, secureState, "matching consoleSecureInputPID"),
+            (AXFocusedElementSnapshot(role: "AXTextField", isEnabled: true, isValueSettable: true), .inactive, .click, nil, nil, editableState, "settable text field"),
+            (AXFocusedElementSnapshot(role: "AXTextField", isEnabled: true, isEditable: false, isValueSettable: false), .inactive, .click, nil, nil, .none, "read-only text field"),
+            (AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: false, isEditable: true, isValueSettable: true), .inactive, .click, nil, nil, .none, "disabled text area"),
+            (AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: true), .inactive, .click, nil, nil, editableState, "editable web area"),
+            (AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isValueSettable: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, editableState, "editable AXGroup"),
+            (AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: false, isValueSettable: false, hasSelectedTextRange: true), .inactive, .click, nil, nil, .none, "non-editable web area"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 200), nil, .none, "click outside bottom input"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), nil, editableState, "click inside bottom input"),
+            (bottomInput, .inactive, .click, CGPoint(x: 92, y: 640), nil, editableState, "click within 12pt edge tolerance"),
+            (framelessInput, .inactive, .click, CGPoint(x: 400, y: 200), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true), .none, "frameless non-editable hit-test"),
+            (framelessInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true), editableState, "frameless editable hit-test"),
+            (nil, .inactive, .click, CGPoint(x: 400, y: 200), nil, .none, "no I-beam fallback on nil AX"),
+            (secureBox, .inactive, .click, CGPoint(x: 500, y: 100), nil, .none, "click outside secure box"),
+            (secureBox, .inactive, .poll, nil, nil, secureState, "poll secure box")
+        ]
+        for (el, env, trigger, pt, hitEl, expected, label) in cases {
+            XCTAssertEqual(
+                InputFocusProbe.evaluate(element: el, environment: env, trigger: trigger, clickPoint: pt, elementAtClickPoint: hitEl),
+                expected,
+                label
+            )
+        }
+
+        // 3) Deduplicator: poll emits strictly on changes; click re-emits when editable == true
+        var dedupe = InputFocusDeduplicator()
+        XCTAssertFalse(dedupe.shouldEmit(.none, trigger: .poll))
+        XCTAssertTrue(dedupe.shouldEmit(editableState, trigger: .click))
+        XCTAssertTrue(dedupe.shouldEmit(editableState, trigger: .click), "Re-tapping same editable box must re-emit click")
+        XCTAssertFalse(dedupe.shouldEmit(editableState, trigger: .poll))
+        XCTAssertTrue(dedupe.shouldEmit(secureState, trigger: .poll))
+        XCTAssertFalse(dedupe.shouldEmit(secureState, trigger: .poll))
+        XCTAssertTrue(dedupe.shouldEmit(.none, trigger: .click))
+        XCTAssertFalse(dedupe.shouldEmit(.none, trigger: .click))
+
+        // 4) Live mock RemoteEngine end-to-end: click (50ms debounce), re-tap, drag ignore, and 750ms poll transition
+        let probeState = OSAllocatedUnfairLock(initialState: editableState)
+        let clickProbeCount = OSAllocatedUnfairLock(initialState: 0)
+        let scriptedProbe = InputFocusProbe(isMock: true) { trigger, _ in
+            if trigger == .click { clickProbeCount.withLock { $0 += 1 } }
+            return probeState.withLock { $0 }
+        }
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "focus-probe-tok", inputFocusProbe: scriptedProbe)
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let qInfo = try XCTUnwrap(engine.quicDiscoveryInfo)
+        let client = LoopbackQUICClient(port: qInfo.port, expectedCertSHA256: qInfo.certSHA256)
+        defer { client.close() }
+        try await client.connect()
+        _ = try await client.authenticate(token: "focus-probe-tok", proofCertSHA256: qInfo.certSHA256)
+        let resolvedHello = try await client.readControlJSON(type: "hello")
+        let features = try XCTUnwrap((resolvedHello["capabilities"] as? [String: Any])?["features"] as? [String])
+        XCTAssertTrue(features.contains("inputFocus"))
+
+        func readNextInputFocus(maxMessages: Int = 20) async throws -> InputFocusMessage {
+            for _ in 0..<maxMessages {
+                let (_, data) = try await client.readFrame(on: .control)
+                if let msg = try? JSONDecoder().decode(InputFocusMessage.self, from: data), msg.type == "inputFocus" {
+                    return msg
+                }
+            }
+            XCTFail("Expected inputFocus message within \(maxMessages) control messages")
+            throw NSError(domain: "JustRemoteCoreTests", code: 2)
+        }
+
+        // Left click -> debounced 50ms -> emits inputFocus(editable: true, secure: false, trigger: .click)
+        try await client.sendJSON(["type": "click", "x": 0.5, "y": 0.5, "button": "left", "clickCount": 1])
+        let firstClick = try await readNextInputFocus()
+        XCTAssertEqual(firstClick, InputFocusMessage(editable: true, secure: false, trigger: .click))
+
+        // Dragging mouseDown -> distant mouseUp must NOT trigger click probe
+        let countBeforeDrag = clickProbeCount.withLock { $0 }
+        try await client.sendJSON(["type": "mouseDown", "x": 0.2, "y": 0.2, "button": "left"])
+        try await client.sendJSON(["type": "mouseUp", "x": 0.7, "y": 0.7, "button": "left"])
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(clickProbeCount.withLock { $0 }, countBeforeDrag, "Mouse drag must NOT trigger click inputFocus probe")
+
+        // Non-drag mouseDown -> mouseUp on same editable box MUST re-emit click inputFocus
+        try await client.sendJSON(["type": "mouseDown", "x": 0.5, "y": 0.5, "button": "left"])
+        try await client.sendJSON(["type": "mouseUp", "x": 0.502, "y": 0.501, "button": "left"])
+        let secondClick = try await readNextInputFocus()
+        XCTAssertEqual(secondClick, InputFocusMessage(editable: true, secure: false, trigger: .click))
+
+        // Transition to secure field -> 750ms poll emits inputFocus(editable: true, secure: true, trigger: .poll)
+        probeState.withLock { $0 = InputFocusState(editable: true, secure: true) }
+        let pollSecure = try await readNextInputFocus()
+        XCTAssertEqual(pollSecure, InputFocusMessage(editable: true, secure: true, trigger: .poll))
+    }
+
+    // MARK: - 54. Auto-Lock on Disconnect (Immediate + Grace Period + Cancel) & setCursorVisible
+
+    @MainActor
+    func testAutoLockOnDisconnectGracePeriodAndCursorVisibilityControl() async throws {
+        // 1) Protocol action parsing & capabilities
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"action","name":"setAutoLockOnDisconnect","params":{"enabled":"true"}}"#),
+            .action(name: "setAutoLockOnDisconnect", params: ["enabled": "true"])
+        )
+        XCTAssertEqual(
+            ClientControlMessage.parse(jsonText: #"{"type":"action","name":"setCursorVisible","params":{"visible":"false"}}"#),
+            .action(name: "setCursorVisible", params: ["visible": "false"])
+        )
+        XCTAssertTrue(ServerCapabilities().features.contains("autoLockOnDisconnect"))
+        XCTAssertTrue(ServerCapabilities().features.contains("cursorVisibility"))
+
+        // 2) Live mock RemoteEngine: autoLockOnDisconnect + setCursorVisible + disconnect restore
+        let lockCount = OSAllocatedUnfairLock(initialState: 0)
+        let mockCap = MockCaptureProvider()
+        let engine = RemoteEngine(
+            port: 0, mockMode: true, tokenOverride: "autolock-cursor-tok",
+            captureSource: mockCap, autoLockGraceSeconds: 0.25,
+            lockScreenAction: { lockCount.withLock { $0 += 1 } }
+        )
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+        XCTAssertFalse(engine.isAutoLockOnDisconnectEnabled)
+
+        func connectQUIC() async throws -> LoopbackQUICClient {
+            let qInfo = try XCTUnwrap(engine.quicDiscoveryInfo)
+            let c = LoopbackQUICClient(port: qInfo.port, expectedCertSHA256: qInfo.certSHA256)
+            try await c.connect()
+            _ = try await c.authenticate(token: "autolock-cursor-tok", proofCertSHA256: qInfo.certSHA256)
+            return c
+        }
+
+        let c1 = try await connectQUIC()
+        let hello1 = try await c1.readControlJSON(type: "hello")
+        XCTAssertEqual(hello1["autoLockOnDisconnect"] as? Bool, false)
+        let feats1 = try XCTUnwrap((hello1["capabilities"] as? [String: Any])?["features"] as? [String])
+        XCTAssertTrue(feats1.contains("autoLockOnDisconnect") && feats1.contains("cursorVisibility"))
+
+        try await c1.sendJSON(["type": "clientHello", "capabilities": ["webcodecs": true, "decoupledCursor": false, "dirtyRects": true]])
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(mockCap.currentShowsCursor)
+
+        try await c1.sendJSON(["type": "action", "name": "setCursorVisible", "params": ["visible": "false"]])
+        _ = try await c1.readControlJSON(type: "actionResult")
+        XCTAssertFalse(mockCap.currentShowsCursor)
+        let updatesAfterHide = mockCap.showsCursorUpdateCount
+        try await c1.sendJSON(["type": "action", "name": "setCursorVisible", "params": ["visible": "false"]])
+        _ = try await c1.readControlJSON(type: "actionResult")
+        XCTAssertEqual(mockCap.showsCursorUpdateCount, updatesAfterHide, "Redundant setCursorVisible(false) must not reconfigure stream")
+
+        try await c1.sendJSON(["type": "action", "name": "setAutoLockOnDisconnect", "params": ["enabled": "true"]])
+        let actionRes = try await c1.readControlJSON(type: "actionResult")
+        XCTAssertEqual(actionRes["ok"] as? Bool, true)
+        XCTAssertEqual(actionRes["autoLockOnDisconnect"] as? Bool, true)
+        XCTAssertTrue(engine.isAutoLockOnDisconnectEnabled)
+
+        c1.close()
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertTrue(mockCap.currentShowsCursor)
+        XCTAssertEqual(lockCount.withLock { $0 }, 1)
+
+        let c2 = try await connectQUIC()
+        let hello2 = try await c2.readControlJSON(type: "hello")
+        XCTAssertEqual(hello2["autoLockOnDisconnect"] as? Bool, true)
+        let c3 = try await connectQUIC()
+        _ = try await c3.readControlJSON(type: "hello")
+        c2.close()
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(lockCount.withLock { $0 }, 1, "Takeover/reconnect must NOT trigger auto-lock")
+
+        try await c3.sendJSON(["type": "action", "name": "setAutoLockOnDisconnect", "params": ["enabled": "false"]])
+        _ = try await c3.readControlJSON(type: "actionResult")
+        c3.close()
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertEqual(lockCount.withLock { $0 }, 1)
+    }
+
+    // MARK: - 55. VirtualMicBridge, BinaryFrameHeader (.micAudio/.pcmS16LE), QUIC 0x04 Uplink & Disconnect Restore
+
+    @MainActor
+    func testVirtualMicFrameCodecQUICUplinkSetMicAndDisconnectDefaultInputRestore() async throws {
+        // 1) BinaryFrameHeader pack/unpack for frameType = 7 (.micAudio), encoding = 8 (.pcmS16LE)
+        let sampleCount = 960 // 20ms @ 48kHz Mono
+        var pcm = Data(capacity: sampleCount * 2)
+        for i in 0..<sampleCount {
+            let s: Int16 = (i % 2 == 0) ? 16_384 : -16_384 // +0.5 / -0.5
+            pcm.append(UInt8(truncatingIfNeeded: UInt16(bitPattern: s)))
+            pcm.append(UInt8(truncatingIfNeeded: UInt16(bitPattern: s) >> 8))
+        }
+        let header = BinaryFrameHeader(
+            frameType: .micAudio,
+            encoding: .pcmS16LE,
+            flags: [],
+            frameId: 7,
+            displayW: 48_000,
+            displayH: 1,
+            tileX: 0,
+            tileY: 0,
+            tileW: 0,
+            tileH: 0,
+            timestampMs: 1_700_000_000_000
+        )
+        let packed = FrameCodec.pack(header: header, payload: pcm)
+        let unpacked = try FrameCodec.unpack(packed)
+        XCTAssertEqual(unpacked.header, header)
+        XCTAssertEqual(unpacked.payload, pcm)
+        XCTAssertEqual(packed[3], 7)
+        XCTAssertEqual(packed[4], 8)
+        XCTAssertTrue(ServerCapabilities().features.contains("micForwarding"))
+
+        // 2) Pure mock backend (never touches real CoreAudio or osascript)
+        final class MockMicBackend: VirtualMicHardwareBackend, @unchecked Sendable {
+            private struct State {
+                var installed: Bool = true
+                var defaultInputUID: String = "BuiltInMicrophoneDevice"
+                var availableInputUIDs: [String] = ["BuiltInMicrophoneDevice"]
+                var sinkStarted: Bool = false
+                var startCount: Int = 0
+                var stopCount: Int = 0
+            }
+            private let lock = OSAllocatedUnfairLock(initialState: State())
+
+            var installed: Bool {
+                get { lock.withLock { $0.installed } }
+                set { lock.withLock { $0.installed = newValue } }
+            }
+            var defaultInputUID: String {
+                get { lock.withLock { $0.defaultInputUID } }
+                set { lock.withLock { $0.defaultInputUID = newValue } }
+            }
+            var availableInputUIDs: [String] {
+                get { lock.withLock { $0.availableInputUIDs } }
+                set { lock.withLock { $0.availableInputUIDs = newValue } }
+            }
+            var sinkStarted: Bool { lock.withLock { $0.sinkStarted } }
+
+            func isDriverInstalled() -> Bool { lock.withLock { $0.installed } }
+            func currentDefaultInputDeviceUID() -> String? { lock.withLock { $0.defaultInputUID } }
+            @discardableResult func setDefaultInputDevice(uid: String) -> Bool {
+                lock.withLock { state in
+                    guard uid == CoreAudioVirtualMicBackend.micDeviceUID || state.availableInputUIDs.contains(uid) else {
+                        return false
+                    }
+                    state.defaultInputUID = uid
+                    return true
+                }
+            }
+            func fallbackInputDeviceUID(excludingUIDs: Set<String>) -> String? {
+                lock.withLock { state in
+                    state.availableInputUIDs.first { !excludingUIDs.contains($0) }
+                }
+            }
+            func startSinkOutput(renderCallback: @escaping @Sendable (UnsafeMutablePointer<Float>, Int) -> Void) throws {
+                lock.withLock { state in
+                    state.sinkStarted = true
+                    state.startCount += 1
+                }
+            }
+            func stopSinkOutput() {
+                lock.withLock { state in
+                    state.sinkStarted = false
+                    state.stopCount += 1
+                }
+            }
+        }
+
+        let backend = MockMicBackend()
+        let bridge = VirtualMicBridge(backend: backend)
+
+        // Driver missing -> enable throws .driverNotInstalled and leaves default input untouched
+        backend.installed = false
+        XCTAssertThrowsError(try bridge.enable(switchDefaultInput: true)) { err in
+            XCTAssertEqual(err as? VirtualMicError, .driverNotInstalled)
+        }
+        XCTAssertEqual(backend.defaultInputUID, "BuiltInMicrophoneDevice")
+        XCTAssertFalse(bridge.isEnabled)
+
+        // Driver installed -> live RemoteEngine QUIC 0x04 bidirectional uplink + live driver toggle + disconnect restore
+        backend.installed = true
+        let engine = RemoteEngine(port: 0, mockMode: true, tokenOverride: "mic-uplink-tok", virtualMicBridge: bridge)
+        try await engine.start()
+        defer { Task { @MainActor in await engine.stop() } }
+
+        let qInfo = try XCTUnwrap(engine.quicDiscoveryInfo)
+        let client = LoopbackQUICClient(port: qInfo.port, expectedCertSHA256: qInfo.certSHA256)
+        try await client.connect()
+        _ = try await client.authenticate(token: "mic-uplink-tok", proofCertSHA256: qInfo.certSHA256)
+
+        let hello = try await client.readControlJSON(type: "hello")
+        let features = try XCTUnwrap((hello["capabilities"] as? [String: Any])?["features"] as? [String])
+        XCTAssertTrue(features.contains("micForwarding"))
+        XCTAssertEqual(hello["micDriverInstalled"] as? Bool, true)
+        XCTAssertEqual(hello["micEnabled"] as? Bool, false)
+
+        try await client.sendJSON(["type": "action", "name": "setMic", "params": ["enabled": "true", "switchDefault": "true"]])
+        let enableRes = try await client.readControlJSON(type: "actionResult")
+        XCTAssertEqual(enableRes["ok"] as? Bool, true)
+        XCTAssertEqual(enableRes["micDriverInstalled"] as? Bool, true)
+        XCTAssertEqual(enableRes["micEnabled"] as? Bool, true)
+        XCTAssertTrue(backend.sinkStarted)
+        XCTAssertEqual(backend.defaultInputUID, CoreAudioVirtualMicBackend.micDeviceUID)
+
+        // Send 5× 20ms packets (100ms = 4800 < 5760 priming cushion) -> holds silence without dropping samples
+        try await Task.sleep(nanoseconds: 40_000_000)
+        for _ in 0..<5 {
+            try await client.sendBinary(packed, on: .audio)
+        }
+        for _ in 0..<40 where bridge.totalEnqueuedSamples < UInt64(sampleCount * 5) {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertEqual(bridge.totalEnqueuedSamples, UInt64(sampleCount * 5))
+        XCTAssertEqual(bridge.pullSamplesForTesting(frameCount: 4), [0, 0, 0, 0], "Ring must hold silence while below 120ms priming cushion")
+
+        // Send 6th packet (total 5760 == 120ms) -> exits priming and streams exact polarity continuously
+        try await client.sendBinary(packed, on: .audio)
+        for _ in 0..<30 where bridge.totalEnqueuedSamples < UInt64(sampleCount * 6) {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let pulled6 = bridge.pullSamplesForTesting(frameCount: 5760)
+        XCTAssertEqual(pulled6[0], 0.5, accuracy: 0.001)
+        XCTAssertEqual(pulled6[1], -0.5, accuracy: 0.001)
+        XCTAssertEqual(pulled6[5759], -0.5, accuracy: 0.001)
+
+        // Underrun re-enters priming, then realistic 100ms iOS installTap cadence (5×20ms sine bursts every 100ms)
+        // pulled continuously at 512 frames (10.67ms) for 1+ second MUST have 0 underruns and 0 silence cliffs!
+        XCTAssertEqual(bridge.pullSamplesForTesting(frameCount: 512), [Float](repeating: 0, count: 512))
+        var phase = 0
+        func makeSinePacket() -> Data {
+            var d = Data(capacity: sampleCount * 2)
+            for _ in 0..<sampleCount {
+                let s = Int16((sin(2.0 * Double.pi * 440.0 * Double(phase) / 48_000.0) * 0.6 * 32_767.0).rounded())
+                d.append(UInt8(truncatingIfNeeded: UInt16(bitPattern: s)))
+                d.append(UInt8(truncatingIfNeeded: UInt16(bitPattern: s) >> 8))
+                phase += 1
+            }
+            return d
+        }
+        var startedStreaming = false
+        var activeBlockCount = 0
+        var elapsedSamples = 0
+        var pulledSamples = 0
+        for burst in 0..<12 {
+            // Every 100 ms, iOS installTap synchronously delivers 5 × 20 ms packets (4800 samples)
+            for _ in 0..<5 {
+                bridge.enqueuePCMS16LE(makeSinePacket())
+            }
+            elapsedSamples += 4_800
+            // AUHAL pulls 512-sample blocks (~10.67 ms) continuously across each 100 ms interval
+            while pulledSamples + 512 <= elapsedSamples {
+                let block = bridge.pullSamplesForTesting(frameCount: 512)
+                pulledSamples += 512
+                let rms = sqrt(block.reduce(0.0) { $0 + Double($1 * $1) } / Double(block.count))
+                if burst == 0 {
+                    XCTAssertEqual(rms, 0.0, accuracy: 1e-6, "First 100ms burst (< 120ms priming) must hold silence")
+                } else {
+                    startedStreaming = true
+                    activeBlockCount += 1
+                    XCTAssertGreaterThan(rms, 0.35, "Continuous 100ms iOS burst stream must have ZERO underruns / silence cliffs (burst \(burst))")
+                }
+            }
+        }
+        XCTAssertTrue(startedStreaming)
+        XCTAssertGreaterThanOrEqual(activeBlockCount, 100, "Expected >1s of continuous 512-frame non-silent audio blocks")
+        XCTAssertEqual(bridge.recentPeak, 0.60, accuracy: 0.02)
+        XCTAssertEqual(bridge.maxPeak, 0.60, accuracy: 0.02)
+        // Trailing silence packet zeroes lastPeak while preserving session maxPeak for post-speech diagnostics
+        bridge.enqueuePCMS16LE(Data(count: sampleCount * 2))
+        XCTAssertEqual(bridge.recentPeak, 0.0, accuracy: 0.001)
+        XCTAssertEqual(bridge.maxPeak, 0.60, accuracy: 0.02)
+
+        // Diagnostics summary includes privacy-safe `mic=on(samples=...,maxPeak=...,lastPeak=...)` when mic is enabled
+        try await client.sendJSON(["type": "action", "name": "getDiagnostics", "params": [:]])
+        let diagRes = try await client.readControlJSON(type: "actionResult")
+        let diagMsg = try XCTUnwrap(diagRes["message"] as? String)
+        XCTAssertTrue(
+            diagMsg.contains("mic=on(samples=\(bridge.totalEnqueuedSamples),maxPeak=0.60,lastPeak=0.00)"),
+            "Diagnostics summary must expose privacy-safe mic sample count, maxPeak & lastPeak: \(diagMsg)"
+        )
+
+        // Live uninstall / reinstall push sync without reconnect
+        backend.installed = false
+        engine.refreshMicDriverStatus()
+        let uninstallSync = try await client.readControlJSON(type: "actionResult")
+        XCTAssertEqual(uninstallSync["name"] as? String, "setMic")
+        XCTAssertEqual(uninstallSync["micDriverInstalled"] as? Bool, false)
+        XCTAssertEqual(uninstallSync["micEnabled"] as? Bool, false)
+        XCTAssertFalse(engine.isMicEnabled)
+        XCTAssertEqual(backend.defaultInputUID, "BuiltInMicrophoneDevice")
+
+        backend.installed = true
+        engine.refreshMicDriverStatus()
+        let installSync = try await client.readControlJSON(type: "actionResult")
+        XCTAssertEqual(installSync["name"] as? String, "setMic")
+        XCTAssertEqual(installSync["micDriverInstalled"] as? Bool, true)
+        XCTAssertEqual(installSync["micEnabled"] as? Bool, false)
+
+        // Re-enable mic then verify rapid takeover synchronously disables mic BEFORE new client's hello
+        try await client.sendJSON(["type": "action", "name": "setMic", "params": ["enabled": "true", "switchDefault": "true"]])
+        _ = try await client.readControlJSON(type: "actionResult")
+        XCTAssertEqual(backend.defaultInputUID, CoreAudioVirtualMicBackend.micDeviceUID)
+        XCTAssertTrue(engine.isMicEnabled)
+
+        let client2 = LoopbackQUICClient(port: qInfo.port, expectedCertSHA256: qInfo.certSHA256)
+        try await client2.connect()
+        _ = try await client2.authenticate(token: "mic-uplink-tok", proofCertSHA256: qInfo.certSHA256)
+        let hello2 = try await client2.readControlJSON(type: "hello")
+        XCTAssertEqual(hello2["micEnabled"] as? Bool, false, "Rapid reconnect/takeover must synchronously disable virtual mic before sending hello")
+        XCTAssertFalse(engine.isMicEnabled)
+        XCTAssertFalse(backend.sinkStarted)
+        XCTAssertEqual(backend.defaultInputUID, "BuiltInMicrophoneDevice")
+        client.close()
+        client2.close()
+
+        // Unplugged original mic (e.g. AirPods/USB mic removed mid-session) must fall back to BuiltIn instead of leaving JustRemoteMic.input stuck
+        backend.availableInputUIDs = ["BluetoothAirPodsMic", "BuiltInMicrophoneDevice"]
+        backend.defaultInputUID = "BluetoothAirPodsMic"
+        try bridge.enable(switchDefaultInput: true)
+        XCTAssertEqual(backend.defaultInputUID, CoreAudioVirtualMicBackend.micDeviceUID)
+        backend.availableInputUIDs = ["BuiltInMicrophoneDevice"] // BluetoothAirPodsMic unplugged!
+        bridge.disable()
+        XCTAssertEqual(backend.defaultInputUID, "BuiltInMicrophoneDevice", "Unplugged saved mic must fall back to an available non-JustRemote input device")
+
+        // Verify centralized protocol transfer/clipboard size constants stay aligned across modules
+        XCTAssertEqual(FileDropReceiver.maxFileBytes, JustRemoteProtocol.maxFileTransferBytes)
+        XCTAssertEqual(InputInjector.maxClipboardImageBytes, JustRemoteProtocol.maxClipboardImageBytes)
+        XCTAssertEqual(JustRemoteProtocol.fileTransferChunkBytes, 512 * 1024)
+    }
+
+    // MARK: - 56. QUICCertificateManager Pure In-Memory Zero-File Identity
+
+    func testQUICCertificateManagerPureInMemoryZeroKeychainFilesAndMultiHandshake() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+        let certMgr = try QUICCertificateManager()
+        XCTAssertEqual(certMgr.certSHA256Hex.count, 64)
+
+        let authStore = AuthStore.ephemeral(token: "mem-identity-tok")
+        let server = QUICServer(authStore: authStore, rateLimiter: AuthRateLimiter())
+        let info = try await server.start(preferredPort: 0)
+        defer { server.stop() }
+
+        for _ in 0..<2 {
+            let client = LoopbackQUICClient(port: info.port, expectedCertSHA256: info.certSHA256)
+            defer { client.close() }
+            try await client.connect()
+            let auth = try await client.authenticate(token: "mem-identity-tok", proofCertSHA256: info.certSHA256)
+            XCTAssertEqual(auth.response["type"] as? String, "quicAuthOk")
+        }
+
+        let afterHandshakeKeychains = (try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil))?
+            .filter { $0.lastPathComponent.hasPrefix("justremote-quic-") && $0.pathExtension == "keychain-db" } ?? []
+        XCTAssertTrue(afterHandshakeKeychains.isEmpty, "Zero .keychain-db files must exist after QUIC TLS 1.3 handshakes")
+    }
+
+    // MARK: - 57. PrivacyCurtain Non-Occlusion Invariants & Zero-Flash In-Place Window Reuse (Headless)
+
+    @MainActor
+    func testPrivacyCurtainWindowDoesNotOccludeUnderlyingWindows() throws {
+        let f1 = NSRect(x: 40, y: 40, width: 120, height: 120)
+        let f2 = NSRect(x: 40, y: 40, width: 160, height: 140)
+        let f3 = NSRect(x: 220, y: 40, width: 120, height: 120)
+
+        let curtain = PrivacyCurtainController.makeCurtainWindow(frame: f1, isChinese: true)
+        defer { curtain.close() }
+        XCTAssertFalse(curtain.isOpaque, "Privacy curtain must be non-opaque so WindowServer does not occlude Electron/WeChat windows")
+        XCTAssertLessThan(curtain.alphaValue, 1.0, "Privacy curtain alphaValue must be strictly < 1.0")
+        XCTAssertGreaterThanOrEqual(curtain.alphaValue, 0.99, "Privacy curtain must remain visually pure black (>= 0.99)")
+        XCTAssertEqual(curtain.sharingType, .none, "Privacy curtain must stay excluded from ScreenCaptureKit")
+
+        let step1 = PrivacyCurtainController.reconcileCurtainWindows(existing: [], targetFrames: [f1], isChinese: true)
+        XCTAssertEqual(step1.kept.count, 1)
+        XCTAssertTrue(step1.retired.isEmpty)
+        let original = step1.kept[0]
+        defer { original.close() }
+
+        let step2 = PrivacyCurtainController.reconcileCurtainWindows(existing: step1.kept, targetFrames: [f2], isChinese: true)
+        XCTAssertTrue(step2.kept.count == 1 && step2.retired.isEmpty && step2.kept[0] === original)
+        XCTAssertEqual(step2.kept[0].frame.size, f2.size)
+
+        let step3 = PrivacyCurtainController.reconcileCurtainWindows(existing: step2.kept, targetFrames: [f2, f3], isChinese: true)
+        XCTAssertTrue(step3.kept.count == 2 && step3.retired.isEmpty && step3.kept[0] === original)
+        let second = step3.kept[1]
+        defer { second.close() }
+
+        let step4 = PrivacyCurtainController.reconcileCurtainWindows(existing: step3.kept, targetFrames: [f2], isChinese: true)
+        XCTAssertTrue(step4.kept.count == 1 && step4.kept[0] === original && step4.retired.count == 1 && step4.retired[0] === second)
+    }
+
+    // MARK: - 61. Focus-Mode Virtual Display Chrome Sizing & Display-Backed Window Capture Region
+
+    func testFocusModeVirtualDisplayChromeSizingAndDisplayBackedWindowCaptureRegion() {
+        let vdSize = WindowFocusManager.focusModeVirtualDisplaySize(requestedWidth: 1018, requestedHeight: 716, verticalChromeInset: 30)
+        XCTAssertEqual(vdSize.width, 1018)
+        XCTAssertEqual(vdSize.height, 746)
+        let targetFrame = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 1018, requestedHeight: 716,
+            visibleDisplayBounds: CGRect(x: 0, y: 30, width: vdSize.width, height: vdSize.height - 30)
+        )
+        XCTAssertEqual(targetFrame, CGRect(x: 0, y: 30, width: 1018, height: 716))
+        XCTAssertLessThan(abs(Double(targetFrame.width) / Double(targetFrame.height) - 2000.0 / 1406.0) / (2000.0 / 1406.0), 0.005)
+        XCTAssertEqual(WindowFocusManager.focusModeVirtualDisplaySize(requestedWidth: 1018, requestedHeight: 716, verticalChromeInset: 31).height, 748)
+        XCTAssertEqual(WindowFocusManager.focusModeVirtualDisplaySize(requestedWidth: 1018, requestedHeight: 716, verticalChromeInset: 0).height, 716)
+
+        // Table-driven display-backed `.window` capture region checks
+        let regionCases: [(CGRect, CGRect, CGRect?, CGRect?, Int?, Int?)] = [
+            (CGRect(x: 0, y: 30, width: 1018, height: 716), CGRect(x: 0, y: 0, width: 1018, height: 746), CGRect(x: 0, y: 30, width: 1018, height: 716), CGRect(x: 0, y: 30, width: 1018, height: 716), 2036, 1432),
+            (CGRect(x: 1540, y: 50, width: 1000, height: 700), CGRect(x: 1440, y: 0, width: 1920, height: 1080), CGRect(x: 100, y: 50, width: 1000, height: 700), CGRect(x: 1540, y: 50, width: 1000, height: 700), 2000, 1400),
+            (CGRect(x: -50, y: 30, width: 600, height: 500), CGRect(x: 0, y: 0, width: 1018, height: 746), CGRect(x: 0, y: 30, width: 550, height: 500), CGRect(x: 0, y: 30, width: 550, height: 500), 1100, 1000),
+            (CGRect(x: 3000, y: 0, width: 500, height: 500), CGRect(x: 0, y: 0, width: 1018, height: 746), nil, nil, nil, nil)
+        ]
+        for (win, disp, expSrc, expGlobal, expW, expH) in regionCases {
+            let r = ScreenCaptureKitProvider.computeWindowCaptureRegion(windowFrame: win, displayBounds: disp, displayScale: 2.0)
+            XCTAssertEqual(r?.sourceRect, expSrc)
+            XCTAssertEqual(r?.globalBounds, expGlobal)
+            XCTAssertEqual(r?.pixelWidth, expW)
+            XCTAssertEqual(r?.pixelHeight, expH)
+        }
+
+        let installCmd = VirtualMicBridge.buildInstallDriverShellCommand(sourcePath: "/Applications/JustRemote.app/Contents/Library/Audio/Plug-Ins/HAL/JustRemoteMic.driver")
+        let reload = "(/usr/bin/killall -9 coreaudiod || /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod || true)"
+        XCTAssertTrue(installCmd.contains("xattr -cr ") && installCmd.contains(reload))
+        let uninstallCmd = VirtualMicBridge.buildUninstallDriverShellCommand()
+        XCTAssertTrue(uninstallCmd.contains("rm -rf ") && uninstallCmd.contains(reload))
+        XCTAssertTrue(VirtualMicBridge.isUserAuthorizationCanceledError(VirtualMicError.installFailed("execution error: User canceled. (-128)")))
+        XCTAssertFalse(VirtualMicBridge.isUserAuthorizationCanceledError(VirtualMicError.installFailed("osascript exit 1")))
+    }
+
+    // MARK: - 62. Standalone Modifier / Fn Key Mapping, flagsChanged Flags & Disconnect Release
+
+    func testStandaloneModifierAndFnKeyMappingFlagsAndDisconnectRelease() {
+        // 1) KeyCodeMapper resolves Fn/Function (exact + lowercase) and right-side modifiers
+        let mapped: [(String, Int, CGEventFlags)] = [
+            ("Fn", kVK_Function, .maskSecondaryFn),
+            ("fn", kVK_Function, .maskSecondaryFn),
+            ("Function", kVK_Function, .maskSecondaryFn),
+            ("function", kVK_Function, .maskSecondaryFn),
+            ("AltRight", kVK_RightOption, .maskAlternate),
+            ("MetaRight", kVK_RightCommand, .maskCommand),
+            ("ControlRight", kVK_RightControl, .maskControl),
+            ("ShiftRight", kVK_RightShift, .maskShift)
+        ]
+        for (name, expectedCode, expectedFlag) in mapped {
+            let code = KeyCodeMapper.virtualKeyCode(for: name)
+            XCTAssertEqual(code, UInt16(expectedCode), "KeyCodeMapper(\(name))")
+            XCTAssertTrue(InputInjector.isStandaloneModifierKeyCode(UInt16(expectedCode)), "isStandaloneModifierKeyCode(\(name))")
+            XCTAssertEqual(InputInjector.standaloneModifierFlag(for: UInt16(expectedCode)), expectedFlag)
+            XCTAssertEqual(
+                InputInjector.standaloneModifierFlags(forKeyCode: UInt16(expectedCode), keyDown: true),
+                expectedFlag
+            )
+            XCTAssertEqual(
+                InputInjector.standaloneModifierFlags(forKeyCode: UInt16(expectedCode), keyDown: false),
+                []
+            )
+        }
+        XCTAssertFalse(InputInjector.isStandaloneModifierKeyCode(UInt16(kVK_ANSI_A)))
+        XCTAssertFalse(InputInjector.isStandaloneModifierKeyCode(UInt16(kVK_Space)))
+
+        // 2) Concurrent held modifiers merge cleanly on press and preserve sibling flags on release
+        let fnCode = UInt16(kVK_Function)
+        let rOptCode = UInt16(kVK_RightOption)
+        let lOptCode = UInt16(kVK_Option)
+        XCTAssertEqual(
+            InputInjector.standaloneModifierFlags(forKeyCode: fnCode, keyDown: true, otherModifiers: [.command], pressedKeyCodes: [rOptCode, fnCode]),
+            [.maskSecondaryFn, .maskCommand, .maskAlternate]
+        )
+        XCTAssertEqual(
+            InputInjector.standaloneModifierFlags(forKeyCode: fnCode, keyDown: false, otherModifiers: [.command], pressedKeyCodes: [rOptCode]),
+            [.maskCommand, .maskAlternate]
+        )
+        // Releasing AltRight while AltLeft is still held keeps .maskAlternate; releasing when alone clears it
+        XCTAssertEqual(
+            InputInjector.standaloneModifierFlags(forKeyCode: rOptCode, keyDown: false, pressedKeyCodes: [lOptCode]),
+            [.maskAlternate]
+        )
+        XCTAssertEqual(
+            InputInjector.standaloneModifierFlags(forKeyCode: rOptCode, keyDown: false, otherModifiers: [.option], pressedKeyCodes: []),
+            []
+        )
+
+        // 3) Actual CGEvent construction (in-memory, never posted): standalone modifiers emit .flagsChanged + magic tag
+        if let fnDown = InputInjector.makeKeyEvent(keyCode: fnCode, keyDown: true),
+           let fnUp = InputInjector.makeKeyEvent(keyCode: fnCode, keyDown: false),
+           let rOptDown = InputInjector.makeKeyEvent(keyCode: rOptCode, keyDown: true) {
+            XCTAssertEqual(fnDown.type, .flagsChanged)
+            XCTAssertEqual(fnDown.getIntegerValueField(.keyboardEventKeycode), Int64(kVK_Function))
+            XCTAssertTrue(fnDown.flags.contains(.maskSecondaryFn))
+            XCTAssertEqual(fnDown.getIntegerValueField(.eventSourceUserData), PrivacyInputFilter.remoteEventMagicTag)
+
+            XCTAssertEqual(fnUp.type, .flagsChanged)
+            XCTAssertFalse(fnUp.flags.contains(.maskSecondaryFn))
+            XCTAssertEqual(fnUp.getIntegerValueField(.eventSourceUserData), PrivacyInputFilter.remoteEventMagicTag)
+
+            XCTAssertEqual(rOptDown.type, .flagsChanged)
+            XCTAssertEqual(rOptDown.getIntegerValueField(.keyboardEventKeycode), Int64(kVK_RightOption))
+            XCTAssertTrue(rOptDown.flags.contains(.maskAlternate))
+        }
+
+        // 4) Dry-run Hold-to-Talk keyDown + disconnect releaseAllInputs prevents stuck Fn / Right Option
+        let injector = InputInjector(isDryRun: true)
+        injector.keyDown(code: "Fn", modifiers: [])
+        injector.keyDown(code: "AltRight", modifiers: [])
+        injector.releaseAllInputs()
+        XCTAssertEqual(injector.recordedActions, [
+            .keyDown(keyCode: fnCode, modifiers: []),
+            .keyDown(keyCode: rOptCode, modifiers: []),
+            .keyUp(keyCode: rOptCode, modifiers: []),
+            .keyUp(keyCode: fnCode, modifiers: [])
+        ])
+    }
+
+    // MARK: - 57. Wave 1 macOS P0/P1 Regressions
+
+    @MainActor
+    func testWave1MacOSP0P1Regressions() async throws {
+        // 1) InputInjector sticky-key P0: held standalone modifiers stay solely in `pressedKeyCodes`
+        let injector = InputInjector(isDryRun: true)
+        let cmdCode = UInt16(kVK_Command)
+        let cCode = UInt16(kVK_ANSI_C)
+
+        // Holding MetaLeft while pressing/releasing KeyC with [.command] MUST preserve MetaLeft as held
+        injector.keyDown(code: "MetaLeft", modifiers: [])
+        injector.keyDown(code: "KeyC", modifiers: [.command])
+        injector.keyUp(code: "KeyC", modifiers: [.command])
+        XCTAssertEqual(injector.pressedKeyCodesSnapshot, [cmdCode])
+        XCTAssertEqual(InputInjector.heldStandaloneModifiers(from: injector.pressedKeyCodesSnapshot), [.command])
+        injector.keyUp(code: "MetaLeft", modifiers: [])
+        XCTAssertTrue(injector.pressedKeyCodesSnapshot.isEmpty)
+
+        // Pressing KeyC with [.command] and releasing with [] (no standalone MetaLeft pressed) MUST NOT stick Command
+        injector.clearRecordedActions()
+        injector.keyDown(code: "KeyC", modifiers: [.command])
+        injector.keyUp(code: "KeyC", modifiers: [])
+        XCTAssertTrue(injector.pressedKeyCodesSnapshot.isEmpty)
+        injector.releaseAllInputs()
+        XCTAssertEqual(injector.recordedActions, [
+            .keyDown(keyCode: cCode, modifiers: [.command]),
+            .keyUp(keyCode: cCode, modifiers: [])
+        ], "releaseAllInputs must not emit bogus extra modifier keyUp when no standalone modifier was held")
+
+        // Consolidated KeyCodeMapper parity check
+        XCTAssertEqual(KeyCodeMapper.virtualKeyCode(for: "KeyZ"), UInt16(kVK_ANSI_Z))
+        XCTAssertEqual(KeyCodeMapper.virtualKeyCode(for: "z"), UInt16(kVK_ANSI_Z))
+        XCTAssertEqual(KeyCodeMapper.virtualKeyCode(for: "slash"), UInt16(kVK_ANSI_Slash))
+        XCTAssertEqual(KeyCodeMapper.virtualKeyCode(for: "/"), UInt16(kVK_ANSI_Slash))
+        XCTAssertEqual(KeyCodeMapper.asciiKeyChord(for: "@")?.keyCode, UInt16(kVK_ANSI_2))
+        XCTAssertEqual(KeyCodeMapper.asciiKeyChord(for: "@")?.modifiers, [.shift])
+        XCTAssertEqual(KeyCodeMapper.asciiKeyChord(for: "2")?.modifiers, [])
+        XCTAssertEqual(injector.mockClipboard, "https://github.com/zju-SWJ/JustRemote")
+
+        // 2) WindowFocusManager Left/Right/Bottom Dock + Menu Bar visibleBounds calculation
+        let full = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        // Left Dock (64pt) + Top Menu Bar (38pt)
+        let leftDockVis = WindowFocusManager.visibleBounds(
+            fullFrame: full,
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleScreenFrame: CGRect(x: 64, y: 0, width: 1448, height: 944)
+        )
+        XCTAssertEqual(leftDockVis, CGRect(x: 64, y: 38, width: 1448, height: 944))
+
+        // Right Dock (72pt) + Top Menu Bar (30pt)
+        let rightDockVis = WindowFocusManager.visibleBounds(
+            fullFrame: full,
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleScreenFrame: CGRect(x: 0, y: 0, width: 1440, height: 952)
+        )
+        XCTAssertEqual(rightDockVis, CGRect(x: 0, y: 30, width: 1440, height: 952))
+
+        // Bottom Dock (70pt) + Top Menu Bar (30pt)
+        let bottomDockVis = WindowFocusManager.visibleBounds(
+            fullFrame: full,
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            visibleScreenFrame: CGRect(x: 0, y: 70, width: 1512, height: 882)
+        )
+        XCTAssertEqual(bottomDockVis, CGRect(x: 0, y: 30, width: 1512, height: 882))
+
+        // 3) InputFocusProbe Terminal.app sudo (editable AXTextArea + corroborated consoleSecureInputPIDs) & SecurityAgent click
+        let terminalArea = AXFocusedElementSnapshot(
+            role: "AXTextArea",
+            isEnabled: true,
+            isEditable: true,
+            isValueSettable: true,
+            frame: CGRect(x: 100, y: 100, width: 800, height: 500)
+        )
+        let terminalSudoEnv = SecureInputEnvironmentSnapshot(
+            isSecureEventInputEnabled: true,
+            frontmostAppBundleID: "com.apple.Terminal",
+            frontmostAppPID: 4321,
+            topmostVisibleWindowBundleID: "com.apple.Terminal",
+            consoleSecureInputPIDs: [4321]
+        )
+        XCTAssertEqual(
+            InputFocusProbe.evaluate(element: terminalArea, environment: terminalSudoEnv, trigger: .poll),
+            InputFocusState(editable: true, secure: true),
+            "Terminal.app editable AXTextArea with matching consoleSecureInputPID must upgrade to secure: true"
+        )
+        let securityAgentEnv = SecureInputEnvironmentSnapshot(
+            isSecureEventInputEnabled: true,
+            frontmostAppBundleID: "com.apple.SecurityAgent",
+            frontmostAppPID: 5555,
+            topmostVisibleWindowBundleID: "com.apple.SecurityAgent",
+            consoleSecureInputPIDs: []
+        )
+        XCTAssertEqual(
+            InputFocusProbe.evaluate(
+                element: AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true),
+                environment: securityAgentEnv,
+                trigger: .click
+            ),
+            InputFocusState(editable: true, secure: true),
+            "Clicking inside SecurityAgent modal must still report secure password focus"
+        )
+
+        // 4) PrivacyCurtainController emergency unlock idempotency (second call does not double-fire callback)
+        let curtain = PrivacyCurtainController(isDryRun: true)
+        var unlockCount = 0
+        curtain.onEmergencyUnlock = { unlockCount += 1 }
+        _ = curtain.enable()
+        curtain.simulateLocalEmergencyUnlock()
+        curtain.simulateLocalEmergencyUnlock()
+        XCTAssertFalse(curtain.isEnabled)
+        XCTAssertEqual(unlockCount, 1)
+
+        // 5) NetworkDiscovery.extractRemoteIP strips ::ffff: and zone IDs consistently
+        XCTAssertEqual(
+            NetworkDiscovery.extractRemoteIP(from: .hostPort(host: .name("::ffff:100.64.1.9%utun4", nil), port: 9876)),
+            "100.64.1.9"
+        )
+        XCTAssertEqual(
+            NetworkDiscovery.extractRemoteIP(from: .hostPort(host: .ipv4(.loopback), port: 9876)),
+            "127.0.0.1"
+        )
+
+        // 6) FrameCodec over-budget direct QOI falls cleanly to JPEG without failing
+        let mockCap = MockCaptureProvider()
+        _ = try await mockCap.start(target: nil)
+        let sampleFrame = try XCTUnwrap(mockCap.latestFrame())
+        let codec = ImageIOFrameEncoder()
+        let overBudgetCrisp = try XCTUnwrap(codec.encodeViewportCrisp(
+            frame: sampleFrame,
+            frameId: 11,
+            viewport: .full,
+            maxLongEdge: 3840,
+            pngByteBudget: 128, // Force QOI over-budget -> JPEG fallback path
+            jpegFallbackQuality: 0.85,
+            forced: true,
+            preferQOILZFSE: true
+        ))
+        let unpackedCrisp = try FrameCodec.unpack(overBudgetCrisp)
+        XCTAssertEqual(unpackedCrisp.header.encoding, .jpeg)
+
+        // 7) RemoteEngine.formatStatusSummary consistency
+        XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: true, clientCount: 0, isChinese: true), "已暂停")
+        XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: false, clientCount: 0, isChinese: false), "Stopped")
+        XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: true, isPaused: false, clientCount: 0, isChinese: false), "Ready")
+        XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: true, isPaused: false, clientCount: 1, isChinese: true), "已连接 1 台")
+    }
+
+    // MARK: - Shared Test Helpers
+
+    private static func makeDummyTracker(
+        remoteIP: String = "127.0.0.1",
+        transportHint: String = "lan",
+        tailscaleRelay: String = "unavailable",
+        initialQuality: QualityMode = .auto
+    ) -> (NWConnection, WebSocketClientSession, ClientStreamTracker) {
+        let conn = NWConnection(host: "127.0.0.1", port: 9, using: .tcp)
+        let session = WebSocketClientSession(connection: conn, queue: .main, remoteIP: remoteIP, transportHint: transportHint, onClosed: { _ in })
+        return (conn, session, ClientStreamTracker(session: session, initialQuality: initialQuality, tailscaleRelay: tailscaleRelay))
+    }
+
+    private static func extractAnnexBNALTypes(from data: Data, isHEVC: Bool) -> [UInt8] {
         var types: [UInt8] = []
         let bytes = Array(data)
         var i = 0
         while i + 4 < bytes.count {
             if bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1 {
-                types.append((bytes[i + 4] >> 1) & 0x3F)
+                types.append(isHEVC ? ((bytes[i + 4] >> 1) & 0x3F) : (bytes[i + 4] & 0x1F))
                 i += 4
             } else {
                 i += 1

@@ -295,17 +295,109 @@ public final class AudioEncoder: @unchecked Sendable {
     }
 }
 
+/// Shared lightweight CoreAudio property helpers reused by `MacAudioMuter` and `CoreAudioVirtualMicBackend`.
+enum CoreAudioProperty {
+    static func get<T>(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) -> T? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        guard AudioObjectHasProperty(objectID, &address) else { return nil }
+        var size = UInt32(MemoryLayout<T>.size)
+        return withUnsafeTemporaryAllocation(byteCount: MemoryLayout<T>.size, alignment: MemoryLayout<T>.alignment) { buf in
+            guard let ptr = buf.baseAddress,
+                  AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, ptr) == noErr else {
+                return nil
+            }
+            return ptr.load(as: T.self)
+        }
+    }
+
+    @discardableResult
+    static func set<T>(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        value: T,
+        requireSettableCheck: Bool = false
+    ) -> Bool {
+        var mutable = value
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        if requireSettableCheck {
+            guard AudioObjectHasProperty(objectID, &address) else { return false }
+            var isSettable: DarwinBoolean = false
+            guard AudioObjectIsPropertySettable(objectID, &address, &isSettable) == noErr, isSettable.boolValue else {
+                return false
+            }
+        }
+        return withUnsafePointer(to: &mutable) { ptr in
+            AudioObjectSetPropertyData(objectID, &address, 0, nil, UInt32(MemoryLayout<T>.size), ptr) == noErr
+        }
+    }
+
+    static func defaultDeviceID(selector: AudioObjectPropertySelector) -> AudioDeviceID? {
+        guard let devID: AudioDeviceID = get(objectID: AudioObjectID(kAudioObjectSystemObject), selector: selector),
+              devID != kAudioObjectUnknown else {
+            return nil
+        }
+        return devID
+    }
+
+    static func copyDeviceUID(for deviceID: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &cfUID) == noErr, let cfUID else {
+            return nil
+        }
+        return cfUID.takeRetainedValue() as String
+    }
+
+    static func translateUIDToDeviceID(_ uid: String) -> AudioDeviceID {
+        var cfUID: CFString = uid as CFString
+        var devID = AudioDeviceID(kAudioObjectUnknown)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var outSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &cfUID) { uidPtr in
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                uidPtr,
+                &outSize,
+                &devID
+            )
+        }
+        return status == noErr ? devID : AudioDeviceID(kAudioObjectUnknown)
+    }
+}
+
 /// Safely mutes the Mac's default output speaker during remote audio forwarding and strictly restores prior mute state
 /// (including process-wide fail-safe restoration on `willTerminate` so Mac speakers can never be left stuck muted).
 public final class MacAudioMuter: @unchecked Sendable {
+    private enum SavedControl: Sendable {
+        case mute(elements: [AudioObjectPropertyElement], previous: [UInt32])
+        case volume(elements: [AudioObjectPropertyElement], previous: [Float32])
+    }
+
     private struct State {
         var didMute: Bool = false
         var savedDeviceID: AudioDeviceID = kAudioObjectUnknown
-        var previousMuted: UInt32 = 0
+        var savedControl: SavedControl? = nil
     }
 
-    private static let processMutedDevicesLock = OSAllocatedUnfairLock<[AudioDeviceID: UInt32]>(initialState: [:])
-    private static let didInstallTerminationHook = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private static let processMutedDevicesLock = OSAllocatedUnfairLock<[AudioDeviceID: SavedControl]>(initialState: [:])
 
     private let isDryRun: Bool
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -313,7 +405,7 @@ public final class MacAudioMuter: @unchecked Sendable {
     public init(isDryRun: Bool = false) {
         self.isDryRun = isDryRun
         if !isDryRun {
-            Self.installTerminationHookIfNeeded()
+            ProcessFailSafe.installIfNeeded()
         }
     }
 
@@ -322,29 +414,13 @@ public final class MacAudioMuter: @unchecked Sendable {
     }
 
     public static func emergencyRestoreAllMutedDevices() {
-        let saved = processMutedDevicesLock.withLock { map -> [AudioDeviceID: UInt32] in
+        let saved = processMutedDevicesLock.withLock { map -> [AudioDeviceID: SavedControl] in
             let copy = map
             map.removeAll()
             return copy
         }
-        for (deviceID, prevMute) in saved where deviceID != kAudioObjectUnknown {
-            _ = setMuteState(deviceID: deviceID, muted: prevMute)
-        }
-    }
-
-    private static func installTerminationHookIfNeeded() {
-        let shouldInstall = didInstallTerminationHook.withLock { installed -> Bool in
-            if installed { return false }
-            installed = true
-            return true
-        }
-        guard shouldInstall else { return }
-        _ = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            Self.emergencyRestoreAllMutedDevices()
+        for (deviceID, control) in saved where deviceID != kAudioObjectUnknown {
+            restoreControl(deviceID: deviceID, control: control)
         }
     }
 
@@ -360,77 +436,73 @@ public final class MacAudioMuter: @unchecked Sendable {
         let alreadyMuted = lock.withLock { $0.didMute }
         guard !alreadyMuted else { return }
 
-        guard let deviceID = Self.defaultOutputDeviceID(),
-              let prev = Self.getMuteState(deviceID: deviceID) else {
+        guard let deviceID = CoreAudioProperty.defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice),
+              let savedControl = Self.applySilentControl(deviceID: deviceID) else {
             return
         }
-        if Self.setMuteState(deviceID: deviceID, muted: 1) {
-            lock.withLock { state in
-                state.didMute = true
-                state.savedDeviceID = deviceID
-                state.previousMuted = prev
-            }
-            Self.processMutedDevicesLock.withLock { $0[deviceID] = prev }
+        lock.withLock { state in
+            state.didMute = true
+            state.savedDeviceID = deviceID
+            state.savedControl = savedControl
         }
+        Self.processMutedDevicesLock.withLock { $0[deviceID] = savedControl }
     }
 
     public func restoreIfNeeded() {
-        let saved: (AudioDeviceID, UInt32)? = lock.withLock { state in
+        let saved: (AudioDeviceID, SavedControl?)? = lock.withLock { state in
             guard state.didMute else { return nil }
-            let pair = (state.savedDeviceID, state.previousMuted)
+            let pair = (state.savedDeviceID, state.savedControl)
             state.didMute = false
             state.savedDeviceID = kAudioObjectUnknown
-            state.previousMuted = 0
+            state.savedControl = nil
             return pair
         }
-        guard !isDryRun, let (deviceID, prevMute) = saved, deviceID != kAudioObjectUnknown else { return }
+        guard !isDryRun, let (deviceID, control) = saved, deviceID != kAudioObjectUnknown else { return }
         Self.processMutedDevicesLock.withLock { _ = $0.removeValue(forKey: deviceID) }
-        _ = Self.setMuteState(deviceID: deviceID, muted: prevMute)
+        if let control {
+            Self.restoreControl(deviceID: deviceID, control: control)
+        }
     }
 
-    private static func defaultOutputDeviceID() -> AudioDeviceID? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &size,
-            &deviceID
-        )
-        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
-        return deviceID
+    private static func applySilentControl(deviceID: AudioDeviceID) -> SavedControl? {
+        let candidates: [[AudioObjectPropertyElement]] = [[kAudioObjectPropertyElementMain], [1, 2]]
+        // 1) Prefer hardware mute on Main (element 0), then stereo channels (1, 2) for USB/HDMI/BT output devices.
+        for elements in candidates {
+            let prev: [UInt32] = elements.compactMap {
+                CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $0)
+            }
+            if prev.count == elements.count,
+               elements.reduce(false, { didSet, el in
+                   CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: el, value: UInt32(1), requireSettableCheck: true) || didSet
+               }) {
+                return .mute(elements: elements, previous: prev)
+            }
+        }
+        // 2) Fallback for devices without hardware mute property: save & zero output volume scalar across ALL channels.
+        for elements in candidates {
+            let prev: [Float32] = elements.compactMap {
+                CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: $0)
+            }
+            if prev.count == elements.count,
+               elements.reduce(false, { didSet, el in
+                   CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: el, value: Float32(0.0), requireSettableCheck: true) || didSet
+               }) {
+                return .volume(elements: elements, previous: prev)
+            }
+        }
+        return nil
     }
 
-    private static func getMuteState(deviceID: AudioDeviceID) -> UInt32? {
-        var muted: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return nil }
-        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &muted)
-        return (status == noErr) ? muted : nil
-    }
-
-    @discardableResult
-    private static func setMuteState(deviceID: AudioDeviceID, muted: UInt32) -> Bool {
-        var value = muted
-        let size = UInt32(MemoryLayout<UInt32>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyMute,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(deviceID, &address) else { return false }
-        return AudioObjectSetPropertyData(deviceID, &address, 0, nil, size, &value) == noErr
+    private static func restoreControl(deviceID: AudioDeviceID, control: SavedControl) {
+        switch control {
+        case .mute(let elements, let previous):
+            for (el, val) in zip(elements, previous) {
+                CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: el, value: val, requireSettableCheck: true)
+            }
+        case .volume(let elements, let previous):
+            for (el, val) in zip(elements, previous) {
+                CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: el, value: val, requireSettableCheck: true)
+            }
+        }
     }
 }

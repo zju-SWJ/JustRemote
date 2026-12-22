@@ -1,7 +1,248 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Native iOS 26+/27+ Liquid Glass Modifier with Graceful Fallback
+// MARK: - Shared ClientToast SwiftUI Styling
+
+extension ClientToast.Kind {
+    var tintColor: Color {
+        switch self {
+        case .info: return .blue
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
+        }
+    }
+}
+
+// MARK: - Shared Uniform Floating Circle Icon Button (`28×28` Visual Circle in `32×32` Tap Target)
+
+struct FloatingCircleIconButton: View {
+    let systemImage: String
+    var glyphSize: CGFloat = 13
+    var weight: Font.Weight = .semibold
+    var foreground: Color = .white
+    var background: Color = .accentColor
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    static func dismiss(
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> FloatingCircleIconButton {
+        FloatingCircleIconButton(
+            systemImage: "xmark",
+            glyphSize: 11.5,
+            weight: .bold,
+            foreground: .secondary,
+            background: Color.primary.opacity(0.08),
+            accessibilityLabel: accessibilityLabel,
+            action: action
+        )
+    }
+
+    static func secondary(
+        systemImage: String,
+        foreground: Color = .primary,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> FloatingCircleIconButton {
+        FloatingCircleIconButton(
+            systemImage: systemImage,
+            glyphSize: 13,
+            weight: .semibold,
+            foreground: foreground,
+            background: Color.primary.opacity(0.08),
+            accessibilityLabel: accessibilityLabel,
+            action: action
+        )
+    }
+
+    static func primary(
+        systemImage: String,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> FloatingCircleIconButton {
+        FloatingCircleIconButton(
+            systemImage: systemImage,
+            glyphSize: 13,
+            weight: .semibold,
+            foreground: .white,
+            background: .accentColor,
+            accessibilityLabel: accessibilityLabel,
+            action: action
+        )
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: glyphSize, weight: weight))
+                .foregroundStyle(foreground)
+                .frame(width: 28, height: 28)
+                .background(background, in: Circle())
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+// MARK: - Unified Floating Input Composer Shell (Voice Bar + Full-Screen & Half-Fold Keyboard Draft Bar)
+
+/// Single Liquid Glass floating input bar shell shared across:
+/// 1. Built-in voice-to-text bar (`SessionView.liveVoiceBar`)
+/// 2. Full-screen local draft keyboard bridge (`KeyboardDraftComposerBar`)
+/// 3. Half-fold Touch Bar system-keyboard draft bridge (`KeyboardDraftComposerBar`)
+struct InputComposerShell<Leading: View, Content: View, Actions: View>: View {
+    private let expandsToFillWidth: Bool
+    private let leading: Leading
+    private let content: Content
+    private let actions: Actions
+
+    init(
+        expandsToFillWidth: Bool = true,
+        @ViewBuilder leading: () -> Leading,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder actions: () -> Actions
+    ) {
+        self.expandsToFillWidth = expandsToFillWidth
+        self.leading = leading()
+        self.content = content()
+        self.actions = actions()
+    }
+
+    init(
+        expandsToFillWidth: Bool = true,
+        @ViewBuilder content: () -> Content,
+        @ViewBuilder actions: () -> Actions
+    ) where Leading == EmptyView {
+        self.expandsToFillWidth = expandsToFillWidth
+        self.leading = EmptyView()
+        self.content = content()
+        self.actions = actions()
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            if Leading.self != EmptyView.self {
+                leading
+            }
+
+            content
+                .frame(minWidth: 0, maxWidth: expandsToFillWidth ? .infinity : nil, alignment: .leading)
+
+            HStack(spacing: 6) {
+                actions
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .frame(maxWidth: expandsToFillWidth ? .infinity : nil)
+        .padding(.leading, Leading.self == EmptyView.self ? 14 : 10)
+        .padding(.trailing, 6)
+        .padding(.vertical, 6)
+        .adaptiveGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: true)
+        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+    }
+}
+
+// MARK: - Shared Status Pulse Dot & Glass Status Pill
+
+struct StatusPulseDot: View {
+    let color: Color
+    var level: Float = 0
+    var outerSize: CGFloat = 14
+    var innerSize: CGFloat = 8
+    var frameSize: CGFloat = 24
+
+    var body: some View {
+        let scale = 1.0 + CGFloat(min(max(level, 0), 1)) * 0.75
+        ZStack {
+            Circle()
+                .fill(color.opacity(0.24))
+                .frame(width: outerSize, height: outerSize)
+                .scaleEffect(scale)
+                .animation(.easeOut(duration: 0.1), value: level)
+            Circle()
+                .fill(color)
+                .frame(width: innerSize, height: innerSize)
+        }
+        .frame(width: frameSize, height: frameSize)
+    }
+}
+
+struct GlassStatusPill: View {
+    var systemImage: String? = nil
+    var trailingSystemImage: String? = nil
+    var iconColor: Color = .secondary
+    var progress: Double? = nil
+    let text: String
+    var font: Font = .footnote.weight(.medium)
+    var textColor: Color = .primary
+    var monospacedDigits: Bool = false
+    var maxLineLimit: Int = 2
+    var shadowOpacity: Double = 0
+    var action: (() -> Void)? = nil
+
+    @ViewBuilder
+    private var pillLabel: some View {
+        HStack(spacing: trailingSystemImage != nil ? 5 : 8) {
+            if let progress {
+                ProgressView(value: progress)
+                    .progressViewStyle(.circular)
+                    .controlSize(.mini)
+            } else if let systemImage {
+                Image(systemName: systemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(iconColor)
+            }
+            Text(text)
+                .font(monospacedDigits ? font.monospacedDigit() : font)
+                .foregroundStyle(textColor)
+                .lineLimit(maxLineLimit)
+            if let trailingSystemImage {
+                Image(systemName: trailingSystemImage)
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(textColor)
+            }
+        }
+        .padding(.horizontal, trailingSystemImage != nil ? 12 : 14)
+        .padding(.vertical, trailingSystemImage != nil ? 7 : 8)
+        .adaptiveGlass(in: Capsule(), interactive: action != nil)
+        .shadow(color: .black.opacity(shadowOpacity), radius: 10, y: 4)
+    }
+
+    var body: some View {
+        if let action {
+            Button(action: action) {
+                pillLabel
+            }
+            .buttonStyle(.plain)
+        } else {
+            pillLabel
+        }
+    }
+}
+
+// MARK: - Shared Native UIActivityViewController Share Sheet
+
+struct ActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    var onComplete: (() -> Void)? = nil
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onComplete?()
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Native iOS 26+/27+ Liquid Glass & Shared Sheet Toolbar Modifiers
 
 extension View {
     @ViewBuilder
@@ -20,24 +261,119 @@ extension View {
                 )
         }
     }
+
+    func floatingCapsuleBannerChrome() -> some View {
+        self
+            .padding(.leading, 14)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .adaptiveGlass(in: Capsule(), interactive: true)
+            .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+    }
+
+    func sheetCloseToolbar(
+        isPresented: Bool = true,
+        language: AppLanguage,
+        onClose: @escaping () -> Void
+    ) -> some View {
+        toolbar {
+            if isPresented {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                    }
+                    .accessibilityLabel(L10n.tr("关闭", "Close", language: language))
+                }
+            }
+        }
+    }
+
+    func sheetCancelConfirmToolbar(
+        language: AppLanguage,
+        confirmLabel: String,
+        confirmDisabled: Bool = false,
+        onCancel: @escaping () -> Void,
+        onConfirm: @escaping () -> Void
+    ) -> some View {
+        toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                }
+                .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button(action: onConfirm) {
+                    Image(systemName: "checkmark")
+                }
+                .accessibilityLabel(confirmLabel)
+                .disabled(confirmDisabled)
+            }
+        }
+    }
 }
 
-struct AdaptiveGlassContainer<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
+// MARK: - Shared Press-and-Hold Gesture Control (Edge Capsule Holdable Modifiers & Half-Fold Keyboard Keys)
 
-    init(spacing: CGFloat = 10, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
+/// Reusable press-and-hold wrapper backed by `@GestureState` so system interruptions
+/// (Control Center, edge swipe, backgrounding) always release cleanly without stuck keys.
+struct HoldablePressControl<Content: View>: View {
+    var isEnabled: Bool = true
+    var maxDragDistance: CGFloat? = nil
+    var useSimultaneousGesture: Bool = false
+    let onPressDown: () -> Void
+    let onPressUp: (_ isCancelled: Bool) -> Void
+    @ViewBuilder let content: (_ isPressed: Bool) -> Content
+
+    @GestureState private var isGestureDown: Bool = false
+    @State private var isHeld: Bool = false
+
+    private func releaseIfHeld(cancelled: Bool) {
+        guard isHeld else { return }
+        isHeld = false
+        onPressUp(cancelled)
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 0)
+            .updating($isGestureDown) { value, state, _ in
+                if let maxDist = maxDragDistance {
+                    state = hypot(value.translation.width, value.translation.height) <= maxDist
+                } else {
+                    state = true
+                }
+            }
     }
 
     var body: some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
+        Group {
+            if useSimultaneousGesture {
+                content(isHeld)
+                    .simultaneousGesture(dragGesture)
+            } else {
+                content(isHeld)
+                    .gesture(dragGesture)
             }
-        } else {
-            content()
+        }
+        .onChange(of: isGestureDown) { _, down in
+            if down {
+                guard isEnabled, !isHeld else { return }
+                isHeld = true
+                onPressDown()
+            } else {
+                releaseIfHeld(cancelled: false)
+            }
+        }
+        .onChange(of: isEnabled) { _, enabled in
+            if !enabled {
+                releaseIfHeld(cancelled: true)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            releaseIfHeld(cancelled: true)
+        }
+        .onDisappear {
+            releaseIfHeld(cancelled: true)
         }
     }
 }
@@ -45,9 +381,19 @@ struct AdaptiveGlassContainer<Content: View>: View {
 // MARK: - Native iOS 27.1+ iPhone Duo Tabletop/Laptop Hinge Posture Observer (`UIHingeInteraction` + `.division`)
 
 struct HingePostureObserver: UIViewRepresentable {
-    /// Reports `(isTabletopHover, hingeAngle)` — `true` ONLY when iPhone Duo is partially open
-    /// with a **horizontal crease** (laptop/tabletop posture, NOT vertical book-style fold).
-    var onHingeChanged: (Bool, CGFloat?) -> Void
+    var onHingeChanged: (Bool) -> Void
+
+    nonisolated static func isTabletopPosture(
+        isPartiallyOpen: Bool,
+        creaseFrame: CGRect,
+        isLandscapeFallback: Bool
+    ) -> Bool {
+        guard isPartiallyOpen else { return false }
+        if creaseFrame.width > 0 && creaseFrame.height > 0 {
+            return creaseFrame.width > creaseFrame.height
+        }
+        return isLandscapeFallback
+    }
 
     func makeUIView(context: Context) -> HingeObserverView {
         let view = HingeObserverView()
@@ -61,10 +407,9 @@ struct HingePostureObserver: UIViewRepresentable {
     }
 
     final class HingeObserverView: UIView {
-        var onHingeChanged: ((Bool, CGFloat?) -> Void)?
-        private var lastIsPartiallyOpen: Bool = false
-        private var lastAngle: CGFloat?
-        private var lastReportedTabletopHover: Bool = false
+        var onHingeChanged: ((Bool) -> Void)?
+        private var isPartiallyOpen = false
+        private var isTabletop = false
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -86,40 +431,29 @@ struct HingePostureObserver: UIViewRepresentable {
             if #available(iOS 27.1, *) {
                 let interaction = UIHingeInteraction { [weak self] _, update in
                     guard let self else { return }
-                    guard let hinge = update.hinge else {
-                        self.lastIsPartiallyOpen = false
-                        self.lastAngle = nil
-                        self.evaluateAndReport()
-                        return
-                    }
-                    self.lastIsPartiallyOpen = (hinge.status == .partiallyOpen)
-                    self.lastAngle = hinge.angle
+                    let partial = update.hinge?.status == .partiallyOpen
+                    self.isPartiallyOpen = partial
                     self.evaluateAndReport()
+                    if partial {
+                        self.setNeedsLayout()
+                    }
                 }
                 addInteraction(interaction)
             }
         }
 
-        private func isHorizontalTabletopCrease() -> Bool {
-            if #available(iOS 27.1, *) {
-                let divisions = reservedRegions(kind: .division)
-                if let division = divisions.first,
-                   division.frame.width > 0 || division.frame.height > 0 {
-                    return division.frame.width > division.frame.height
-                }
-            }
-            if let scene = window?.windowScene {
-                return scene.effectiveGeometry.interfaceOrientation.isLandscape
-            }
-            return bounds.width > bounds.height
-        }
-
         private func evaluateAndReport() {
-            let isTabletop = lastIsPartiallyOpen && isHorizontalTabletopCrease()
-            if isTabletop != lastReportedTabletopHover {
-                lastReportedTabletopHover = isTabletop
-                onHingeChanged?(isTabletop, lastAngle)
-            }
+            guard #available(iOS 27.1, *) else { return }
+            let crease = isPartiallyOpen ? (reservedRegions(kind: .division).first?.frame ?? .zero) : .zero
+            let isLandscape = window?.windowScene?.effectiveGeometry.interfaceOrientation.isLandscape == true
+            let tabletop = HingePostureObserver.isTabletopPosture(
+                isPartiallyOpen: isPartiallyOpen,
+                creaseFrame: crease,
+                isLandscapeFallback: isLandscape
+            )
+            guard tabletop != isTabletop else { return }
+            isTabletop = tabletop
+            onHingeChanged?(tabletop)
         }
     }
 }
@@ -157,8 +491,8 @@ enum MacCursorRenderer {
             size = CGSize(width: 18, height: 22)
             hotspot = CGPoint(x: 9, y: 11)
         case .pointer:
-            size = CGSize(width: 22, height: 24)
-            hotspot = CGPoint(x: 8.5, y: 2.2)
+            size = CGSize(width: 24, height: 24)
+            hotspot = CGPoint(x: 9.8, y: 2.8)
         case .crosshair:
             size = CGSize(width: 22, height: 22)
             hotspot = CGPoint(x: 11, y: 11)
@@ -169,13 +503,14 @@ enum MacCursorRenderer {
             size = CGSize(width: 18, height: 24)
             hotspot = CGPoint(x: 9, y: 12)
         case .grab, .grabbing:
-            size = CGSize(width: 22, height: 22)
-            hotspot = CGPoint(x: 11, y: 11)
+            size = CGSize(width: 24, height: 24)
+            hotspot = CGPoint(x: 12, y: 12)
         }
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 3.0
         format.opaque = false
+        format.preferredRange = .standard
 
         let renderer = UIGraphicsImageRenderer(size: size, format: format)
         let uiImage = renderer.image { ctx in
@@ -229,28 +564,16 @@ enum MacCursorRenderer {
                 path.stroke()
 
             case .pointer:
-                let path = UIBezierPath()
-                path.move(to: CGPoint(x: 8.5, y: 2.2))
-                path.addLine(to: CGPoint(x: 10.4, y: 2.2))
-                path.addLine(to: CGPoint(x: 10.4, y: 8.2))
-                path.addLine(to: CGPoint(x: 13.0, y: 8.2))
-                path.addLine(to: CGPoint(x: 16.0, y: 9.0))
-                path.addLine(to: CGPoint(x: 18.8, y: 10.8))
-                path.addLine(to: CGPoint(x: 18.8, y: 15.8))
-                path.addCurve(to: CGPoint(x: 14.2, y: 20.6), controlPoint1: CGPoint(x: 18.8, y: 18.6), controlPoint2: CGPoint(x: 16.8, y: 20.6))
-                path.addLine(to: CGPoint(x: 10.8, y: 20.6))
-                path.addCurve(to: CGPoint(x: 7.4, y: 19.0), controlPoint1: CGPoint(x: 9.3, y: 20.6), controlPoint2: CGPoint(x: 8.2, y: 19.9))
-                path.addLine(to: CGPoint(x: 2.6, y: 13.4))
-                path.addCurve(to: CGPoint(x: 4.8, y: 10.6), controlPoint1: CGPoint(x: 1.6, y: 12.2), controlPoint2: CGPoint(x: 3.4, y: 9.8))
-                path.addLine(to: CGPoint(x: 6.6, y: 12.2))
-                path.addLine(to: CGPoint(x: 6.6, y: 4.1))
-                path.addCurve(to: CGPoint(x: 8.5, y: 2.2), controlPoint1: CGPoint(x: 6.6, y: 3.0), controlPoint2: CGPoint(x: 7.4, y: 2.2))
-                path.close()
-                white.setFill()
-                black.setStroke()
-                path.lineWidth = 1.4
-                path.fill()
-                path.stroke()
+                drawLayeredSymbol(
+                    fillName: "hand.point.up.fill",
+                    outlineName: "hand.point.up",
+                    pointSize: 17.5,
+                    weight: .medium,
+                    in: size,
+                    fillColor: white,
+                    outlineColor: black,
+                    cg: cg
+                )
 
             case .crosshair:
                 let path = UIBezierPath()
@@ -304,20 +627,91 @@ enum MacCursorRenderer {
                 path.fill()
 
             case .grab, .grabbing:
-                let rect = shape == .grab
-                    ? CGRect(x: 5, y: 5, width: 13, height: 13)
-                    : CGRect(x: 5.5, y: 7.5, width: 12, height: 10.5)
-                let path = UIBezierPath(roundedRect: rect, cornerRadius: 4.5)
-                white.setFill()
-                black.setStroke()
-                path.lineWidth = 1.5
-                path.fill()
-                path.stroke()
+                drawLayeredSymbol(
+                    fillName: "hand.raised.fill",
+                    outlineName: "hand.raised",
+                    pointSize: shape == .grab ? 16.5 : 15.0,
+                    weight: .medium,
+                    in: size,
+                    fillColor: white,
+                    outlineColor: black,
+                    cg: cg
+                )
             }
         }
 
         let cgImage = uiImage.cgImage!
-        let anchor = CGPoint(x: hotspot.x / size.width, y: hotspot.y / size.height)
+        let resolvedHotspot = shape == .pointer
+            ? (fingertipHotspot(in: cgImage, pointSize: size) ?? hotspot)
+            : hotspot
+        let anchor = CGPoint(x: resolvedHotspot.x / size.width, y: resolvedHotspot.y / size.height)
         return RenderedMacCursor(image: cgImage, size: size, anchorPoint: anchor)
+    }
+
+    private static func drawLayeredSymbol(
+        fillName: String,
+        outlineName: String,
+        pointSize: CGFloat,
+        weight: UIImage.SymbolWeight,
+        in canvasSize: CGSize,
+        fillColor: UIColor,
+        outlineColor: UIColor,
+        cg: CGContext
+    ) {
+        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        let drawCentered: (UIImage) -> Void = { img in
+            let drawRect = CGRect(
+                x: (canvasSize.width - img.size.width) * 0.5,
+                y: (canvasSize.height - img.size.height) * 0.5,
+                width: img.size.width,
+                height: img.size.height
+            )
+            img.draw(in: drawRect)
+        }
+        if let fillImage = UIImage(systemName: fillName, withConfiguration: config)?
+            .withTintColor(fillColor, renderingMode: .alwaysOriginal) {
+            drawCentered(fillImage)
+        }
+        // Turn off drop shadow for the dark outline pass so inner finger lines stay razor-sharp.
+        cg.saveGState()
+        cg.setShadow(offset: .zero, blur: 0, color: nil)
+        if let outlineImage = UIImage(systemName: outlineName, withConfiguration: config)?
+            .withTintColor(outlineColor, renderingMode: .alwaysOriginal) {
+            drawCentered(outlineImage)
+        }
+        cg.restoreGState()
+    }
+
+    /// Locates the exact top index-fingertip center from the rendered `hand.point.up` bitmap so the
+    /// cursor hotspot aligns pixel-accurately with the fingertip across all iOS SF Symbol metrics.
+    private static func fingertipHotspot(in cgImage: CGImage, pointSize: CGSize) -> CGPoint? {
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0, let data = cgImage.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else {
+            return nil
+        }
+        let bpp = cgImage.bitsPerPixel / 8
+        let bpr = cgImage.bytesPerRow
+        guard cgImage.bitsPerComponent == 8, bpp >= 4 else { return nil }
+        let isLittle = cgImage.bitmapInfo.contains(.byteOrder32Little)
+        let alphaFirst = cgImage.alphaInfo == .premultipliedFirst || cgImage.alphaInfo == .first
+        let alphaOffset = (isLittle == alphaFirst) ? 3 : 0
+        for y in 0..<h {
+            var minX = w
+            var maxX = -1
+            for x in 0..<w {
+                let alpha = ptr[y * bpr + x * bpp + alphaOffset]
+                if alpha >= 180 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                }
+            }
+            if maxX >= minX {
+                let centerX = (CGFloat(minX + maxX) * 0.5) / CGFloat(w) * pointSize.width
+                let tipY = (CGFloat(y) + 1.5) / CGFloat(h) * pointSize.height
+                return CGPoint(x: centerX, y: min(tipY, pointSize.height - 1))
+            }
+        }
+        return nil
     }
 }

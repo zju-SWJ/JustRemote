@@ -1,3 +1,4 @@
+import Compression
 import CoreGraphics
 import CoreImage
 import CoreVideo
@@ -11,15 +12,18 @@ public enum BinaryFrameType: UInt8, Sendable, Equatable {
     case dirtyRectPatch = 4
     case audioFrame = 5
     case clipboardImage = 6
+    case micAudio = 7
 }
 
 public enum BinaryFrameEncoding: UInt8, Sendable, Equatable {
     case jpeg = 1
     case png = 2
-    case webp = 3
+    // Reserved: 3 (legacy webp — never reuse wire ID)
     case h264 = 4
     case hevc = 5
     case aacADTS = 6
+    case qoiLzfse = 7
+    case pcmS16LE = 8
 }
 
 public struct BinaryFrameFlags: OptionSet, Sendable, Equatable {
@@ -177,32 +181,6 @@ public enum FrameCodec {
         return DecodedBinaryFrame(header: header, payload: payload)
     }
 
-    /// Packs a clipboard PNG image (`frameType = 6`, `encoding = 2`) for Mac → iPhone bidirectional image clipboard sync.
-    public static func packClipboardImage(
-        pngData: Data,
-        frameId: UInt32,
-        width: Int,
-        height: Int,
-        timestampMs: UInt64 = UInt64(Date().timeIntervalSince1970 * 1000)
-    ) -> Data {
-        let w = UInt16(clamping: max(1, width))
-        let h = UInt16(clamping: max(1, height))
-        let header = BinaryFrameHeader(
-            frameType: .clipboardImage,
-            encoding: .png,
-            flags: [],
-            frameId: frameId,
-            displayW: w,
-            displayH: h,
-            tileX: 0,
-            tileY: 0,
-            tileW: w,
-            tileH: h,
-            timestampMs: timestampMs
-        )
-        return pack(header: header, payload: pngData)
-    }
-
     /// Computes exact clamped integer pixel rectangle in `[0, displayW] x [0, displayH]`.
     public static func computeTilePixelRect(
         viewport: ViewportRect,
@@ -339,7 +317,8 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
         maxLongEdge: Int = 1800,
         pngByteBudget: Int = 900_000,
         jpegFallbackQuality: Double = 0.92,
-        forced: Bool = false
+        forced: Bool = false,
+        preferQOILZFSE: Bool = false
     ) -> Data? {
         let canonicalW: Int
         let canonicalH: Int
@@ -363,39 +342,62 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
             displayH: canonicalH
         )
 
-        // Direct CVPixelBuffer crop avoids materializing a full-screen 2880×2028 CGImage before cropping!
-        let cropped: CGImage?
-        if let pb = frame.pixelBuffer,
+        let cropLongEdge = max(canonicalTile.w, canonicalTile.h)
+        let needsDownscale = (maxLongEdge > 0 && cropLongEdge > maxLongEdge)
+
+        // Fast zero-copy path: encode native 1:1 Retina crop directly from CVPixelBuffer 32BGRA -> QOI + LZFSE
+        // without allocating an intermediate CGImage or copying pixels!
+        var directOverBudgetQOI: Data? = nil
+        if preferQOILZFSE,
+           !needsDownscale,
+           let pb = frame.pixelBuffer,
+           CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
            CVPixelBufferGetWidth(pb) == canonicalW,
            CVPixelBufferGetHeight(pb) == canonicalH,
-           let directCrop = Self.cropBGRA32PixelBuffer(
+           let qoiPayload = QOICodec.encodePixelBufferBGRA32ToQOILZFSE(
                pb,
-               rect: CGRect(x: canonicalTile.x, y: canonicalTile.y, width: canonicalTile.w, height: canonicalTile.h)
+               cropX: canonicalTile.x,
+               cropY: canonicalTile.y,
+               cropW: canonicalTile.w,
+               cropH: canonicalTile.h
            ) {
-            cropped = directCrop
-        } else if let cgImage = frame.image {
-            let srcW = max(1, cgImage.width)
-            let srcH = max(1, cgImage.height)
-            let scaleX = Double(srcW) / Double(canonicalW)
-            let scaleY = Double(srcH) / Double(canonicalH)
-            let cropRect = CGRect(
-                x: floor(Double(canonicalTile.x) * scaleX),
-                y: floor(Double(canonicalTile.y) * scaleY),
-                width: max(1.0, ceil(Double(canonicalTile.w) * scaleX)),
-                height: max(1.0, ceil(Double(canonicalTile.h) * scaleY))
-            ).intersection(CGRect(x: 0, y: 0, width: srcW, height: srcH))
-            cropped = (cropRect.width >= 1 && cropRect.height >= 1) ? cgImage.cropping(to: cropRect) : nil
-        } else {
-            cropped = nil
+            if qoiPayload.count <= pngByteBudget {
+                var flags: BinaryFrameFlags = [.retinaNativeCrop]
+                if forced { flags.insert(.forcedCrisp) }
+                return Self.packTileFrame(
+                    frameType: .viewportCrisp,
+                    encoding: .qoiLzfse,
+                    flags: flags,
+                    frameId: frameId,
+                    displayW: canonicalW,
+                    displayH: canonicalH,
+                    tileX: canonicalTile.x,
+                    tileY: canonicalTile.y,
+                    tileW: canonicalTile.w,
+                    tileH: canonicalTile.h,
+                    timestampMs: frame.timestampMs,
+                    payload: qoiPayload
+                )
+            }
+            // Reuse the already-encoded QOI result below so over-budget frames fall straight through to JPEG without a 2nd QOI pass!
+            directOverBudgetQOI = qoiPayload
         }
 
-        guard let cropped else { return nil }
+        // Direct CVPixelBuffer crop avoids materializing a full-screen 2880×2028 CGImage before cropping!
+        guard let cropped = Self.cropFrameRegion(
+            frame,
+            canonicalRect: CGRect(x: canonicalTile.x, y: canonicalTile.y, width: canonicalTile.w, height: canonicalTile.h),
+            canonicalW: canonicalW,
+            canonicalH: canonicalH,
+            minDimension: 1
+        ) else {
+            return nil
+        }
 
-        let cropLongEdge = max(cropped.width, cropped.height)
         let finalTileImage: CGImage
         let isNativeRetina: Bool
-        if maxLongEdge > 0 && cropLongEdge > maxLongEdge {
-            let ratio = Double(maxLongEdge) / Double(cropLongEdge)
+        if maxLongEdge > 0 && max(cropped.width, cropped.height) > maxLongEdge {
+            let ratio = Double(maxLongEdge) / Double(max(cropped.width, cropped.height))
             let dstW = max(2, Int((Double(cropped.width) * ratio).rounded()))
             let dstH = max(2, Int((Double(cropped.height) * ratio).rounded()))
             finalTileImage = Self.resize(cropped, toWidth: dstW, height: dstH) ?? cropped
@@ -405,45 +407,88 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
             isNativeRetina = true
         }
 
-        var encoding: BinaryFrameEncoding = .png
-        var encodedBytes: Data?
-
-        if let pngData = Self.encodePNG(finalTileImage) {
-            if pngData.count <= pngByteBudget {
-                encodedBytes = pngData
-                encoding = .png
-            } else if let highQJpeg = Self.encodeJPEG(finalTileImage, quality: jpegFallbackQuality) {
-                encodedBytes = highQJpeg
-                encoding = .jpeg
-            } else {
-                encodedBytes = pngData
-                encoding = .png
+        let losslessCandidate: (BinaryFrameEncoding, Data)? = {
+            if let overBudgetQOI = directOverBudgetQOI {
+                return (.qoiLzfse, overBudgetQOI)
             }
-        } else if let highQJpeg = Self.encodeJPEG(finalTileImage, quality: jpegFallbackQuality) {
-            encodedBytes = highQJpeg
-            encoding = .jpeg
-        }
+            if preferQOILZFSE, let qoi = QOICodec.encodeCGImageToQOILZFSE(finalTileImage) {
+                return (.qoiLzfse, qoi)
+            }
+            if let png = Self.encodePNG(finalTileImage) {
+                return (.png, png)
+            }
+            return nil
+        }()
 
-        guard let payload = encodedBytes else { return nil }
+        let encoding: BinaryFrameEncoding
+        let payload: Data
+        if let (losslessEnc, losslessData) = losslessCandidate, losslessData.count <= pngByteBudget {
+            encoding = losslessEnc
+            payload = losslessData
+        } else if var jpeg = Self.encodeJPEG(finalTileImage, quality: jpegFallbackQuality) {
+            if pngByteBudget <= 400_000, jpeg.count > pngByteBudget {
+                let lowerQ = max(0.55, jpegFallbackQuality - 0.22)
+                if let qJpeg = Self.encodeJPEG(finalTileImage, quality: lowerQ) {
+                    jpeg = qJpeg
+                }
+                if jpeg.count > pngByteBudget {
+                    let scale = max(0.45, min(0.85, sqrt(Double(pngByteBudget) / Double(jpeg.count)) * 0.92))
+                    let dstW = max(320, Int((Double(finalTileImage.width) * scale).rounded()))
+                    let dstH = max(240, Int((Double(finalTileImage.height) * scale).rounded()))
+                    if let smaller = Self.resize(finalTileImage, toWidth: dstW, height: dstH),
+                       let sJpeg = Self.encodeJPEG(smaller, quality: lowerQ) {
+                        jpeg = sJpeg
+                    }
+                }
+            }
+            encoding = .jpeg
+            payload = jpeg
+        } else if let (losslessEnc, losslessData) = losslessCandidate {
+            encoding = losslessEnc
+            payload = losslessData
+        } else {
+            return nil
+        }
 
         var flags: BinaryFrameFlags = []
         if isNativeRetina { flags.insert(.retinaNativeCrop) }
         if forced { flags.insert(.forcedCrisp) }
 
-        let header = BinaryFrameHeader(
+        return Self.packTileFrame(
             frameType: .viewportCrisp,
             encoding: encoding,
             flags: flags,
             frameId: frameId,
-            displayW: UInt16(clamping: canonicalW),
-            displayH: UInt16(clamping: canonicalH),
-            tileX: UInt16(clamping: canonicalTile.x),
-            tileY: UInt16(clamping: canonicalTile.y),
-            tileW: UInt16(clamping: canonicalTile.w),
-            tileH: UInt16(clamping: canonicalTile.h),
-            timestampMs: frame.timestampMs
+            displayW: canonicalW,
+            displayH: canonicalH,
+            tileX: canonicalTile.x,
+            tileY: canonicalTile.y,
+            tileW: canonicalTile.w,
+            tileH: canonicalTile.h,
+            timestampMs: frame.timestampMs,
+            payload: payload
         )
-        return FrameCodec.pack(header: header, payload: payload)
+    }
+
+    /// Clips compositor dirty rects to the active zoomed viewport pixel rect so updates strictly outside
+    /// a zoomed reading area never force a full-screen video frame or bloat the micro-dirty union past 15%.
+    /// Returns `nil` when full-screen or when `dirtyRects` is empty (caller uses normal full-frame path).
+    public static func clipDirtyRectsToViewport(
+        _ dirtyRects: [CGRect],
+        viewport: ViewportRect,
+        displayW: Int,
+        displayH: Int
+    ) -> [CGRect]? {
+        guard viewport.isZoomed, !dirtyRects.isEmpty, displayW > 0, displayH > 0 else {
+            return nil
+        }
+        let tile = FrameCodec.computeTilePixelRect(viewport: viewport, displayW: displayW, displayH: displayH)
+        let vpBounds = CGRect(x: tile.x, y: tile.y, width: tile.w, height: tile.h)
+        return dirtyRects.compactMap { rect in
+            let clipped = rect.intersection(vpBounds)
+            guard !clipped.isNull, clipped.width >= 1, clipped.height >= 1 else { return nil }
+            return clipped
+        }
     }
 
     /// Computes a clamped union bounding box for micro-dirty UI updates (e.g. button hovers, carets, typing)
@@ -473,60 +518,123 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
     }
 
     /// Crops a micro-dirty sub-region directly from the native Retina `CVPixelBuffer` (avoiding full-screen CGImage allocation)
-    /// and encodes it as a tiny lossless PNG patch (`frameType = 4, encoding = 2`) so hovers & typing NEVER blur the screen.
+    /// and encodes it as a tiny lossless QOI+LZFSE (`encoding = 7`) or PNG (`encoding = 2`) patch (`frameType = 4`).
     public func encodeLosslessDirtyRectPatch(
         frame: CapturedFrame,
         frameId: UInt32,
         dirtyRect: CGRect,
-        maxBytes: Int = 220_000
+        maxBytes: Int = 220_000,
+        preferQOILZFSE: Bool = false
     ) -> Data? {
         let canonicalW = max(1, frame.nativeWidth)
         let canonicalH = max(1, frame.nativeHeight)
         let clamped = dirtyRect.integral.intersection(CGRect(x: 0, y: 0, width: canonicalW, height: canonicalH))
         guard clamped.width >= 2, clamped.height >= 2 else { return nil }
 
-        let cropped: CGImage?
-        if let pb = frame.pixelBuffer,
+        let cropX = Int(clamped.origin.x)
+        let cropY = Int(clamped.origin.y)
+        let cropW = Int(clamped.width)
+        let cropH = Int(clamped.height)
+
+        if preferQOILZFSE,
+           let pb = frame.pixelBuffer,
+           CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
            CVPixelBufferGetWidth(pb) == canonicalW,
-           CVPixelBufferGetHeight(pb) == canonicalH,
-           let fastCropped = Self.cropBGRA32PixelBuffer(pb, rect: clamped) {
-            cropped = fastCropped
-        } else if let cgImage = frame.image {
-            let srcW = max(1, cgImage.width)
-            let srcH = max(1, cgImage.height)
-            let scaleX = Double(srcW) / Double(canonicalW)
-            let scaleY = Double(srcH) / Double(canonicalH)
-            let cropRect = CGRect(
-                x: floor(clamped.origin.x * scaleX),
-                y: floor(clamped.origin.y * scaleY),
-                width: max(2.0, ceil(clamped.width * scaleX)),
-                height: max(2.0, ceil(clamped.height * scaleY))
-            ).intersection(CGRect(x: 0, y: 0, width: srcW, height: srcH))
-            cropped = (cropRect.width >= 2 && cropRect.height >= 2) ? cgImage.cropping(to: cropRect) : nil
-        } else {
-            cropped = nil
+           CVPixelBufferGetHeight(pb) == canonicalH {
+            guard let qoiData = QOICodec.encodePixelBufferBGRA32ToQOILZFSE(
+                pb,
+                cropX: cropX,
+                cropY: cropY,
+                cropW: cropW,
+                cropH: cropH
+            ), qoiData.count <= maxBytes else {
+                return nil
+            }
+            return Self.packTileFrame(
+                frameType: .dirtyRectPatch,
+                encoding: .qoiLzfse,
+                flags: [.retinaNativeCrop],
+                frameId: frameId,
+                displayW: canonicalW,
+                displayH: canonicalH,
+                tileX: cropX,
+                tileY: cropY,
+                tileW: cropW,
+                tileH: cropH,
+                timestampMs: frame.timestampMs,
+                payload: qoiData
+            )
         }
 
-        guard let patchImage = cropped,
-              let pngData = Self.encodePNG(patchImage, fastFilter: true),
-              pngData.count <= maxBytes else {
+        guard let patchImage = Self.cropFrameRegion(
+            frame,
+            canonicalRect: clamped,
+            canonicalW: canonicalW,
+            canonicalH: canonicalH,
+            minDimension: 2
+        ) else {
+            return nil
+        }
+        let encoding: BinaryFrameEncoding
+        let payload: Data
+        if preferQOILZFSE,
+           let qoiData = QOICodec.encodeCGImageToQOILZFSE(patchImage),
+           qoiData.count <= maxBytes {
+            encoding = .qoiLzfse
+            payload = qoiData
+        } else if !preferQOILZFSE,
+                  let pngData = Self.encodePNG(patchImage, fastFilter: true),
+                  pngData.count <= maxBytes {
+            encoding = .png
+            payload = pngData
+        } else {
             return nil
         }
 
-        let header = BinaryFrameHeader(
+        return Self.packTileFrame(
             frameType: .dirtyRectPatch,
-            encoding: .png,
+            encoding: encoding,
             flags: [.retinaNativeCrop],
             frameId: frameId,
-            displayW: UInt16(clamping: canonicalW),
-            displayH: UInt16(clamping: canonicalH),
-            tileX: UInt16(clamping: Int(clamped.origin.x)),
-            tileY: UInt16(clamping: Int(clamped.origin.y)),
-            tileW: UInt16(clamping: Int(clamped.width)),
-            tileH: UInt16(clamping: Int(clamped.height)),
-            timestampMs: frame.timestampMs
+            displayW: canonicalW,
+            displayH: canonicalH,
+            tileX: cropX,
+            tileY: cropY,
+            tileW: cropW,
+            tileH: cropH,
+            timestampMs: frame.timestampMs,
+            payload: payload
         )
-        return FrameCodec.pack(header: header, payload: pngData)
+    }
+
+    private static func packTileFrame(
+        frameType: BinaryFrameType,
+        encoding: BinaryFrameEncoding,
+        flags: BinaryFrameFlags,
+        frameId: UInt32,
+        displayW: Int,
+        displayH: Int,
+        tileX: Int,
+        tileY: Int,
+        tileW: Int,
+        tileH: Int,
+        timestampMs: UInt64,
+        payload: Data
+    ) -> Data {
+        let header = BinaryFrameHeader(
+            frameType: frameType,
+            encoding: encoding,
+            flags: flags,
+            frameId: frameId,
+            displayW: UInt16(clamping: displayW),
+            displayH: UInt16(clamping: displayH),
+            tileX: UInt16(clamping: tileX),
+            tileY: UInt16(clamping: tileY),
+            tileW: UInt16(clamping: tileW),
+            tileH: UInt16(clamping: tileH),
+            timestampMs: timestampMs
+        )
+        return FrameCodec.pack(header: header, payload: payload)
     }
 
     private static func cropBGRA32PixelBuffer(_ pixelBuffer: CVPixelBuffer, rect: CGRect) -> CGImage? {
@@ -602,14 +710,31 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
         return FrameCodec.pack(header: header, payload: unit.annexBData)
     }
 
-    public static func packH264Frame(
-        unit: EncodedVideoUnit,
-        frameId: UInt32,
-        displayW: Int,
-        displayH: Int,
-        timestampMs: UInt64
-    ) -> Data {
-        packVideoFrame(unit: unit, frameId: frameId, displayW: displayW, displayH: displayH, timestampMs: timestampMs)
+    private static func cropFrameRegion(
+        _ frame: CapturedFrame,
+        canonicalRect: CGRect,
+        canonicalW: Int,
+        canonicalH: Int,
+        minDimension: CGFloat
+    ) -> CGImage? {
+        if let pb = frame.pixelBuffer,
+           CVPixelBufferGetWidth(pb) == canonicalW,
+           CVPixelBufferGetHeight(pb) == canonicalH,
+           let direct = Self.cropBGRA32PixelBuffer(pb, rect: canonicalRect) {
+            return direct
+        }
+        guard let cgImage = frame.image else { return nil }
+        let srcW = max(1, cgImage.width)
+        let srcH = max(1, cgImage.height)
+        let scaleX = Double(srcW) / Double(canonicalW)
+        let scaleY = Double(srcH) / Double(canonicalH)
+        let cropRect = CGRect(
+            x: floor(canonicalRect.origin.x * scaleX),
+            y: floor(canonicalRect.origin.y * scaleY),
+            width: max(minDimension, ceil(canonicalRect.width * scaleX)),
+            height: max(minDimension, ceil(canonicalRect.height * scaleY))
+        ).intersection(CGRect(x: 0, y: 0, width: srcW, height: srcH))
+        return (cropRect.width >= minDimension && cropRect.height >= minDimension) ? cgImage.cropping(to: cropRect) : nil
     }
 
     public static func encodeJPEG(_ image: CGImage, quality: Double) -> Data? {
@@ -665,5 +790,201 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return ctx.makeImage()
+    }
+}
+
+/// Zero-dependency pure-Swift QOI + Apple `COMPRESSION_LZFSE` lossless codec (`BinaryFrameEncoding.qoiLzfse = 7`).
+/// Wire payload: `[4B BE UInt32 uncompressedQoiLength][LZFSE(qoiData)]`, where `qoiData` is standard QOI
+/// (`"qoif"` + BE width + BE height + `channels = 4` RGBA + `colorspace = 0` sRGB + ops + 8B end marker).
+public enum QOICodec {
+    private static let maxDecodedBytes = 64_000_000
+
+    public static func encodePixelBufferBGRA32ToQOILZFSE(
+        _ pixelBuffer: CVPixelBuffer,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int
+    ) -> Data? {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
+        let pbW = CVPixelBufferGetWidth(pixelBuffer)
+        let pbH = CVPixelBufferGetHeight(pixelBuffer)
+        let x0 = max(0, min(pbW - 1, cropX))
+        let y0 = max(0, min(pbH - 1, cropY))
+        let w = min(pbW - x0, cropW)
+        let h = min(pbH - y0, cropH)
+        guard w >= 1, h >= 1 else { return nil }
+
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard bpr >= (x0 + w) * 4 else { return nil }
+        return encodeBGRA32ToQOILZFSE(base: base, bytesPerRow: bpr, cropX: x0, cropY: y0, width: w, height: h)
+    }
+
+    public static func encodeCGImageToQOILZFSE(_ image: CGImage) -> Data? {
+        let w = image.width
+        let h = image.height
+        guard w >= 1, h >= 1, w * h <= maxDecodedBytes / 4 else { return nil }
+        let bpr = w * 4
+        var bgra = [UInt8](repeating: 0, count: bpr * h)
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let drawn: Bool = bgra.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress,
+                  let ctx = CGContext(
+                      data: ptr,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bpr,
+                      space: sRGB,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        return bgra.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return nil }
+            return encodeBGRA32ToQOILZFSE(base: base, bytesPerRow: bpr, cropX: 0, cropY: 0, width: w, height: h)
+        }
+    }
+
+    public static func encodeBGRA32ToQOILZFSE(
+        base: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        cropX: Int,
+        cropY: Int,
+        width: Int,
+        height: Int
+    ) -> Data? {
+        guard width >= 1, height >= 1, width * height <= maxDecodedBytes / 4 else { return nil }
+        let maxQoiSize = 14 + width * height * 5 + 8
+        let out = UnsafeMutablePointer<UInt8>.allocate(capacity: maxQoiSize)
+        defer { out.deallocate() }
+
+        // Standard 14-byte QOI header: "qoif", width (BE), height (BE), channels=4, colorspace=0 (sRGB)
+        out[0] = 0x71; out[1] = 0x6F; out[2] = 0x69; out[3] = 0x66
+        let w32 = UInt32(width)
+        let h32 = UInt32(height)
+        out[4] = UInt8((w32 >> 24) & 0xFF)
+        out[5] = UInt8((w32 >> 16) & 0xFF)
+        out[6] = UInt8((w32 >> 8) & 0xFF)
+        out[7] = UInt8(w32 & 0xFF)
+        out[8] = UInt8((h32 >> 24) & 0xFF)
+        out[9] = UInt8((h32 >> 16) & 0xFF)
+        out[10] = UInt8((h32 >> 8) & 0xFF)
+        out[11] = UInt8(h32 & 0xFF)
+        out[12] = 4
+        out[13] = 0
+        var outIdx = 14
+
+        // Packed BGRA32 (little-endian: 0xFF_RR_GG_BB) lookup table; zero-init represents (0,0,0,0) which never collides with a=0xFF.
+        let table = UnsafeMutablePointer<UInt32>.allocate(capacity: 64)
+        table.initialize(repeating: 0, count: 64)
+        defer { table.deallocate() }
+
+        var pr: UInt8 = 0
+        var pg: UInt8 = 0
+        var pb: UInt8 = 0
+        var prevBGRA: UInt32 = 0xFF00_0000 // (r=0, g=0, b=0, a=255)
+        var run = 0
+
+        for y in 0..<height {
+            let rowBytes = base.advanced(by: (cropY + y) * bytesPerRow + cropX * 4)
+            let rowPixels = UnsafeRawPointer(rowBytes).assumingMemoryBound(to: UInt32.self)
+            for x in 0..<width {
+                let packedBGRA = rowPixels[x] | 0xFF00_0000
+                if packedBGRA == prevBGRA {
+                    run &+= 1
+                    if run == 62 {
+                        out[outIdx] = 0xFD // 0xC0 | 61
+                        outIdx &+= 1
+                        run = 0
+                    }
+                } else {
+                    if run > 0 {
+                        out[outIdx] = UInt8(0xC0 | (run &- 1))
+                        outIdx &+= 1
+                        run = 0
+                    }
+                    let b = UInt8(truncatingIfNeeded: packedBGRA)
+                    let g = UInt8(truncatingIfNeeded: packedBGRA >> 8)
+                    let r = UInt8(truncatingIfNeeded: packedBGRA >> 16)
+                    let hash = (Int(r) &* 3 &+ Int(g) &* 5 &+ Int(b) &* 7 &+ 2805) & 63
+                    if table[hash] == packedBGRA {
+                        out[outIdx] = UInt8(hash)
+                        outIdx &+= 1
+                    } else {
+                        table[hash] = packedBGRA
+                        let vr = Int(Int8(bitPattern: r &- pr))
+                        let vg = Int(Int8(bitPattern: g &- pg))
+                        let vb = Int(Int8(bitPattern: b &- pb))
+                        if vr >= -2 && vr <= 1 && vg >= -2 && vg <= 1 && vb >= -2 && vb <= 1 {
+                            out[outIdx] = UInt8(0x40 | ((vr &+ 2) << 4) | ((vg &+ 2) << 2) | (vb &+ 2))
+                            outIdx &+= 1
+                        } else {
+                            let vgR = vr &- vg
+                            let vgB = vb &- vg
+                            if vg >= -32 && vg <= 31 && vgR >= -8 && vgR <= 7 && vgB >= -8 && vgB <= 7 {
+                                out[outIdx] = UInt8(0x80 | (vg &+ 32))
+                                out[outIdx &+ 1] = UInt8(((vgR &+ 8) << 4) | (vgB &+ 8))
+                                outIdx &+= 2
+                            } else {
+                                out[outIdx] = 0xFE
+                                out[outIdx &+ 1] = r
+                                out[outIdx &+ 2] = g
+                                out[outIdx &+ 3] = b
+                                outIdx &+= 4
+                            }
+                        }
+                    }
+                    pr = r
+                    pg = g
+                    pb = b
+                    prevBGRA = packedBGRA
+                }
+            }
+        }
+        if run > 0 {
+            out[outIdx] = UInt8(0xC0 | (run &- 1))
+            outIdx &+= 1
+        }
+        // 8-byte standard QOI end marker
+        out[outIdx] = 0; out[outIdx &+ 1] = 0; out[outIdx &+ 2] = 0; out[outIdx &+ 3] = 0
+        out[outIdx &+ 4] = 0; out[outIdx &+ 5] = 0; out[outIdx &+ 6] = 0; out[outIdx &+ 7] = 1
+        outIdx &+= 8
+
+        let qoiLength = outIdx
+        guard qoiLength <= maxDecodedBytes else { return nil }
+
+        // Compress QOI bytes via Apple native LZFSE and prefix 4-byte Big-Endian uncompressed QOI length.
+        let dstCap = qoiLength + max(4096, qoiLength / 8)
+        var payload = Data(count: 4 + dstCap)
+        let written: Int = payload.withUnsafeMutableBytes { dstRaw in
+            guard let dstBase = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            let lenBE = UInt32(qoiLength)
+            dstBase[0] = UInt8((lenBE >> 24) & 0xFF)
+            dstBase[1] = UInt8((lenBE >> 16) & 0xFF)
+            dstBase[2] = UInt8((lenBE >> 8) & 0xFF)
+            dstBase[3] = UInt8(lenBE & 0xFF)
+            return compression_encode_buffer(
+                dstBase.advanced(by: 4),
+                dstCap,
+                out,
+                qoiLength,
+                nil,
+                COMPRESSION_LZFSE
+            )
+        }
+        guard written > 0 else { return nil }
+        payload.count = 4 + written
+        return payload
     }
 }

@@ -84,7 +84,7 @@ struct QRScannerSheetView: View {
                         }
                         .buttonBorderShape(.capsule)
 
-                        Button(L10n.tr("手动输入", "Enter Manually", language: language)) {
+                        Button(L10n.tr("手动连接", "Manual Connect", language: language)) {
                             dismiss()
                             onManualEntry()
                         }
@@ -92,11 +92,7 @@ struct QRScannerSheetView: View {
                     }
                     .navigationTitle(L10n.tr("扫码配对", "Scan QR Code", language: language))
                     .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button(L10n.tr("关闭", "Close", language: language)) { dismiss() }
-                        }
-                    }
+                    .sheetCloseToolbar(language: language) { dismiss() }
                 }
             } else {
                 VisionQRScannerRepresentable(
@@ -125,35 +121,28 @@ struct QRScannerSheetView: View {
     private var scannerOverlay: some View {
         VStack(spacing: 0) {
             HStack {
-                Button {
+                scannerCircleButton(
+                    systemImage: "xmark",
+                    accessibilityLabel: L10n.tr("关闭扫码", "Close Scanner", language: language)
+                ) {
                     setTorch(enabled: false)
                     dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .adaptiveGlass(in: Circle(), interactive: true)
                 }
-                .accessibilityLabel(L10n.tr("关闭扫码", "Close Scanner", language: language))
 
                 Spacer()
 
                 if hasTorch {
-                    Button {
+                    scannerCircleButton(
+                        systemImage: torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill",
+                        foreground: torchEnabled ? .yellow : .white,
+                        accessibilityLabel: torchEnabled
+                            ? L10n.tr("关闭闪光灯", "Turn Off Torch", language: language)
+                            : L10n.tr("打开闪光灯", "Turn On Torch", language: language)
+                    ) {
                         torchEnabled.toggle()
                         setTorch(enabled: torchEnabled)
                         HapticFeedback.selection()
-                    } label: {
-                        Image(systemName: torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(torchEnabled ? .yellow : .white)
-                            .frame(width: 40, height: 40)
-                            .adaptiveGlass(in: Circle(), interactive: true)
                     }
-                    .accessibilityLabel(torchEnabled
-                                        ? L10n.tr("关闭闪光灯", "Turn Off Torch", language: language)
-                                        : L10n.tr("打开闪光灯", "Turn On Torch", language: language))
                 }
             }
             .padding(.horizontal, 20)
@@ -161,36 +150,54 @@ struct QRScannerSheetView: View {
 
             Spacer()
 
-            Text(L10n.tr("扫描 Mac 上的二维码", "Scan QR Code on Your Mac", language: language))
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .adaptiveGlass(in: Capsule())
-                .padding(.bottom, 14)
+            GlassStatusPill(
+                text: L10n.tr("扫描 Mac 上的二维码", "Scan QR Code on Your Mac", language: language),
+                font: .subheadline.weight(.medium),
+                textColor: .white
+            )
+            .padding(.bottom, 14)
 
-            Button {
+            scannerCircleButton(
+                systemImage: "keyboard",
+                accessibilityLabel: L10n.tr("手动连接", "Manual Connect", language: language)
+            ) {
                 setTorch(enabled: false)
                 dismiss()
                 onManualEntry()
-            } label: {
-                Text(L10n.tr("手动输入地址", "Enter Address Manually", language: language))
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 11)
-                    .adaptiveGlass(in: Capsule(), interactive: true)
             }
             .padding(.bottom, 34)
         }
         .environment(\.colorScheme, .dark)
     }
 
+    private func scannerCircleButton(
+        systemImage: String,
+        foreground: Color = .white,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(foreground)
+                .frame(width: 44, height: 44)
+                .adaptiveGlass(in: Circle(), interactive: true)
+        }
+        .accessibilityLabel(accessibilityLabel)
+    }
+
     private func setTorch(enabled: Bool) {
         guard let device = AVCaptureDevice.default(for: .video), device.hasTorch else { return }
-        try? device.lockForConfiguration()
-        device.torchMode = enabled ? .on : .off
-        device.unlockForConfiguration()
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            let target: AVCaptureDevice.TorchMode = enabled ? .on : .off
+            if device.isTorchModeSupported(target) {
+                device.torchMode = target
+            }
+        } catch {
+            // Camera hardware locked by another session; never unlock without holding the lock.
+        }
     }
 }
 

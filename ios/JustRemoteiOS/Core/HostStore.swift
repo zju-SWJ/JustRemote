@@ -105,49 +105,8 @@ public struct SavedMacHost: Codable, Identifiable, Equatable, Sendable, Hashable
 
 // MARK: - User Preferences & Unified Quick Actions
 
-public enum GestureSlot: String, Codable, CaseIterable, Sendable, Identifiable {
-    case threeFingerSwipeUp
-    case threeFingerSwipeDown
-    case threeFingerSwipeLeft
-    case threeFingerSwipeRight
-    case fourFingerPinch
-    case fourFingerSpread
-
-    public var id: String { rawValue }
-}
-
-public struct GestureActionMapping: Codable, Equatable, Sendable {
-    public var threeFingerSwipeUp: HostAction
-    public var threeFingerSwipeDown: HostAction
-    public var threeFingerSwipeLeft: HostAction
-    public var threeFingerSwipeRight: HostAction
-    public var fourFingerPinch: HostAction
-    public var fourFingerSpread: HostAction
-
-    public init(
-        threeFingerSwipeUp: HostAction = .missionControl,
-        threeFingerSwipeDown: HostAction = .appExpose,
-        threeFingerSwipeLeft: HostAction = .spaceRight,
-        threeFingerSwipeRight: HostAction = .spaceLeft,
-        fourFingerPinch: HostAction = .launchpad,
-        fourFingerSpread: HostAction = .showDesktop
-    ) {
-        self.threeFingerSwipeUp = threeFingerSwipeUp
-        self.threeFingerSwipeDown = threeFingerSwipeDown
-        self.threeFingerSwipeLeft = threeFingerSwipeLeft
-        self.threeFingerSwipeRight = threeFingerSwipeRight
-        self.fourFingerPinch = fourFingerPinch
-        self.fourFingerSpread = fourFingerSpread
-    }
-
-    public static let macDefault = GestureActionMapping()
-}
-
 public enum QuickDockItemKind: Codable, Equatable, Hashable, Sendable {
-    case hostAction(HostAction)
     case shortcut(key: String, code: String, modifiers: [String])
-    /// Legacy case retained solely for decoding migration of older persisted UserDefaults.
-    case promptComposer
 }
 
 public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendable {
@@ -162,73 +121,6 @@ public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.symbol = symbol
         self.kind = kind
     }
-
-    public static let missionControl = QuickDockItem(
-        id: "builtin.missionControl",
-        title: "调度中心",
-        symbol: "rectangle.3.group",
-        kind: .hostAction(.missionControl)
-    )
-    public static let appExpose = QuickDockItem(
-        id: "builtin.appExpose",
-        title: "应用窗口",
-        symbol: "square.stack.3d.down.right",
-        kind: .hostAction(.appExpose)
-    )
-    public static let spaceLeft = QuickDockItem(
-        id: "builtin.spaceLeft",
-        title: "左桌面",
-        symbol: "chevron.left.square",
-        kind: .hostAction(.spaceLeft)
-    )
-    public static let spaceRight = QuickDockItem(
-        id: "builtin.spaceRight",
-        title: "右桌面",
-        symbol: "chevron.right.square",
-        kind: .hostAction(.spaceRight)
-    )
-    public static let showDesktop = QuickDockItem(
-        id: "builtin.showDesktop",
-        title: "显示桌面",
-        symbol: "menubar.dock.rectangle",
-        kind: .hostAction(.showDesktop)
-    )
-    public static let launchpad = QuickDockItem(
-        id: "builtin.launchpad",
-        title: "启动台",
-        symbol: "square.grid.3x3",
-        kind: .hostAction(.launchpad)
-    )
-    public static let spotlight = QuickDockItem(
-        id: "builtin.spotlight",
-        title: "⌘Space",
-        symbol: "magnifyingglass",
-        kind: .shortcut(key: " ", code: "Space", modifiers: ["cmd"])
-    )
-    public static let appSwitcher = QuickDockItem(
-        id: "builtin.appSwitcher",
-        title: "⌘Tab",
-        symbol: "square.on.square",
-        kind: .shortcut(key: "Tab", code: "Tab", modifiers: ["cmd"])
-    )
-    public static let copy = QuickDockItem(
-        id: "builtin.copy",
-        title: "⌘C",
-        symbol: "doc.on.doc",
-        kind: .shortcut(key: "c", code: "KeyC", modifiers: ["cmd"])
-    )
-    public static let paste = QuickDockItem(
-        id: "builtin.paste",
-        title: "⌘V",
-        symbol: "doc.on.clipboard",
-        kind: .shortcut(key: "v", code: "KeyV", modifiers: ["cmd"])
-    )
-    public static let interrupt = QuickDockItem(
-        id: "builtin.interrupt",
-        title: "⌃C",
-        symbol: "stop.circle",
-        kind: .shortcut(key: "c", code: "KeyC", modifiers: ["ctrl"])
-    )
 
     // Preset shortcut catalog available inside the customizable 2-layer Edge Capsule
     public static let presetEsc = QuickDockItem(
@@ -277,39 +169,23 @@ public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendabl
         .presetSpotlight
     ]
 
-    public static let defaultPinned: [QuickDockItem] = [
-        .missionControl,
-        .showDesktop
-    ]
-
-    public static let builtInCatalog: [QuickDockItem] = [
-        .missionControl,
-        .showDesktop,
-        .appExpose,
-        .spaceLeft,
-        .spaceRight,
-        .launchpad,
-        .spotlight,
-        .appSwitcher,
-        .copy,
-        .paste,
-        .interrupt
-    ]
-
     public func localizedTitle(in language: AppLanguage? = nil) -> String {
-        switch id {
-        case "builtin.missionControl": return L10n.tr("调度中心", "Mission Control", language: language)
-        case "builtin.appExpose": return L10n.tr("应用窗口", "App Exposé", language: language)
-        case "builtin.spaceLeft": return L10n.tr("左桌面", "Left Space", language: language)
-        case "builtin.spaceRight": return L10n.tr("右桌面", "Right Space", language: language)
-        case "builtin.showDesktop": return L10n.tr("显示桌面", "Show Desktop", language: language)
-        case "builtin.launchpad": return L10n.tr("启动台", "Launchpad", language: language)
-        default: return title
-        }
+        title
     }
 
-    public func localizedCatalogTitle(in language: AppLanguage? = nil) -> String {
-        localizedTitle(in: language)
+    private static let holdableModifierCodes: Set<String> = [
+        "Fn", "Function",
+        "AltRight", "MetaRight", "ControlRight", "ShiftRight",
+        "AltLeft", "MetaLeft", "ControlLeft", "ShiftLeft"
+    ]
+
+    /// True for standalone modifier / `Fn` shortcuts that support Hold-to-Talk (`keyDown` on press,
+    /// `keyUp` on release) and rapid double-tap directly from the Edge Capsule.
+    public var isHoldableModifierShortcut: Bool {
+        switch kind {
+        case .shortcut(_, let code, let modifiers):
+            return modifiers.isEmpty && Self.holdableModifierCodes.contains(code)
+        }
     }
 
     /// Creates a user-defined custom shortcut item for the unified floating pill.
@@ -334,50 +210,61 @@ public struct QuickDockItem: Codable, Identifiable, Equatable, Hashable, Sendabl
 
 public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
     case voice
+    case phoneMic
     case keyboard
     case paste
     case audio
+    case connectionStatus
     case settings
     case disconnect
     case lockInput
-    case privacy
-    case pip
     case sendFile
     case unlockMac
     case missionControl
+    case launchpad
     case showDesktop
+    case touchMode
+    case windowFocusMode
     case shortcut(String)
 
     public var id: String {
         switch self {
         case .voice: return "voice"
+        case .phoneMic: return "phoneMic"
         case .keyboard: return "keyboard"
         case .paste: return "paste"
         case .audio: return "audio"
+        case .connectionStatus: return "connectionStatus"
         case .settings: return "settings"
         case .disconnect: return "disconnect"
         case .lockInput: return "lockInput"
-        case .privacy: return "privacy"
-        case .pip: return "pip"
         case .sendFile: return "sendFile"
         case .unlockMac: return "unlockMac"
         case .missionControl: return "missionControl"
+        case .launchpad: return "launchpad"
         case .showDesktop: return "showDesktop"
+        case .touchMode: return "touchMode"
+        case .windowFocusMode: return "windowFocusMode"
         case .shortcut(let key): return "shortcut:\(key)"
         }
     }
 
     public static let allBuiltIns: [CapsuleActionID] = [
         .voice,
+        .phoneMic,
         .keyboard,
         .paste,
         .audio,
+        .connectionStatus,
         .settings,
         .disconnect,
+        .touchMode,
+        .windowFocusMode,
         .lockInput,
         .sendFile,
         .unlockMac,
         .missionControl,
+        .launchpad,
         .showDesktop
     ]
 
@@ -396,18 +283,21 @@ public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
     ) -> String {
         switch self {
         case .voice: return L10n.tr("语音", "Voice", language: language)
+        case .phoneMic: return L10n.tr("手机麦克风", "Phone Mic", language: language)
         case .keyboard: return L10n.tr("键盘", "Keyboard", language: language)
         case .paste: return L10n.tr("粘贴", "Paste", language: language)
         case .audio: return L10n.tr("声音", "Audio", language: language)
+        case .connectionStatus: return L10n.tr("连接状态", "Connection", language: language)
         case .settings: return L10n.tr("设置", "Settings", language: language)
         case .disconnect: return L10n.tr("断开连接", "Disconnect", language: language)
         case .lockInput: return L10n.tr("锁定输入", "Lock Input", language: language)
-        case .privacy: return L10n.tr("隐私屏", "Privacy Screen", language: language)
-        case .pip: return L10n.tr("画中画", "Picture in Picture", language: language)
         case .sendFile: return L10n.tr("发送文件", "Send File", language: language)
         case .unlockMac: return KeychainStore.currentBiometricKind().unlockTitle(in: language)
         case .missionControl: return L10n.tr("调度中心", "Mission Control", language: language)
+        case .launchpad: return L10n.tr("启动台", "Launchpad", language: language)
         case .showDesktop: return L10n.tr("显示桌面", "Show Desktop", language: language)
+        case .touchMode: return L10n.tr("触控方式", "Touch Input", language: language)
+        case .windowFocusMode: return L10n.tr("单窗专注", "Window Focus", language: language)
         case .shortcut(let shortcutID):
             return shortcutLookup?(shortcutID)?.localizedTitle(in: language) ?? shortcutID
         }
@@ -416,20 +306,62 @@ public enum CapsuleActionID: Codable, Hashable, Sendable, Identifiable {
     public func systemImage(isActive: Bool = false) -> String {
         switch self {
         case .voice: return isActive ? "mic.fill" : "mic"
+        case .phoneMic: return "waveform.and.mic"
         case .keyboard: return isActive ? "keyboard.chevron.compact.down" : "keyboard"
         case .paste: return "doc.on.clipboard"
         case .audio: return isActive ? "speaker.wave.2.fill" : "speaker.slash"
+        case .connectionStatus: return "circle.fill"
         case .settings: return "gearshape"
-        case .disconnect: return "xmark.circle"
+        case .disconnect: return "rectangle.portrait.and.arrow.right"
         case .lockInput: return isActive ? "lock.fill" : "lock"
-        case .privacy: return isActive ? "eye.slash.fill" : "eye.slash"
-        case .pip: return isActive ? "pip.exit" : "pip.enter"
         case .sendFile: return "doc.badge.arrow.up"
         case .unlockMac: return KeychainStore.currentBiometricKind().systemImage
         case .missionControl: return "rectangle.3.group"
+        case .launchpad: return "square.grid.3x3"
         case .showDesktop: return "menubar.dock.rectangle"
+        case .touchMode: return isActive ? "hand.tap.fill" : "hand.point.up.left"
+        case .windowFocusMode: return isActive ? "macwindow.badge.plus" : "macwindow"
         case .shortcut: return "command"
         }
+    }
+}
+
+/// Shared lossy decoder element for persisted `CapsuleActionID` lists so deprecated/unknown action
+/// cases are silently stripped without breaking `CapsuleLayoutConfig` or `TouchBarLayoutConfig` decoding.
+struct LossyCapsuleAction: Decodable {
+    let value: CapsuleActionID?
+    init(from decoder: Decoder) {
+        value = try? CapsuleActionID(from: decoder)
+    }
+}
+
+/// Shared list helpers for both `CapsuleLayoutConfig` and `TouchBarLayoutConfig`.
+enum CapsuleActionListHelper {
+    static func hiddenItems(
+        active: Set<CapsuleActionID>,
+        allShortcuts: [QuickDockItem]
+    ) -> [CapsuleActionID] {
+        let builtIns = CapsuleActionID.allBuiltIns.filter { !active.contains($0) }
+        let shortcuts = allShortcuts.map { CapsuleActionID.shortcut($0.id) }.filter { !active.contains($0) }
+        return builtIns + shortcuts
+    }
+
+    static func moveElements(
+        in array: inout [CapsuleActionID],
+        fromOffsets source: IndexSet,
+        toOffset destination: Int
+    ) {
+        let moving = source.sorted().compactMap { idx -> CapsuleActionID? in
+            guard idx >= 0 && idx < array.count else { return nil }
+            return array[idx]
+        }
+        guard !moving.isEmpty else { return }
+        let removedBeforeDest = source.filter { $0 < destination }.count
+        for idx in source.sorted(by: >) where idx >= 0 && idx < array.count {
+            array.remove(at: idx)
+        }
+        let targetIndex = min(max(destination - removedBeforeDest, 0), array.count)
+        array.insert(contentsOf: moving, at: targetIndex)
     }
 }
 
@@ -438,10 +370,11 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
 
     public var collapsedItems: [CapsuleActionID]
     public var expandedItems: [CapsuleActionID]
+    public var backgroundTransparency: Double = 0
 
     public static let defaultLayout = CapsuleLayoutConfig(
-        collapsedItems: [.voice, .keyboard],
-        expandedItems: [.paste, .audio, .settings]
+        collapsedItems: [.keyboard, .connectionStatus],
+        expandedItems: [.voice, .paste, .audio, .windowFocusMode, .settings]
     )
 
     public init(
@@ -456,13 +389,15 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case collapsedItems
         case expandedItems
+        case backgroundTransparency
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.collapsedItems = try c.decodeIfPresent([CapsuleActionID].self, forKey: .collapsedItems)
+        backgroundTransparency = try c.decodeIfPresent(Double.self, forKey: .backgroundTransparency) ?? 0
+        self.collapsedItems = (try c.decodeIfPresent([LossyCapsuleAction].self, forKey: .collapsedItems))?.compactMap(\.value)
             ?? Self.defaultLayout.collapsedItems
-        self.expandedItems = try c.decodeIfPresent([CapsuleActionID].self, forKey: .expandedItems)
+        self.expandedItems = (try c.decodeIfPresent([LossyCapsuleAction].self, forKey: .expandedItems))?.compactMap(\.value)
             ?? Self.defaultLayout.expandedItems
         normalizeInvariants()
     }
@@ -477,13 +412,13 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
 
     /// Returns all available built-ins + shortcuts that are currently hidden from both layers.
     public func hiddenItems(allShortcuts: [QuickDockItem]) -> [CapsuleActionID] {
-        let active = Set(collapsedItems).union(expandedItems)
-        let builtIns = CapsuleActionID.allBuiltIns.filter { !active.contains($0) }
-        let shortcuts = allShortcuts.map { CapsuleActionID.shortcut($0.id) }.filter { !active.contains($0) }
-        return builtIns + shortcuts
+        CapsuleActionListHelper.hiddenItems(
+            active: Set(collapsedItems).union(expandedItems),
+            allShortcuts: allShortcuts
+        )
     }
 
-    /// Moves `item` into the high-frequency collapsed layer (max 3 items).
+    /// Moves `item` into the high-frequency collapsed layer (max 4 items).
     /// Automatically removes `item` from `expandedItems` to maintain zero duplicates.
     @discardableResult
     public mutating func moveToCollapsed(_ item: CapsuleActionID, at index: Int? = nil) -> Bool {
@@ -536,12 +471,12 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
     }
 
     public mutating func reorderCollapsed(fromOffsets source: IndexSet, toOffset destination: Int) {
-        Self.moveElements(in: &collapsedItems, fromOffsets: source, toOffset: destination)
+        CapsuleActionListHelper.moveElements(in: &collapsedItems, fromOffsets: source, toOffset: destination)
         normalizeInvariants()
     }
 
     public mutating func reorderExpanded(fromOffsets source: IndexSet, toOffset destination: Int) {
-        Self.moveElements(in: &expandedItems, fromOffsets: source, toOffset: destination)
+        CapsuleActionListHelper.moveElements(in: &expandedItems, fromOffsets: source, toOffset: destination)
         normalizeInvariants()
     }
 
@@ -557,12 +492,11 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
     }
 
     private mutating func normalizeInvariants() {
-        let retired: Set<CapsuleActionID> = [.privacy, .pip]
         var seen = Set<CapsuleActionID>()
         var cleanCollapsed: [CapsuleActionID] = []
         var overflow: [CapsuleActionID] = []
 
-        for item in collapsedItems where !retired.contains(item) && !seen.contains(item) {
+        for item in collapsedItems where !seen.contains(item) {
             seen.insert(item)
             if cleanCollapsed.count < Self.maxCollapsedCount {
                 cleanCollapsed.append(item)
@@ -572,7 +506,7 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
         }
 
         var cleanExpanded: [CapsuleActionID] = overflow
-        for item in expandedItems where !retired.contains(item) && !seen.contains(item) {
+        for item in expandedItems where !seen.contains(item) {
             seen.insert(item)
             cleanExpanded.append(item)
         }
@@ -585,66 +519,174 @@ public struct CapsuleLayoutConfig: Codable, Equatable, Sendable {
         collapsedItems = cleanCollapsed
         expandedItems = cleanExpanded
     }
+}
 
-    private static func moveElements(
-        in array: inout [CapsuleActionID],
-        fromOffsets source: IndexSet,
-        toOffset destination: Int
-    ) {
-        let moving = source.sorted().compactMap { idx -> CapsuleActionID? in
-            guard idx >= 0 && idx < array.count else { return nil }
-            return array[idx]
+/// Customizable single-row OLED Touch Bar action layout for iPhone Duo half-fold mode,
+/// reusing `CapsuleActionID`, `QuickDockItem`, `LossyCapsuleAction`, and `CapsuleActionListHelper`.
+public struct TouchBarLayoutConfig: Codable, Equatable, Sendable {
+    public var items: [CapsuleActionID]
+
+    public static let defaultLayout = TouchBarLayoutConfig(
+        items: [.keyboard, .voice, .phoneMic, .paste, .sendFile, .missionControl, .audio, .settings]
+    )
+
+    public init(items: [CapsuleActionID] = defaultLayout.items) {
+        self.items = items
+        normalizeInvariants()
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.items = (try c.decodeIfPresent([LossyCapsuleAction].self, forKey: .items))?.compactMap(\.value)
+            ?? Self.defaultLayout.items
+        normalizeInvariants()
+    }
+
+    public func contains(_ item: CapsuleActionID) -> Bool {
+        items.contains(item)
+    }
+
+    public func hiddenItems(allShortcuts: [QuickDockItem]) -> [CapsuleActionID] {
+        CapsuleActionListHelper.hiddenItems(active: Set(items), allShortcuts: allShortcuts)
+    }
+
+    public mutating func add(_ item: CapsuleActionID, at index: Int? = nil) {
+        items.removeAll { $0 == item }
+        if let index {
+            let clamped = min(max(index, 0), items.count)
+            items.insert(item, at: clamped)
+        } else {
+            items.append(item)
         }
-        guard !moving.isEmpty else { return }
-        let removedBeforeDest = source.filter { $0 < destination }.count
-        for idx in source.sorted(by: >) where idx >= 0 && idx < array.count {
-            array.remove(at: idx)
+        normalizeInvariants()
+    }
+
+    /// Removes `item` from the Touch Bar. `.settings` is movable anywhere, but never removable.
+    @discardableResult
+    public mutating func remove(_ item: CapsuleActionID) -> Bool {
+        guard item.isHideable else { return false }
+        items.removeAll { $0 == item }
+        normalizeInvariants()
+        return true
+    }
+
+    public mutating func reorder(fromOffsets source: IndexSet, toOffset destination: Int) {
+        CapsuleActionListHelper.moveElements(in: &items, fromOffsets: source, toOffset: destination)
+        normalizeInvariants()
+    }
+
+    public mutating func pruneDeletedShortcut(_ shortcutID: String) {
+        items.removeAll { $0 == .shortcut(shortcutID) }
+        normalizeInvariants()
+    }
+
+    public mutating func resetToDefault() {
+        self = Self.defaultLayout
+    }
+
+    private mutating func normalizeInvariants() {
+        var seen = Set<CapsuleActionID>()
+        var clean: [CapsuleActionID] = []
+        for item in items where !seen.contains(item) {
+            seen.insert(item)
+            clean.append(item)
         }
-        let targetIndex = min(max(destination - removedBeforeDest, 0), array.count)
-        array.insert(contentsOf: moving, at: targetIndex)
+        if !seen.contains(.settings) {
+            clean.append(.settings)
+        }
+        items = clean
+    }
+}
+
+public enum TouchInputMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case trackpad
+    case direct
+
+    public var id: String { rawValue }
+
+    public func displayName(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .trackpad: return L10n.tr("触控板", "Trackpad", language: language)
+        case .direct: return L10n.tr("直触", "Direct Touch", language: language)
+        }
+    }
+
+    public func modeBadgeText(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .trackpad: return L10n.tr("触控板模式", "Trackpad Mode", language: language)
+        case .direct: return L10n.tr("直触模式", "Direct Touch Mode", language: language)
+        }
+    }
+}
+
+public enum ViewDisplayMode: String, Codable, CaseIterable, Sendable, Identifiable {
+    case fullDesktop
+    case windowFocus
+
+    public var id: String { rawValue }
+
+    public func displayName(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .fullDesktop: return L10n.tr("完整桌面", "Full Desktop", language: language)
+        case .windowFocus: return L10n.tr("单窗专注", "Window Focus", language: language)
+        }
+    }
+
+    public func modeBadgeText(in language: AppLanguage? = nil) -> String {
+        switch self {
+        case .fullDesktop: return L10n.tr("完整桌面", "Full Desktop", language: language)
+        case .windowFocus: return L10n.tr("单窗专注", "Window Focus", language: language)
+        }
     }
 }
 
 public struct UserPreferences: Codable, Equatable, Sendable {
+    public static let minDisplayScaleFactor: Double = 0.50
+    public static let maxDisplayScaleFactor: Double = 1.25
+
     public var trackpadSensitivity: Double
     public var naturalScroll: Bool
-    public var threeFingerDragEnabled: Bool
-    public var hapticsEnabled: Bool
-    public var gestureMappings: GestureActionMapping
-    public var pinnedQuickDockItems: [QuickDockItem]
     public var customQuickItems: [QuickDockItem]
     public var capsuleLayout: CapsuleLayoutConfig
-    public var quickDockAutoCollapse: Bool
+    public var touchBarLayout: TouchBarLayoutConfig
     public var language: AppLanguage
     public var audioMuted: Bool
     public var hoverKeyboardCollapsed: Bool
+    public var displayScaleFactor: Double
+    public var touchInputMode: TouchInputMode
+    public var viewDisplayMode: ViewDisplayMode
+    public var autoShowKeyboardOnTextFocus: Bool
 
     public init(
         trackpadSensitivity: Double = 1.25,
         naturalScroll: Bool = true,
-        threeFingerDragEnabled: Bool = true,
-        hapticsEnabled: Bool = true,
-        gestureMappings: GestureActionMapping = .macDefault,
-        pinnedQuickDockItems: [QuickDockItem] = QuickDockItem.defaultPinned,
         customQuickItems: [QuickDockItem] = [],
         capsuleLayout: CapsuleLayoutConfig = .defaultLayout,
-        quickDockAutoCollapse: Bool = true,
+        touchBarLayout: TouchBarLayoutConfig = .defaultLayout,
         language: AppLanguage = .system,
         audioMuted: Bool = true,
-        hoverKeyboardCollapsed: Bool = false
+        hoverKeyboardCollapsed: Bool = false,
+        displayScaleFactor: Double = 1.0,
+        touchInputMode: TouchInputMode = .trackpad,
+        viewDisplayMode: ViewDisplayMode = .fullDesktop,
+        autoShowKeyboardOnTextFocus: Bool = true
     ) {
         self.trackpadSensitivity = min(max(trackpadSensitivity, 0.4), 2.5)
         self.naturalScroll = naturalScroll
-        self.threeFingerDragEnabled = threeFingerDragEnabled
-        self.hapticsEnabled = hapticsEnabled
-        self.gestureMappings = gestureMappings
-        self.pinnedQuickDockItems = pinnedQuickDockItems
         self.customQuickItems = customQuickItems
         self.capsuleLayout = capsuleLayout
-        self.quickDockAutoCollapse = quickDockAutoCollapse
+        self.touchBarLayout = touchBarLayout
         self.language = language
         self.audioMuted = audioMuted
         self.hoverKeyboardCollapsed = hoverKeyboardCollapsed
+        self.displayScaleFactor = min(max(displayScaleFactor, Self.minDisplayScaleFactor), Self.maxDisplayScaleFactor)
+        self.touchInputMode = touchInputMode
+        self.viewDisplayMode = viewDisplayMode
+        self.autoShowKeyboardOnTextFocus = autoShowKeyboardOnTextFocus
     }
 
     /// Full shortcut pool (preset Mac shortcuts + user-created custom shortcuts) for the customizable Edge Capsule.
@@ -668,41 +710,37 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         let modifiers: [String]
     }
 
+    private struct LossyQuickDockItem: Decodable {
+        let value: QuickDockItem?
+        init(from decoder: Decoder) {
+            value = try? QuickDockItem(from: decoder)
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case trackpadSensitivity
         case naturalScroll
-        case threeFingerDragEnabled
-        case hapticsEnabled
-        case gestureMappings
-        case pinnedQuickDockItems
         case customQuickItems
         case capsuleLayout
+        case touchBarLayout
         case customShortcuts // legacy decode-only migration
-        case quickDockAutoCollapse
         case language
         case audioMuted
         case hoverKeyboardCollapsed
+        case displayScale // legacy decode-only migration
+        case displayScaleFactor
+        case touchInputMode
+        case viewDisplayMode
+        case autoShowKeyboardOnTextFocus
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.trackpadSensitivity = min(max(try c.decodeIfPresent(Double.self, forKey: .trackpadSensitivity) ?? 1.25, 0.4), 2.5)
         self.naturalScroll = try c.decodeIfPresent(Bool.self, forKey: .naturalScroll) ?? true
-        self.threeFingerDragEnabled = try c.decodeIfPresent(Bool.self, forKey: .threeFingerDragEnabled) ?? true
-        self.hapticsEnabled = try c.decodeIfPresent(Bool.self, forKey: .hapticsEnabled) ?? true
-        self.gestureMappings = try c.decodeIfPresent(GestureActionMapping.self, forKey: .gestureMappings) ?? .macDefault
 
-        let rawPinned = try c.decodeIfPresent([QuickDockItem].self, forKey: .pinnedQuickDockItems) ?? QuickDockItem.defaultPinned
-        let filteredPinned = rawPinned.filter { $0.id != "builtin.prompt" && $0.kind != .promptComposer }
-        let hadLegacyPrompt = rawPinned.contains { $0.id == "builtin.prompt" || $0.kind == .promptComposer }
-        if filteredPinned.isEmpty || (hadLegacyPrompt && rawPinned.count == 6) {
-            self.pinnedQuickDockItems = QuickDockItem.defaultPinned
-        } else {
-            self.pinnedQuickDockItems = filteredPinned
-        }
-
-        if let savedCustom = try c.decodeIfPresent([QuickDockItem].self, forKey: .customQuickItems) {
-            self.customQuickItems = savedCustom
+        if let savedCustom = try c.decodeIfPresent([LossyQuickDockItem].self, forKey: .customQuickItems) {
+            self.customQuickItems = savedCustom.compactMap(\.value)
         } else if let legacy = try c.decodeIfPresent([LegacyShortcutMacro].self, forKey: .customShortcuts) {
             // Migrate only non-built-in user-created shortcuts
             let builtInSymbols = Set(["⌘C", "⌘V", "⌘Z", "⌘Space", "⌘Tab", "⌃C", "⌘S", "⌘W"])
@@ -722,26 +760,36 @@ public struct UserPreferences: Codable, Equatable, Sendable {
         }
 
         self.capsuleLayout = try c.decodeIfPresent(CapsuleLayoutConfig.self, forKey: .capsuleLayout) ?? .defaultLayout
-        self.quickDockAutoCollapse = try c.decodeIfPresent(Bool.self, forKey: .quickDockAutoCollapse) ?? true
+        self.touchBarLayout = try c.decodeIfPresent(TouchBarLayoutConfig.self, forKey: .touchBarLayout) ?? .defaultLayout
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .system
         self.audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
         self.hoverKeyboardCollapsed = try c.decodeIfPresent(Bool.self, forKey: .hoverKeyboardCollapsed) ?? false
+        let legacyScaleFactor: Double = switch try c.decodeIfPresent(String.self, forKey: .displayScale) {
+        case "largerText": 1.15
+        case "moreSpace": 0.80
+        default: 1.0
+        }
+        let decodedFactor = try c.decodeIfPresent(Double.self, forKey: .displayScaleFactor) ?? legacyScaleFactor
+        self.displayScaleFactor = min(max(decodedFactor, Self.minDisplayScaleFactor), Self.maxDisplayScaleFactor)
+        self.touchInputMode = try c.decodeIfPresent(TouchInputMode.self, forKey: .touchInputMode) ?? .trackpad
+        self.viewDisplayMode = try c.decodeIfPresent(ViewDisplayMode.self, forKey: .viewDisplayMode) ?? .fullDesktop
+        self.autoShowKeyboardOnTextFocus = try c.decodeIfPresent(Bool.self, forKey: .autoShowKeyboardOnTextFocus) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(trackpadSensitivity, forKey: .trackpadSensitivity)
         try c.encode(naturalScroll, forKey: .naturalScroll)
-        try c.encode(threeFingerDragEnabled, forKey: .threeFingerDragEnabled)
-        try c.encode(hapticsEnabled, forKey: .hapticsEnabled)
-        try c.encode(gestureMappings, forKey: .gestureMappings)
-        try c.encode(pinnedQuickDockItems, forKey: .pinnedQuickDockItems)
         try c.encode(customQuickItems, forKey: .customQuickItems)
         try c.encode(capsuleLayout, forKey: .capsuleLayout)
-        try c.encode(quickDockAutoCollapse, forKey: .quickDockAutoCollapse)
+        try c.encode(touchBarLayout, forKey: .touchBarLayout)
         try c.encode(language, forKey: .language)
         try c.encode(audioMuted, forKey: .audioMuted)
         try c.encode(hoverKeyboardCollapsed, forKey: .hoverKeyboardCollapsed)
+        try c.encode(displayScaleFactor, forKey: .displayScaleFactor)
+        try c.encode(touchInputMode, forKey: .touchInputMode)
+        try c.encode(viewDisplayMode, forKey: .viewDisplayMode)
+        try c.encode(autoShowKeyboardOnTextFocus, forKey: .autoShowKeyboardOnTextFocus)
     }
 }
 
@@ -845,12 +893,11 @@ public enum PairingURLParser {
 @MainActor
 public final class HostStore: ObservableObject {
     @Published public private(set) var savedHosts: [SavedMacHost] = []
-    /// Incremented whenever a per-host Face ID unlock password is saved or deleted so UI refreshes immediately.
-    @Published public private(set) var biometricPasswordRevision: Int = 0
+    /// Cached set of host IDs with a saved biometric unlock password so SwiftUI views stay reactive without polling Keychain.
+    @Published public private(set) var biometricHostIDs: Set<UUID> = []
     @Published public var preferences: UserPreferences {
         didSet {
             if oldValue != preferences {
-                HapticFeedback.isEnabled = preferences.hapticsEnabled
                 L10n.currentLanguage = preferences.language
                 persistPreferences()
             }
@@ -940,6 +987,7 @@ public final class HostStore: ObservableObject {
             }
 
             self.savedHosts = hydrated
+            self.biometricHostIDs = Set(hydrated.compactMap { keychain.hasBiometricPassword(forHostID: $0.id) ? $0.id : nil })
             if didMigrateLegacyToken {
                 persistHosts()
             }
@@ -979,6 +1027,9 @@ public final class HostStore: ObservableObject {
             savedHosts.insert(incoming, at: 0)
             if !incoming.token.isEmpty {
                 try? keychain.save(token: incoming.token, account: incoming.id.uuidString)
+            }
+            if keychain.hasBiometricPassword(forHostID: incoming.id) {
+                biometricHostIDs.insert(incoming.id)
             }
             persistHosts()
             return incoming
@@ -1028,24 +1079,24 @@ public final class HostStore: ObservableObject {
         savedHosts.removeAll { $0.id == id }
         keychain.delete(account: id.uuidString)
         keychain.deleteBiometricPassword(forHostID: id)
-        biometricPasswordRevision &+= 1
+        biometricHostIDs.remove(id)
         persistHosts()
     }
 
     // MARK: - Per-Host Face ID / Touch ID Unlock Password Helpers
 
     public func hasBiometricPassword(for hostID: UUID) -> Bool {
-        keychain.hasBiometricPassword(forHostID: hostID)
+        biometricHostIDs.contains(hostID)
     }
 
     public func saveBiometricPassword(_ password: String, for hostID: UUID) throws {
         try keychain.saveBiometricPassword(password, forHostID: hostID)
-        biometricPasswordRevision &+= 1
+        biometricHostIDs.insert(hostID)
     }
 
     public func deleteBiometricPassword(for hostID: UUID) {
         keychain.deleteBiometricPassword(forHostID: hostID)
-        biometricPasswordRevision &+= 1
+        biometricHostIDs.remove(hostID)
     }
 
     public func loadBiometricPassword(for hostID: UUID, reason: String) async throws -> String? {
@@ -1067,8 +1118,8 @@ public final class HostStore: ObservableObject {
 
     public func removeCustomQuickItem(id: String) {
         preferences.customQuickItems.removeAll { $0.id == id }
-        preferences.pinnedQuickDockItems.removeAll { $0.id == id }
         preferences.capsuleLayout.pruneDeletedShortcut(id)
+        preferences.touchBarLayout.pruneDeletedShortcut(id)
     }
 
     public func updateCapsuleLayout(_ mutate: (inout CapsuleLayoutConfig) -> Void) {
@@ -1079,6 +1130,16 @@ public final class HostStore: ObservableObject {
 
     public func resetCapsuleLayout() {
         preferences.capsuleLayout = .defaultLayout
+    }
+
+    public func updateTouchBarLayout(_ mutate: (inout TouchBarLayoutConfig) -> Void) {
+        var next = preferences.touchBarLayout
+        mutate(&next)
+        preferences.touchBarLayout = next
+    }
+
+    public func resetTouchBarLayout() {
+        preferences.touchBarLayout = .defaultLayout
     }
 
     public func resetPreferencesToDefault() {

@@ -229,6 +229,9 @@ enum JustRemoteEntryPoint {
     }
 
     private static func runHeadless(options: LaunchOptions) -> Never {
+        // Defer SIGINT/SIGTERM handling strictly to this graceful shutdown path so `ProcessFailSafe`
+        // never races on a background queue with `await engine.stop()`.
+        ProcessFailSafe.deferSignalsToCaller()
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
 
@@ -239,9 +242,12 @@ enum JustRemoteEntryPoint {
 
         let handleShutdown: () -> Void = {
             Task { @MainActor in
+                guard !state.isShuttingDown else { return }
+                state.isShuttingDown = true
                 if let engine = state.engine {
                     await engine.stop()
                 }
+                ProcessFailSafe.restoreAll()
                 fflush(stdout)
                 fflush(stderr)
                 Darwin.exit(0)
@@ -318,6 +324,7 @@ private struct MenuBarSnapshotHostView: View {
 @MainActor
 private final class HeadlessHolder {
     var engine: RemoteEngine?
+    var isShuttingDown: Bool = false
 }
 
 // MARK: - Native AppKit NSStatusItem + NSPopover Controller
@@ -499,7 +506,6 @@ final class JustRemoteStatusBarController: NSObject, NSApplicationDelegate, NSPo
             return
         }
 
-        engine.refreshPermissions()
         if let hostingView = hostingController?.view {
             hostingView.layoutSubtreeIfNeeded()
             let size = hostingView.fittingSize
@@ -514,6 +520,7 @@ final class JustRemoteStatusBarController: NSObject, NSApplicationDelegate, NSPo
 
     func popoverWillShow(_ notification: Notification) {
         engine.refreshPermissions()
+        engine.refreshMicDriverStatus()
         Task { @MainActor in
             await engine.refreshNetwork()
             await engine.refreshTargets()

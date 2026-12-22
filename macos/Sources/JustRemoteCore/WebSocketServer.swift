@@ -350,16 +350,12 @@ public struct HTTPRequestHead: Sendable {
 }
 
 public enum BinaryFramePriority: Sendable {
-    /// Dynamic JPEG / dirty-rect frame — dropped immediately if connection is busy.
-    case dynamic
     /// Inter-frame H.264/HEVC access unit — buffers up to 1 pending slot so transient control/crisp packets never break the DPB P-frame chain.
     case video
     /// Low-latency AAC-LC audio packet — tiny drop-oldest ring (max 3 packets ≈ 64ms) so audio never stalls video or drifts.
     case audio
     /// High-clarity viewport crisp tile — latest-wins queued if connection is currently sending.
     case crisp
-    /// Reliable binary payload (e.g., clipboard image frameType=6) — queued cleanly without colliding with crisp tiles.
-    case reliable
 }
 
 /// Detailed result of enqueuing a binary frame on `WebSocketClientSession`.
@@ -378,14 +374,137 @@ public struct BinarySendOutcome: Sendable, Equatable {
     }
 }
 
-/// Represents a single connected WebSocket client with optional v1.3 `AES-256-GCM` E2EE and strict backpressure.
-public final class WebSocketClientSession: @unchecked Sendable {
+/// Transport-agnostic authenticated client session shared by `WebSocketClientSession` (`"ws"`)
+/// and `QUICClientSession` (`"quic"`), keeping `RemoteEngine` completely free of transport duplication.
+public protocol ClientSession: AnyObject, Sendable {
+    var id: UUID { get }
+    var remoteIP: String { get }
+    var transport: ClientTransport { get }
+    var wireTransport: String { get }
+    var wireProtocol: String { get }
+    var connectedAt: Date { get }
+    var isEncrypted: Bool { get }
+    var hasPendingVideo: Bool { get }
+    var isOutboundQueueSaturated: Bool { get }
+    var overwrittenCrispFrames: UInt64 { get }
+    var lastRTTMs: Double? { get }
+    var lastActivityAt: Date { get }
+    var didCloseCleanly: Bool { get }
+    func recordRTT(ms: Double)
+    func sendText(_ text: String)
+    @discardableResult func sendBinary(_ payload: Data, priority: BinaryFramePriority) -> Bool
+    @discardableResult func sendBinaryWithOutcome(_ payload: Data, priority: BinaryFramePriority) -> BinarySendOutcome
+    func close(code: UInt16, reason: String)
+    func markClosed(_ cause: StaticString)
+    func sendPing()
+}
+
+public extension ClientSession {
+    var didCloseCleanly: Bool { false }
+}
+
+/// Shared per-session outbound priority queue & liveness state reused by `WebSocketClientSession` and `QUICClientSession`.
+struct SessionQueueCore<Item: Sendable>: Sendable {
+    var closed: Bool = false
+    var closedCleanly: Bool = false
+    var pendingControl: [Item] = []
+    var pendingAudio: [Item] = []
+    var pendingVideo: Item?
+    var pendingCrisp: Item?
+    var overwrittenCrispCount: UInt64 = 0
+    var lastRTTMs: Double?
+    var lastActivityAt: Date = Date()
+
+    mutating func enqueueControl(_ item: Item, maxCount: Int) {
+        if pendingControl.count < maxCount {
+            pendingControl.append(item)
+        }
+    }
+
+    mutating func enqueueVideo(_ item: Item) -> BinarySendOutcome {
+        if pendingVideo == nil {
+            pendingVideo = item
+            return BinarySendOutcome(accepted: true)
+        }
+        return BinarySendOutcome(accepted: false)
+    }
+
+    mutating func enqueueCrisp(_ item: Item) -> BinarySendOutcome {
+        let overwrote = (pendingCrisp != nil)
+        if overwrote {
+            overwrittenCrispCount += 1
+        }
+        pendingCrisp = item
+        return BinarySendOutcome(accepted: true, queuedInPendingCrisp: true, overwrotePendingCrisp: overwrote)
+    }
+
+    mutating func enqueueAudio(_ item: Item, maxCount: Int = 3) {
+        if pendingAudio.count >= maxCount {
+            pendingAudio.removeFirst()
+        }
+        pendingAudio.append(item)
+    }
+
+    mutating func clearQueues() {
+        pendingControl.removeAll()
+        pendingAudio.removeAll()
+        pendingVideo = nil
+        pendingCrisp = nil
+    }
+}
+
+/// Shared `NWListener` startup & runtime-failure transition helper reused by `WebSocketServer` and `QUICServer`.
+func startNWListener(
+    _ listener: NWListener,
+    queue: DispatchQueue,
+    fallbackPort: UInt16,
+    label: String,
+    onReady: @escaping @Sendable (UInt16) -> Void,
+    onRuntimeFailure: @escaping @Sendable (String) -> Void
+) async throws -> UInt16 {
+    try await withCheckedThrowingContinuation { continuation in
+        let resumed = OSAllocatedUnfairLock(initialState: false)
+        let resumeOnce: @Sendable (Result<UInt16, Error>) -> Bool = { result in
+            guard resumed.withLock({ done -> Bool in
+                if done { return false }
+                done = true
+                return true
+            }) else { return false }
+            continuation.resume(with: result)
+            return true
+        }
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let actualPort = listener.port?.rawValue ?? fallbackPort
+                onReady(actualPort)
+                _ = resumeOnce(.success(actualPort))
+            case .failed(let error):
+                listener.cancel()
+                if !resumeOnce(.failure(WebSocketServerError.listenerFailed(error.localizedDescription))) {
+                    onRuntimeFailure(error.localizedDescription)
+                }
+            case .cancelled:
+                if !resumeOnce(.failure(WebSocketServerError.listenerFailed("\(label) cancelled"))) {
+                    onRuntimeFailure("\(label) cancelled")
+                }
+            default:
+                break
+            }
+        }
+        listener.start(queue: queue)
+    }
+}
+
+/// Represents a single connected WebSocket client with v1.3 `AES-256-GCM` E2EE and strict backpressure.
+public final class WebSocketClientSession: ClientSession, @unchecked Sendable {
+    fileprivate static let log = Logger(subsystem: "com.sunwujie.JustRemote", category: "WebSocket")
     public let id: UUID
     public let remoteIP: String
     public let transport: ClientTransport
     public let wireTransport: String
+    public let wireProtocol: String = "ws"
     public let connectedAt: Date
-    public let userAgent: String?
 
     private enum OutboundItem: Sendable {
         case rawFrame(Data)
@@ -400,19 +519,10 @@ public final class WebSocketClientSession: @unchecked Sendable {
     }
 
     private struct SendState {
-        var closed: Bool = false
+        var core = SessionQueueCore<OutboundItem>()
         var isSending: Bool = false
         var e2eeSession: E2EESession?
-        var pendingControl: [OutboundItem] = []
-        var pendingAudio: [OutboundItem] = []
-        var pendingVideo: OutboundItem?
-        var pendingCrisp: OutboundItem?
-        var droppedDynamicCount: UInt64 = 0
-        var overwrittenCrispCount: UInt64 = 0
-        var sentFrameCount: UInt64 = 0
-        var lastRTTMs: Double?
         var lastPingSentAt: Date?
-        var lastActivityAt: Date = Date()
     }
 
     private let connection: NWConnection
@@ -429,7 +539,6 @@ public final class WebSocketClientSession: @unchecked Sendable {
         queue: DispatchQueue,
         remoteIP: String,
         transportHint: String?,
-        userAgent: String?,
         onClosed: @escaping @Sendable (UUID) -> Void
     ) {
         self.id = id
@@ -442,58 +551,27 @@ public final class WebSocketClientSession: @unchecked Sendable {
         self.remoteIP = remoteIP
         let detected = NetworkDiscovery.classifyClientAddress(remoteIP)
         self.transport = detected
-        switch detected {
-        case .tailscale:
-            self.wireTransport = "tailscale"
-        case .lan, .loopback:
-            self.wireTransport = "lan"
-        case .unknown:
-            self.wireTransport = (transportHint?.lowercased() == "tailscale") ? "tailscale" : "lan"
-        }
+        self.wireTransport = NetworkDiscovery.resolveWireTransport(for: detected, hint: transportHint)
         self.connectedAt = Date()
-        self.userAgent = userAgent
         self.onClosed = onClosed
     }
 
-    public var isEncrypted: Bool {
-        stateLock.withLock { $0.e2eeSession != nil }
-    }
-
-    public var isBusy: Bool {
-        stateLock.withLock { $0.isSending }
-    }
-
-    public var isOutboundQueueSaturated: Bool {
-        stateLock.withLock { $0.pendingVideo != nil || $0.pendingControl.count >= 8 }
-    }
-
-    public var droppedDynamicFrames: UInt64 {
-        stateLock.withLock { $0.droppedDynamicCount }
-    }
-
-    public var overwrittenCrispFrames: UInt64 {
-        stateLock.withLock { $0.overwrittenCrispCount }
-    }
-
-    public var sentFrames: UInt64 {
-        stateLock.withLock { $0.sentFrameCount }
-    }
-
-    public var lastRTTMs: Double? {
-        stateLock.withLock { $0.lastRTTMs }
-    }
-
-    public var lastActivityAt: Date {
-        stateLock.withLock { $0.lastActivityAt }
-    }
+    fileprivate var isClosed: Bool { stateLock.withLock { $0.core.closed } }
+    public var isEncrypted: Bool { stateLock.withLock { $0.e2eeSession != nil } }
+    public var didCloseCleanly: Bool { stateLock.withLock { $0.core.closedCleanly } }
+    public var hasPendingVideo: Bool { stateLock.withLock { $0.core.pendingVideo != nil } }
+    public var isOutboundQueueSaturated: Bool { stateLock.withLock { $0.core.pendingVideo != nil || $0.core.pendingControl.count >= 8 } }
+    public var overwrittenCrispFrames: UInt64 { stateLock.withLock { $0.core.overwrittenCrispCount } }
+    public var lastRTTMs: Double? { stateLock.withLock { $0.core.lastRTTMs } }
+    public var lastActivityAt: Date { stateLock.withLock { $0.core.lastActivityAt } }
 
     func recordActivity() {
         let now = Date()
-        stateLock.withLock { $0.lastActivityAt = now }
+        stateLock.withLock { $0.core.lastActivityAt = now }
     }
 
     public func recordRTT(ms: Double) {
-        stateLock.withLock { $0.lastRTTMs = ms }
+        stateLock.withLock { $0.core.lastRTTMs = ms }
     }
 
     /// Activates post-auth `AES-256-GCM` encryption (all subsequent `sendText`/`sendBinary` are sealed in wire order).
@@ -526,62 +604,20 @@ public final class WebSocketClientSession: @unchecked Sendable {
     @discardableResult
     public func sendBinaryWithOutcome(_ payload: Data, priority: BinaryFramePriority) -> BinarySendOutcome {
         let (immediate, outcome): ((OutboundItem, E2EESession?)?, BinarySendOutcome) = stateLock.withLock { state in
-            guard !state.closed else { return (nil, BinarySendOutcome(accepted: false)) }
-            switch priority {
-            case .dynamic:
-                if state.isSending || state.pendingCrisp != nil || !state.pendingControl.isEmpty {
-                    state.droppedDynamicCount += 1
-                    return (nil, BinarySendOutcome(accepted: false))
-                }
+            guard !state.core.closed else { return (nil, BinarySendOutcome(accepted: false)) }
+            let item = OutboundItem.appBinary(payload)
+            if !state.isSending {
                 state.isSending = true
-                state.sentFrameCount += 1
-                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
+                return ((item, state.e2eeSession), BinarySendOutcome(accepted: true))
+            }
+            switch priority {
             case .video:
-                if !state.isSending {
-                    state.isSending = true
-                    state.sentFrameCount += 1
-                    return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
-                }
-                // Keep 1-slot buffer so transient control/pong/audio/crisp writes never break H.264/HEVC P-frame chains!
-                if state.pendingVideo == nil {
-                    state.pendingVideo = .appBinary(payload)
-                    return (nil, BinarySendOutcome(accepted: true))
-                }
-                state.droppedDynamicCount += 1
-                return (nil, BinarySendOutcome(accepted: false))
+                return (nil, state.core.enqueueVideo(item))
             case .audio:
-                if !state.isSending {
-                    state.isSending = true
-                    return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
-                }
-                if state.pendingAudio.count >= 3 {
-                    state.pendingAudio.removeFirst()
-                }
-                state.pendingAudio.append(.appBinary(payload))
+                state.core.enqueueAudio(item)
                 return (nil, BinarySendOutcome(accepted: true))
             case .crisp:
-                if state.isSending {
-                    let overwrote = (state.pendingCrisp != nil)
-                    if overwrote {
-                        state.overwrittenCrispCount += 1
-                    }
-                    // Latest-wins unsealed crisp tile so seq order is ALWAYS strictly monotonic when dequeued!
-                    state.pendingCrisp = .appBinary(payload)
-                    return (nil, BinarySendOutcome(accepted: true, queuedInPendingCrisp: true, overwrotePendingCrisp: overwrote))
-                }
-                state.isSending = true
-                state.sentFrameCount += 1
-                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
-            case .reliable:
-                if state.isSending {
-                    if state.pendingControl.count < 64 {
-                        state.pendingControl.append(.appBinary(payload))
-                        return (nil, BinarySendOutcome(accepted: true))
-                    }
-                    return (nil, BinarySendOutcome(accepted: false))
-                }
-                state.isSending = true
-                return ((.appBinary(payload), state.e2eeSession), BinarySendOutcome(accepted: true))
+                return (nil, state.core.enqueueCrisp(item))
             }
         }
 
@@ -606,7 +642,7 @@ public final class WebSocketClientSession: @unchecked Sendable {
     func handlePong() {
         stateLock.withLock { state in
             if let sent = state.lastPingSentAt {
-                state.lastRTTMs = max(0.1, Date().timeIntervalSince(sent) * 1000.0)
+                state.core.lastRTTMs = max(0.1, Date().timeIntervalSince(sent) * 1000.0)
             }
         }
     }
@@ -621,33 +657,39 @@ public final class WebSocketClientSession: @unchecked Sendable {
         let closeFrame = WebSocketCodec.encode(opcode: .close, payload: payload)
 
         let alreadyClosed: Bool = stateLock.withLock { state in
-            if state.closed { return true }
-            state.closed = true
-            state.pendingControl.removeAll()
-            state.pendingAudio.removeAll()
-            state.pendingVideo = nil
-            state.pendingCrisp = nil
+            if state.core.closed { return true }
+            state.core.closed = true
+            state.core.closedCleanly = (code == 1000 || code == 1001)
+            state.core.clearQueues()
             return false
         }
         if alreadyClosed { return }
+        // Close reasons may come from callers. Log only protocol metadata.
+        Self.log.notice("WebSocket closed code=\(code) encrypted=\(self.isEncrypted) age=\(Int(-self.connectedAt.timeIntervalSinceNow))s")
 
-        connection.send(content: closeFrame, completion: .contentProcessed { [connection] _ in
-            connection.cancel()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let cancelOnce: @Sendable () -> Void = { [connection] in
+            if cancelled.withLock({ let d = $0; $0 = true; return !d }) {
+                connection.cancel()
+            }
+        }
+        connection.send(content: closeFrame, completion: .contentProcessed { _ in
+            cancelOnce()
         })
+        // Fallback deadline so an unresponsive/half-open peer can never stall TCP socket teardown.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250), execute: cancelOnce)
         onClosed(id)
     }
 
-    func markClosed() {
+    public func markClosed(_ cause: StaticString) {
         let shouldNotify: Bool = stateLock.withLock { state in
-            if state.closed { return false }
-            state.closed = true
-            state.pendingControl.removeAll()
-            state.pendingAudio.removeAll()
-            state.pendingVideo = nil
-            state.pendingCrisp = nil
+            if state.core.closed { return false }
+            state.core.closed = true
+            state.core.clearQueues()
             return true
         }
         if shouldNotify {
+            Self.log.notice("Transport ended cause=\(String(describing: cause), privacy: .public) encrypted=\(self.isEncrypted) age=\(Int(-self.connectedAt.timeIntervalSinceNow))s")
             connection.cancel()
             onClosed(id)
         }
@@ -655,11 +697,9 @@ public final class WebSocketClientSession: @unchecked Sendable {
 
     private func enqueueReliable(_ item: OutboundItem) {
         let immediate: (OutboundItem, E2EESession?)? = stateLock.withLock { state in
-            guard !state.closed else { return nil }
+            guard !state.core.closed else { return nil }
             if state.isSending {
-                if state.pendingControl.count < 64 {
-                    state.pendingControl.append(item)
-                }
+                state.core.enqueueControl(item, maxCount: 64)
                 return nil
             }
             state.isSending = true
@@ -731,30 +771,26 @@ public final class WebSocketClientSession: @unchecked Sendable {
 
     private func handleSendCompleted(error: NWError?) {
         if error != nil {
-            markClosed()
+            markClosed("sendError")
             return
         }
         let next: (OutboundItem, E2EESession?)? = stateLock.withLock { state in
-            guard !state.closed else {
+            guard !state.core.closed else {
                 state.isSending = false
                 return nil
             }
-            if !state.pendingControl.isEmpty {
-                let item = state.pendingControl.removeFirst()
-                return (item, state.e2eeSession)
+            if !state.core.pendingControl.isEmpty {
+                return (state.core.pendingControl.removeFirst(), state.e2eeSession)
             }
-            if !state.pendingAudio.isEmpty {
-                let item = state.pendingAudio.removeFirst()
-                return (item, state.e2eeSession)
+            if !state.core.pendingAudio.isEmpty {
+                return (state.core.pendingAudio.removeFirst(), state.e2eeSession)
             }
-            if let video = state.pendingVideo {
-                state.pendingVideo = nil
-                state.sentFrameCount += 1
+            if let video = state.core.pendingVideo {
+                state.core.pendingVideo = nil
                 return (video, state.e2eeSession)
             }
-            if let crisp = state.pendingCrisp {
-                state.pendingCrisp = nil
-                state.sentFrameCount += 1
+            if let crisp = state.core.pendingCrisp {
+                state.core.pendingCrisp = nil
                 return (crisp, state.e2eeSession)
             }
             state.isSending = false
@@ -783,8 +819,6 @@ public final class WebSocketServer: @unchecked Sendable {
         public var idleTimeoutSeconds: TimeInterval
         public var authTimeoutSeconds: TimeInterval
         public var advertiseBonjour: Bool
-        /// Strictly disabled by default so production hosts require v1.3 Curve25519+AES-256-GCM E2EE (never plaintext `?token=`).
-        public var allowLegacyPlaintextAuth: Bool
 
         public init(
             port: UInt16 = 9876,
@@ -793,8 +827,7 @@ public final class WebSocketServer: @unchecked Sendable {
             pingIntervalSeconds: TimeInterval = 8.0,
             idleTimeoutSeconds: TimeInterval = 22.0,
             authTimeoutSeconds: TimeInterval = 5.0,
-            advertiseBonjour: Bool = true,
-            allowLegacyPlaintextAuth: Bool = false
+            advertiseBonjour: Bool = true
         ) {
             self.port = port
             self.hostName = hostName
@@ -803,15 +836,13 @@ public final class WebSocketServer: @unchecked Sendable {
             self.idleTimeoutSeconds = max(0.15, idleTimeoutSeconds)
             self.authTimeoutSeconds = max(0.25, authTimeoutSeconds)
             self.advertiseBonjour = advertiseBonjour
-            self.allowLegacyPlaintextAuth = allowLegacyPlaintextAuth
         }
     }
 
-    public var onInfoRequest: (@Sendable (_ clientIP: String) -> Data)?
-    public var onClientConnected: (@Sendable (WebSocketClientSession) -> Void)?
-    public var onClientDisconnected: (@Sendable (UUID) -> Void)?
-    public var onTextMessage: (@Sendable (WebSocketClientSession, String) -> Void)?
-    public var onBinaryMessage: (@Sendable (WebSocketClientSession, Data) -> Void)?
+    public var quicDiscoveryInfo: (@Sendable () -> (port: UInt16, certSHA256: String)?)?
+    public var onActiveSessionChanged: (@Sendable () -> Void)?
+    public var onTextMessage: (@Sendable (any ClientSession, String) -> Void)?
+    public var onBinaryMessage: (@Sendable (any ClientSession, Data) -> Void)?
     /// Invoked if an already-running `NWListener` fails later (e.g. after macOS sleep/wake or network stack reset).
     public var onListenerFailed: (@Sendable (_ errorDescription: String) -> Void)?
 
@@ -824,7 +855,7 @@ public final class WebSocketServer: @unchecked Sendable {
         var listener: NWListener?
         var boundPort: UInt16 = 0
         var isRunning: Bool = false
-        var sessions: [UUID: WebSocketClientSession] = [:]
+        var session: (any ClientSession)?
         var pingTimer: DispatchSourceTimer?
     }
 
@@ -848,8 +879,12 @@ public final class WebSocketServer: @unchecked Sendable {
         stateLock.withLock { $0.boundPort }
     }
 
-    public var connectedSessions: [WebSocketClientSession] {
-        stateLock.withLock { Array($0.sessions.values) }
+    var activeSession: (any ClientSession)? {
+        stateLock.withLock { $0.session }
+    }
+
+    public var connectedSessions: [any ClientSession] {
+        activeSession.map { [$0] } ?? []
     }
 
     public func updatePort(_ port: UInt16) {
@@ -869,6 +904,7 @@ public final class WebSocketServer: @unchecked Sendable {
         params.serviceClass = .interactiveVideo
         if let tcpOptions = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
             tcpOptions.noDelay = true
+            tcpOptions.disableAckStretching = true
             tcpOptions.enableKeepalive = true
             tcpOptions.keepaliveIdle = 15
         }
@@ -899,107 +935,101 @@ public final class WebSocketServer: @unchecked Sendable {
             self?.handleNewConnection(connection)
         }
 
-        let resolvedPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-
-            listener.stateUpdateHandler = { [weak self] newState in
-                switch newState {
-                case .ready:
-                    let actualPort = listener.port?.rawValue ?? requestedPort
-                    self?.stateLock.withLock { state in
-                        state.listener = listener
-                        state.boundPort = actualPort
-                        state.isRunning = true
-                    }
-                    self?.startPingTimer()
-                    let shouldResume = resumed.withLock { done -> Bool in
-                        if done { return false }
-                        done = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(returning: actualPort)
-                    }
-                case .failed(let error):
-                    listener.cancel()
-                    let shouldResume = resumed.withLock { done -> Bool in
-                        if done { return false }
-                        done = true
-                        return true
-                    }
-                    let wasRunning = self?.stateLock.withLock { state -> Bool in
-                        let prev = state.isRunning
-                        state.isRunning = false
-                        state.listener = nil
-                        return prev
-                    } ?? false
-                    if shouldResume {
-                        continuation.resume(throwing: WebSocketServerError.listenerFailed(error.localizedDescription))
-                    } else if wasRunning {
-                        self?.onListenerFailed?(error.localizedDescription)
-                    }
-                case .cancelled:
-                    let shouldResume = resumed.withLock { done -> Bool in
-                        if done { return false }
-                        done = true
-                        return true
-                    }
-                    if shouldResume {
-                        continuation.resume(throwing: WebSocketServerError.listenerFailed("Listener cancelled"))
-                    }
-                default:
-                    break
+        return try await startNWListener(
+            listener,
+            queue: queue,
+            fallbackPort: requestedPort,
+            label: "Listener",
+            onReady: { [weak self] actualPort in
+                self?.stateLock.withLock { state in
+                    state.listener = listener
+                    state.boundPort = actualPort
+                    state.isRunning = true
+                }
+                self?.startPingTimer()
+            },
+            onRuntimeFailure: { [weak self] reason in
+                let wasRunning = self?.stateLock.withLock { state -> Bool in
+                    guard state.listener === listener else { return false }
+                    let prev = state.isRunning
+                    state.isRunning = false
+                    state.listener = nil
+                    return prev
+                } ?? false
+                if wasRunning {
+                    self?.onListenerFailed?(reason)
                 }
             }
-
-            listener.start(queue: queue)
-        }
-
-        return resolvedPort
+        )
     }
 
     public func stop() {
-        let (listener, sessions, timer) = stateLock.withLock { state -> (NWListener?, [WebSocketClientSession], DispatchSourceTimer?) in
+        let (listener, session, timer) = stateLock.withLock { state -> (NWListener?, (any ClientSession)?, DispatchSourceTimer?) in
             let l = state.listener
-            let s = Array(state.sessions.values)
+            let s = state.session
             let t = state.pingTimer
             state.listener = nil
             state.isRunning = false
             state.boundPort = 0
-            state.sessions.removeAll()
+            state.session = nil
             state.pingTimer = nil
             return (l, s, t)
         }
         timer?.cancel()
         listener?.cancel()
-        for session in sessions {
-            session.close(code: 1001, reason: "Server stopped")
-        }
+        session?.close(code: 1001, reason: "Server stopped")
     }
 
     public func broadcastText(_ text: String) {
-        for session in connectedSessions {
-            session.sendText(text)
-        }
+        activeSession?.sendText(text)
     }
 
     public func broadcastBinary(_ data: Data, priority: BinaryFramePriority) {
-        for session in connectedSessions {
-            session.sendBinary(data, priority: priority)
-        }
+        activeSession?.sendBinary(data, priority: priority)
     }
 
     @discardableResult
     public func disconnectClient(id: UUID, reason: String = "Disconnected by host") -> Bool {
-        let target = stateLock.withLock { $0.sessions[id] }
-        guard let target else { return false }
-        target.close(code: 1000, reason: reason)
+        guard let target = activeSession, target.id == id else { return false }
+        target.close(code: 1008, reason: reason)
         return true
     }
 
     public func disconnectAllClients(reason: String = "Token regenerated") {
-        for session in connectedSessions {
-            session.close(code: 4001, reason: reason)
+        activeSession?.close(code: 4001, reason: reason)
+    }
+
+    // Only a completed handshake can take over. Closing a session calls back
+    // synchronously, so publish its replacement before closing it outside the lock.
+    private func activate(_ session: any ClientSession) {
+        let (accepted, previous) = stateLock.withLock { state -> (Bool, (any ClientSession)?) in
+            guard state.isRunning else { return (false, nil) }
+            let previous = state.session
+            state.session = session
+            return (true, previous)
+        }
+        guard accepted else {
+            session.close(code: 1001, reason: "Server stopped")
+            return
+        }
+        previous?.close(code: 1008, reason: "Replaced by another device")
+        onActiveSessionChanged?()
+    }
+
+    /// Publishes an authenticated non-WebSocket session (e.g. `QUICClientSession`) using the exact same single-session takeover semantics.
+    public func activateExternalSession(_ session: any ClientSession) {
+        activate(session)
+    }
+
+    /// Removes an external session (e.g. `QUICClientSession`) if it is still the active session.
+    public func removeExternalSession(id: UUID) {
+        let removed = stateLock.withLock { state in
+            guard state.session?.id == id else { return false }
+            state.session = nil
+            return true
+        }
+        if removed {
+            onActiveSessionChanged?()
         }
     }
 
@@ -1012,10 +1042,10 @@ public final class WebSocketServer: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let now = Date()
-            for session in self.connectedSessions {
+            if let session = self.activeSession {
                 let silentFor = now.timeIntervalSince(session.lastActivityAt)
                 if silentFor >= idleTimeout {
-                    session.markClosed()
+                    session.markClosed("idleTimeout")
                 } else if silentFor >= pingInterval {
                     session.sendPing()
                 }
@@ -1029,7 +1059,7 @@ public final class WebSocketServer: @unchecked Sendable {
     }
 
     private func handleNewConnection(_ connection: NWConnection) {
-        let remoteIP = Self.extractRemoteIP(from: connection.endpoint)
+        let remoteIP = NetworkDiscovery.extractRemoteIP(from: connection.endpoint)
         connection.start(queue: queue)
         // Guard against half-open / Slowloris HTTP sockets that never finish sending `\r\n\r\n`.
         let headerTimeout = DispatchSource.makeTimerSource(queue: queue)
@@ -1159,7 +1189,7 @@ public final class WebSocketServer: @unchecked Sendable {
         case "/api/ping":
             let cfg = stateLock.withLock { $0.config }
             let tsMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let pingObj: [String: Any] = [
+            var pingObj: [String: Any] = [
                 "ok": true,
                 "app": "JustRemote",
                 "version": cfg.appVersion,
@@ -1168,6 +1198,10 @@ public final class WebSocketServer: @unchecked Sendable {
                 "hostName": cfg.hostName,
                 "ts": tsMs
             ]
+            if let quic = quicDiscoveryInfo?() {
+                pingObj["quicPort"] = Int(quic.port)
+                pingObj["quicCertSHA256"] = quic.certSHA256
+            }
             let body = (try? JSONSerialization.data(withJSONObject: pingObj, options: [.sortedKeys]))
                 ?? Data(#"{"ok":true,"app":"JustRemote","version":"1.0.0","protocolVersion":1,"e2ee":"1.3","ts":\#(tsMs)}"#.utf8)
             sendHTTPResponse(
@@ -1179,52 +1213,12 @@ public final class WebSocketServer: @unchecked Sendable {
             )
 
         case "/api/info":
-            let allowLegacy = stateLock.withLock { $0.config.allowLegacyPlaintextAuth }
-            guard allowLegacy else {
-                sendHTTPResponse(
-                    connection: connection,
-                    status: "403 Forbidden",
-                    contentType: "application/json; charset=utf-8",
-                    extraHeaders: apiCORSHeaders,
-                    body: Data(#"{"error":"e2ee_required","message":"Plaintext token endpoints are disabled; connect via /ws?v=1.3"}"#.utf8)
-                )
-                return
-            }
-            if rateLimiter.isBlocked(ip: remoteIP) {
-                var headers = apiCORSHeaders
-                headers["Retry-After"] = "60"
-                sendHTTPResponse(
-                    connection: connection,
-                    status: "429 Too Many Requests",
-                    contentType: "application/json; charset=utf-8",
-                    extraHeaders: headers,
-                    body: Data(#"{"error":"rate_limited","message":"Too many failed authentication attempts"}"#.utf8)
-                )
-                return
-            }
-            let token = extractToken(from: request)
-            guard authStore.validate(token: token) else {
-                let tripped = rateLimiter.recordFailure(ip: remoteIP)
-                var headers = apiCORSHeaders
-                if tripped { headers["Retry-After"] = "60" }
-                sendHTTPResponse(
-                    connection: connection,
-                    status: tripped ? "429 Too Many Requests" : "401 Unauthorized",
-                    contentType: "application/json; charset=utf-8",
-                    extraHeaders: headers,
-                    body: Data((tripped
-                        ? #"{"error":"rate_limited","message":"Too many failed authentication attempts"}"#
-                        : #"{"error":"unauthorized","message":"Invalid or missing pairing token"}"#).utf8)
-                )
-                return
-            }
-            let payload = onInfoRequest?(remoteIP) ?? Data(#"{"ok":true}"#.utf8)
             sendHTTPResponse(
                 connection: connection,
-                status: "200 OK",
+                status: "403 Forbidden",
                 contentType: "application/json; charset=utf-8",
                 extraHeaders: apiCORSHeaders,
-                body: request.method == "HEAD" ? Data() : payload
+                body: Data(#"{"error":"e2ee_required","message":"Plaintext token endpoints are disabled; connect via /ws?v=1.3"}"#.utf8)
             )
 
         case "/ws":
@@ -1238,19 +1232,6 @@ public final class WebSocketServer: @unchecked Sendable {
                 body: Data(#"{"error":"not_found"}"#.utf8)
             )
         }
-    }
-
-    private func extractToken(from request: HTTPRequestHead) -> String? {
-        if let q = request.queryItems["token"], !q.isEmpty {
-            return q
-        }
-        if let custom = request.header("x-justremote-token"), !custom.isEmpty {
-            return custom
-        }
-        if let auth = request.header("authorization"), auth.lowercased().hasPrefix("bearer ") {
-            return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
-        }
-        return nil
     }
 
     private func handleWebSocketUpgrade(
@@ -1270,35 +1251,15 @@ public final class WebSocketServer: @unchecked Sendable {
             return
         }
 
-        let isE2EEv13 = (request.queryItems["v"] == "1.3")
-        if !isE2EEv13 {
-            let allowLegacy = stateLock.withLock { $0.config.allowLegacyPlaintextAuth }
-            guard allowLegacy else {
-                sendHTTPResponse(
-                    connection: connection,
-                    status: "403 Forbidden",
-                    contentType: "application/json; charset=utf-8",
-                    extraHeaders: ["Access-Control-Allow-Origin": "*"],
-                    body: Data(#"{"error":"e2ee_required","message":"Plaintext WebSocket auth is disabled; use /ws?v=1.3"}"#.utf8)
-                )
-                return
-            }
-            let token = extractToken(from: request)
-            guard authStore.validate(token: token) else {
-                let tripped = rateLimiter.recordFailure(ip: remoteIP)
-                sendHTTPResponse(
-                    connection: connection,
-                    status: tripped ? "429 Too Many Requests" : "401 Unauthorized",
-                    contentType: "application/json; charset=utf-8",
-                    extraHeaders: tripped
-                        ? ["Access-Control-Allow-Origin": "*", "Retry-After": "60"]
-                        : ["Access-Control-Allow-Origin": "*"],
-                    body: Data((tripped
-                        ? #"{"error":"rate_limited","message":"Too many failed authentication attempts"}"#
-                        : #"{"error":"unauthorized","message":"Invalid or missing pairing token"}"#).utf8)
-                )
-                return
-            }
+        guard request.queryItems["v"] == "1.3" else {
+            sendHTTPResponse(
+                connection: connection,
+                status: "403 Forbidden",
+                contentType: "application/json; charset=utf-8",
+                extraHeaders: ["Access-Control-Allow-Origin": "*"],
+                body: Data(#"{"error":"e2ee_required","message":"Plaintext WebSocket auth is disabled; use /ws?v=1.3"}"#.utf8)
+            )
+            return
         }
 
         guard let upgrade = request.header("upgrade"), upgrade.lowercased() == "websocket",
@@ -1323,13 +1284,16 @@ public final class WebSocketServer: @unchecked Sendable {
             connection: connection,
             queue: queue,
             remoteIP: remoteIP,
-            transportHint: request.queryItems["transport"],
-            userAgent: request.header("user-agent")
+            transportHint: request.queryItems["transport"]
         ) { [weak self] closedID in
             guard let self else { return }
-            let removed = self.stateLock.withLock { $0.sessions.removeValue(forKey: closedID) }
-            if removed != nil {
-                self.onClientDisconnected?(closedID)
+            let removed = self.stateLock.withLock { state in
+                guard state.session?.id == closedID else { return false }
+                state.session = nil
+                return true
+            }
+            if removed {
+                self.onActiveSessionChanged?()
             }
         }
 
@@ -1342,57 +1306,31 @@ public final class WebSocketServer: @unchecked Sendable {
                 return
             }
 
-            if isE2EEv13 {
-                let handshake = E2EESession.ServerHandshake()
-                let reader = WebSocketFrameReader(
-                    session: session,
-                    connection: connection,
-                    queue: self.queue,
-                    initialBuffer: trailingData,
-                    pendingHandshake: handshake,
-                    authTimeoutSeconds: authTimeout,
-                    authStore: self.authStore,
-                    rateLimiter: self.rateLimiter,
-                    onAuthenticated: { [weak self] authedSession in
-                        guard let self else { return }
-                        self.stateLock.withLock { $0.sessions[authedSession.id] = authedSession }
-                        self.onClientConnected?(authedSession)
-                    },
-                    onText: { [weak self] text in
-                        self?.onTextMessage?(session, text)
-                    },
-                    onBinary: { [weak self] binary in
-                        self?.onBinaryMessage?(session, binary)
-                    }
-                )
-                if let challengeData = try? JSONEncoder().encode(handshake.challengeMessage),
-                   let challengeText = String(data: challengeData, encoding: .utf8) {
-                    session.sendHandshakeText(challengeText)
+            let handshake = E2EESession.ServerHandshake()
+            let reader = WebSocketFrameReader(
+                session: session,
+                connection: connection,
+                queue: self.queue,
+                initialBuffer: trailingData,
+                pendingHandshake: handshake,
+                authTimeoutSeconds: authTimeout,
+                authStore: self.authStore,
+                rateLimiter: self.rateLimiter,
+                onAuthenticated: { [weak self] authedSession in
+                    self?.activate(authedSession)
+                },
+                onText: { [weak self] text in
+                    self?.onTextMessage?(session, text)
+                },
+                onBinary: { [weak self] binary in
+                    self?.onBinaryMessage?(session, binary)
                 }
-                reader.start()
-            } else {
-                self.stateLock.withLock { $0.sessions[session.id] = session }
-                self.onClientConnected?(session)
-
-                let reader = WebSocketFrameReader(
-                    session: session,
-                    connection: connection,
-                    queue: self.queue,
-                    initialBuffer: trailingData,
-                    pendingHandshake: nil,
-                    authTimeoutSeconds: authTimeout,
-                    authStore: self.authStore,
-                    rateLimiter: self.rateLimiter,
-                    onAuthenticated: nil,
-                    onText: { [weak self] text in
-                        self?.onTextMessage?(session, text)
-                    },
-                    onBinary: { [weak self] binary in
-                        self?.onBinaryMessage?(session, binary)
-                    }
-                )
-                reader.start()
+            )
+            if let challengeData = try? JSONEncoder().encode(handshake.challengeMessage),
+               let challengeText = String(data: challengeData, encoding: .utf8) {
+                session.sendHandshakeText(challengeText)
             }
+            reader.start()
         })
     }
 
@@ -1419,24 +1357,6 @@ public final class WebSocketServer: @unchecked Sendable {
         connection.send(content: packet, completion: .contentProcessed { _ in
             connection.cancel()
         })
-    }
-
-    private static func extractRemoteIP(from endpoint: NWEndpoint) -> String {
-        switch endpoint {
-        case .hostPort(let host, _):
-            switch host {
-            case .ipv4(let addr):
-                return NetworkDiscovery.normalizeIPAddress("\(addr)")
-            case .ipv6(let addr):
-                return NetworkDiscovery.normalizeIPAddress("\(addr)")
-            case .name(let name, _):
-                return NetworkDiscovery.normalizeIPAddress(name)
-            @unknown default:
-                return "unknown"
-            }
-        default:
-            return "unknown"
-        }
     }
 }
 
@@ -1491,7 +1411,7 @@ private final class WebSocketFrameReader: @unchecked Sendable {
                 self.pendingHandshake = nil
                 self.authTimer?.cancel()
                 self.authTimer = nil
-                self.session.close(code: 4001, reason: "Auth timeout")
+                self.session.close(code: 4008, reason: "Auth timeout")
             }
             self.authTimer = timer
             timer.resume()
@@ -1507,9 +1427,11 @@ private final class WebSocketFrameReader: @unchecked Sendable {
 
     private func receiveNext() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [self] data, _, isComplete, error in
+            // The auth timer may have closed this session while the read was pending.
+            guard !session.isClosed else { return }
             if error != nil {
                 cancelAuthTimer()
-                session.markClosed()
+                session.markClosed("receiveError")
                 return
             }
             if let data, !data.isEmpty {
@@ -1526,7 +1448,7 @@ private final class WebSocketFrameReader: @unchecked Sendable {
             }
             if isComplete {
                 cancelAuthTimer()
-                session.markClosed()
+                session.markClosed("peerClosed")
                 return
             }
             receiveNext()
@@ -1569,7 +1491,7 @@ private final class WebSocketFrameReader: @unchecked Sendable {
                 case .binary(let bin):
                     if pendingHandshake != nil {
                         cancelAuthTimer()
-                        session.close(code: 4001, reason: "Expected authResponse")
+                        session.close(code: 1002, reason: "Expected authResponse")
                         return false
                     }
                     if let e2ee = session.e2eeSession() {
@@ -1586,7 +1508,12 @@ private final class WebSocketFrameReader: @unchecked Sendable {
                                 onBinary(plaintext)
                             }
                         } catch {
-                            session.close(code: 4001, reason: "E2EE decryption or replay check failed")
+                            if case E2EEError.replayDetected = error {
+                                WebSocketClientSession.log.error("Rejected out-of-order or repeated encrypted frame")
+                            } else {
+                                WebSocketClientSession.log.error("Rejected invalid encrypted frame")
+                            }
+                            session.close(code: 1002, reason: "Invalid encrypted frame")
                             return false
                         }
                     } else {
@@ -1623,7 +1550,7 @@ private final class WebSocketFrameReader: @unchecked Sendable {
             }
             session.activateE2EE(e2eeSession)
             onAuthenticated?(session)
-            return true
+            return !session.isClosed
         } catch {
             let tripped = rateLimiter.recordFailure(ip: session.remoteIP)
             session.close(code: tripped ? 4029 : 4001, reason: tripped ? "Rate limited" : "Unauthorized")

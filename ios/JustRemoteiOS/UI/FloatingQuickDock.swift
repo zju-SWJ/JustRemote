@@ -34,16 +34,16 @@ struct UnifiedFloatingPill: View {
     @Binding var isNativeKeyboardActive: Bool
     let canvasTouchSignal: Int
     var keyboardHeight: CGFloat = 0
+    var topSafeArea: CGFloat = 0
     var isVoiceListening: Bool = false
     let onExecuteAction: (CapsuleActionID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
-    private var anchorRaw: String = PillEdgeAnchor.trailing.rawValue
     @AppStorage("com.sunwujie.justremote.ios.unifiedPill.slot.v2")
     private var slotRaw: String = PillSnapSlot.centerTrailing.rawValue
 
     @State private var isExpanded: Bool = false
+    @State private var presentedApps: [SwitchableApp] = []
     @GestureState private var dragOffset: CGSize = .zero
     @State private var isDragging: Bool = false
 
@@ -52,10 +52,7 @@ struct UnifiedFloatingPill: View {
 
     private var snapSlot: PillSnapSlot {
         get { PillSnapSlot(rawValue: slotRaw) ?? .centerTrailing }
-        nonmutating set {
-            slotRaw = newValue.rawValue
-            anchorRaw = newValue.edgeAnchor.rawValue
-        }
+        nonmutating set { slotRaw = newValue.rawValue }
     }
 
     private var anchor: PillEdgeAnchor {
@@ -63,7 +60,7 @@ struct UnifiedFloatingPill: View {
     }
 
     private var hasExpandableItems: Bool {
-        !layout.expandedItems.isEmpty
+        !layout.expandedItems.isEmpty || (client.canSwitchApps && !client.switchableApps.isEmpty)
     }
 
     private var collapsedSlotCount: Int {
@@ -71,14 +68,41 @@ struct UnifiedFloatingPill: View {
     }
 
     private var collapsedVisualLength: CGFloat {
-        let count = collapsedSlotCount
-        let dividerOverhead = CGFloat(max(count - 1, 0)) * 0.5
-        return max(CGFloat(count) * 42 + dividerOverhead, 44)
+        Self.collapsedLength(slotCount: collapsedSlotCount)
     }
 
     private var naturalExpandedLength: CGFloat {
-        let count = layout.expandedItems.count + 1 // user-ordered items + fixed `×` collapse button
-        return CGFloat(count) * 44 + CGFloat(max(count - 1, 0)) * 4 + 12
+        Self.expandedLength(buttonCount: layout.expandedItems.count + 1)
+    }
+
+    static func collapsedLength(slotCount: Int) -> CGFloat {
+        let count = max(slotCount, 1)
+        let dividerOverhead = CGFloat(max(count - 1, 0)) * 0.5
+        return max(CGFloat(count) * 42 + dividerOverhead + 8, 44)
+    }
+
+    static func expandedLength(buttonCount: Int) -> CGFloat {
+        let count = max(buttonCount, 1)
+        return CGFloat(count) * 44 + CGFloat(max(count - 1, 0)) * 4 + 16
+    }
+
+    static func mainLength(
+        naturalLength: CGFloat,
+        expanded: Bool,
+        isVertical: Bool,
+        in containerSize: CGSize
+    ) -> CGFloat {
+        let axisBound = isVertical ? containerSize.height : containerSize.width
+        let safeBound = max(axisBound - 12, 44)
+        if expanded {
+            let minLen = min(isVertical ? 88 : 120, safeBound)
+            let edgeMargin: CGFloat = axisBound > 520 ? 24 : 16
+            let maxLen = min(max(axisBound - edgeMargin, minLen), safeBound)
+            return min(naturalLength, maxLen)
+        } else {
+            let maxLen = min(max(axisBound - 16, 44), safeBound)
+            return min(naturalLength, maxLen)
+        }
     }
 
     var body: some View {
@@ -88,21 +112,21 @@ struct UnifiedFloatingPill: View {
             let pos = snappedCenter(in: usableSize)
 
             ZStack {
+                if isExpanded && client.canSwitchApps && !presentedApps.isEmpty && !isDragging {
+                    appPanel(in: usableSize, beside: pos)
+                }
                 pillOrSliver(containerSize: usableSize)
                     .gesture(pillGesture(containerSize: usableSize))
-                    .position(
-                        x: clampedX(pos.x + dragOffset.width, in: usableSize.width),
-                        y: clampedY(pos.y + dragOffset.height, in: usableSize.height)
-                    )
+                    .position(clampedPosition(
+                        CGPoint(x: pos.x + dragOffset.width, y: pos.y + dragOffset.height),
+                        in: usableSize
+                    ))
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .animation(.snappy(duration: 0.24), value: isExpanded)
             .animation(.snappy(duration: 0.26), value: slotRaw)
             .animation(isDragging ? nil : .snappy(duration: 0.22), value: dragOffset)
             .animation(.snappy(duration: 0.25), value: keyboardHeight)
-            .onAppear {
-                anchorRaw = snapSlot.edgeAnchor.rawValue
-            }
             .onChange(of: geo.size) { _, _ in
                 isDragging = false
             }
@@ -113,10 +137,12 @@ struct UnifiedFloatingPill: View {
                 isExpanded = false
             }
         }
-        .onChange(of: layout.expandedItems.isEmpty) { _, isEmpty in
-            if isEmpty && isExpanded {
-                isExpanded = false
-            }
+        // Snapshot once per opening so a change of focus cannot move a button under a finger.
+        .onChange(of: isExpanded && client.canSwitchApps && !client.switchableApps.isEmpty) { _, showing in
+            presentedApps = showing ? client.switchableApps : []
+        }
+        .onChange(of: hasExpandableItems) { _, available in
+            if !available { isExpanded = false }
         }
         .onChange(of: canvasTouchSignal) { _, _ in
             if isExpanded && !isDragging {
@@ -125,147 +151,183 @@ struct UnifiedFloatingPill: View {
         }
     }
 
+    // An independent panel keeps the capsule and its drag targets in place.
+    private func appPanel(in size: CGSize, beside center: CGPoint) -> some View {
+        let top = anchor == .top
+        let apps = presentedApps
+        let columns = min(apps.count, top || size.width > size.height ? 3 : 2)
+        let rows = min(3, (apps.count + columns - 1) / columns)
+        let width = CGFloat(columns) * 66 + 14
+        let height = min(CGFloat(rows) * 64 + 12, size.height - (top ? 68 : 12))
+        let x = top ? center.x : center.x + (anchor == .leading ? 1 : -1) * (32 + width / 2)
+        let y = top ? 62 + height / 2 : min(max(center.y, height / 2 + 6), size.height - height / 2 - 6)
+
+        return ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(64), spacing: 2), count: columns), spacing: 4) {
+                ForEach(apps) { app in
+                    Button {
+                        HapticFeedback.selection()
+                        client.sendAction(.activateApp, params: ["id": String(app.id)])
+                        isExpanded = false
+                    } label: {
+                        VStack(spacing: 2) {
+                            if let icon = client.appIcons[app.id] {
+                                Image(uiImage: icon).resizable().frame(width: 40, height: 40)
+                            } else {
+                                Image(systemName: "app.fill").font(.title).frame(width: 40, height: 40)
+                            }
+                            Text(verbatim: app.name).font(.caption2).lineLimit(1)
+                        }
+                        .frame(width: 64, height: 60)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text(verbatim: app.name))
+                }
+            }
+            .padding(8)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: width, height: height)
+        .background {
+            Color.clear.adaptiveGlass(in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+                .opacity(1 - layout.backgroundTransparency)
+        }
+        .position(x: x, y: y)
+    }
+
     // MARK: - Collapsed High-Frequency Layer vs Expanded Mid-Frequency Layer
 
     @ViewBuilder
     private func pillOrSliver(containerSize: CGSize) -> some View {
-        AdaptiveGlassContainer(spacing: 6) {
-            if isExpanded {
-                expandedPill(containerSize: containerSize)
-                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
-            } else {
-                tuckedEdgeSliver(containerSize: containerSize)
-                    .transition(.opacity.combined(with: .scale(scale: 0.82)))
-            }
+        if isExpanded {
+            expandedPill(containerSize: containerSize)
+                .transition(.opacity.combined(with: .scale(scale: 0.88)))
+        } else {
+            tuckedEdgeSliver(containerSize: containerSize)
+                .transition(.opacity.combined(with: .scale(scale: 0.82)))
         }
     }
 
-    private func collapsedLength(for containerSize: CGSize) -> CGFloat {
-        let isVertical = (anchor != .top)
-        let maxLen = isVertical
-            ? max(containerSize.height - 16, 44)
-            : max(containerSize.width - 16, 44)
-        return min(collapsedVisualLength, maxLen)
+    private func pillMainLength(expanded: Bool, isVertical: Bool, in containerSize: CGSize) -> CGFloat {
+        Self.mainLength(
+            naturalLength: expanded ? naturalExpandedLength : collapsedVisualLength,
+            expanded: expanded,
+            isVertical: isVertical,
+            in: containerSize
+        )
     }
 
-    /// Sleek `38pt`-thick Liquid Glass edge capsule rendering `collapsedItems` (0–4 user-ordered items) + fixed expand anchor.
-    /// Applies `.adaptiveGlass` directly on the stack container so icons render INSIDE the iOS 26/27 Liquid Glass content layer with full crisp contrast.
+    private func pillSize(for edge: PillEdgeAnchor, expanded: Bool, in containerSize: CGSize) -> CGSize {
+        let isVertical = (edge != .top)
+        let thickness: CGFloat = expanded ? 48 : 38
+        let mainLen = pillMainLength(expanded: expanded, isVertical: isVertical, in: containerSize)
+        return isVertical ? CGSize(width: thickness, height: mainLen) : CGSize(width: mainLen, height: thickness)
+    }
+
+    @ViewBuilder
+    private func capsuleAxisContainer<Content: View>(
+        isVertical: Bool,
+        spacing: CGFloat,
+        axisPadding: CGFloat,
+        frameSize: CGSize,
+        needsScroll: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let axisLayout = isVertical
+            ? AnyLayout(VStackLayout(spacing: spacing))
+            : AnyLayout(HStackLayout(spacing: spacing))
+        let stack = axisLayout { content() }
+            .padding(isVertical ? .vertical : .horizontal, axisPadding)
+        if needsScroll {
+            ScrollView(isVertical ? .vertical : .horizontal, showsIndicators: false) {
+                stack
+                    .frame(
+                        minWidth: isVertical ? frameSize.width : nil,
+                        minHeight: isVertical ? nil : frameSize.height
+                    )
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(width: frameSize.width, height: frameSize.height)
+            .clipShape(Capsule())
+        } else {
+            stack.frame(width: frameSize.width, height: frameSize.height)
+        }
+    }
+
+    /// Keep the controls outside the glass so transparency affects only the background.
     private func tuckedEdgeSliver(containerSize: CGSize) -> some View {
         let isVertical = (anchor != .top)
-        let finalLen = collapsedLength(for: containerSize)
+        let frameSize = pillSize(for: anchor, expanded: false, in: containerSize)
+        let finalLen = isVertical ? frameSize.height : frameSize.width
         let needsScroll = collapsedVisualLength > finalLen + 0.5
-        let chevronName: String = {
-            switch anchor {
-            case .trailing: return "chevron.left"
-            case .leading: return "chevron.right"
-            case .top: return "chevron.down"
-            }
-        }()
-
-        let expandButton = Button {
-            HapticFeedback.light()
-            isExpanded = true
-        } label: {
-            Image(systemName: chevronName)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.75))
-                .frame(width: isVertical ? 38 : 42, height: isVertical ? 42 : 38)
-                .contentShape(Rectangle())
+        let chevronName: String = switch anchor {
+        case .trailing: "chevron.left"
+        case .leading: "chevron.right"
+        case .top: "chevron.down"
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L10n.tr("展开控制条", "Show Controls", language: lang))
 
-        return Group {
-            if isVertical {
-                let content = VStack(spacing: 0) {
-                    ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
-                        capsuleActionButton(action, compact: true, isVertical: true)
-                        if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.16))
-                                .frame(width: 18, height: 0.5)
-                        }
-                    }
-                    if hasExpandableItems {
-                        expandButton
-                    }
-                }
-                if needsScroll {
-                    ScrollView(.vertical, showsIndicators: false) { content }
-                        .frame(width: 38, height: finalLen)
-                } else {
-                    content.frame(width: 38, height: finalLen)
-                }
-            } else {
-                let content = HStack(spacing: 0) {
-                    ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
-                        capsuleActionButton(action, compact: true, isVertical: false)
-                        if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.16))
-                                .frame(width: 0.5, height: 18)
-                        }
-                    }
-                    if hasExpandableItems {
-                        expandButton
-                    }
-                }
-                if needsScroll {
-                    ScrollView(.horizontal, showsIndicators: false) { content }
-                        .frame(width: finalLen, height: 38)
-                } else {
-                    content.frame(width: finalLen, height: 38)
+        return capsuleAxisContainer(
+            isVertical: isVertical,
+            spacing: 0,
+            axisPadding: 4,
+            frameSize: frameSize,
+            needsScroll: needsScroll
+        ) {
+            ForEach(Array(layout.collapsedItems.enumerated()), id: \.element.id) { idx, action in
+                capsuleActionButton(action, compact: true, isVertical: isVertical)
+                if idx < layout.collapsedItems.count - 1 || hasExpandableItems {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.16))
+                        .frame(width: isVertical ? 18 : 0.5, height: isVertical ? 0.5 : 18)
                 }
             }
+            if hasExpandableItems {
+                Button {
+                    HapticFeedback.light()
+                    isExpanded = true
+                } label: {
+                    Image(systemName: chevronName)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.75))
+                        .frame(width: isVertical ? 38 : 42, height: isVertical ? 42 : 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("展开边缘胶囊", "Expand Edge Capsule", language: lang))
+            }
         }
-        .adaptiveGlass(in: Capsule(), interactive: true)
-        .modifier(LegacyEdgeTabChrome(isDark: colorScheme == .dark))
-    }
-
-    private func expandedLength(for containerSize: CGSize) -> CGFloat {
-        let isHorizontal = (anchor == .top)
-        let maxLen = isHorizontal
-            ? max(min(containerSize.width * 0.78, containerSize.width - 20), 120)
-            : max(min(containerSize.height * 0.78, containerSize.height - 20), 88)
-        return min(naturalExpandedLength, maxLen)
+        .contentShape(Capsule())
+        .background {
+            Color.clear.adaptiveGlass(in: Capsule(), interactive: true)
+                .modifier(LegacyEdgeTabChrome(isDark: colorScheme == .dark))
+                .opacity(1 - layout.backgroundTransparency)
+        }
     }
 
     /// Snug `48pt` Liquid Glass capsule rendering `expandedItems` in exact user order + fixed `×` collapse button;
     /// scrolls cleanly only when user pins more items than fit on screen.
     private func expandedPill(containerSize: CGSize) -> some View {
-        let isHorizontal = (anchor == .top)
-        let finalLen = expandedLength(for: containerSize)
+        let isVertical = (anchor != .top)
+        let frameSize = pillSize(for: anchor, expanded: true, in: containerSize)
+        let finalLen = isVertical ? frameSize.height : frameSize.width
         let needsScroll = naturalExpandedLength > finalLen + 0.5
 
-        return Group {
-            if isHorizontal {
-                if needsScroll {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) { expandedButtons }
-                            .padding(.horizontal, 6)
-                    }
-                    .frame(width: finalLen, height: 48)
-                } else {
-                    HStack(spacing: 4) { expandedButtons }
-                        .padding(.horizontal, 6)
-                        .frame(width: finalLen, height: 48)
-                }
-            } else {
-                if needsScroll {
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 4) { expandedButtons }
-                            .padding(.vertical, 6)
-                    }
-                    .frame(width: 48, height: finalLen)
-                } else {
-                    VStack(spacing: 4) { expandedButtons }
-                        .padding(.vertical, 6)
-                        .frame(width: 48, height: finalLen)
-                }
-            }
+        return capsuleAxisContainer(
+            isVertical: isVertical,
+            spacing: 4,
+            axisPadding: 8,
+            frameSize: frameSize,
+            needsScroll: needsScroll
+        ) {
+            expandedButtons
         }
-        .adaptiveGlass(in: Capsule(), interactive: true)
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 14, y: 4)
+        .contentShape(Capsule())
+        .background {
+            Color.clear.adaptiveGlass(in: Capsule(), interactive: true)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.16), radius: 14, y: 4)
+                .opacity(1 - layout.backgroundTransparency)
+        }
     }
 
     @ViewBuilder
@@ -286,10 +348,65 @@ struct UnifiedFloatingPill: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(L10n.tr("收起控制条", "Hide Controls", language: lang))
+        .accessibilityLabel(L10n.tr("收起边缘胶囊", "Collapse Edge Capsule", language: lang))
     }
 
     // MARK: - Dynamic Capsule Action Button Rendering
+
+    enum ConnectionHealth: Equatable {
+        case good
+        case fair
+        case poor
+        case unknown
+
+        var color: Color {
+            switch self {
+            case .good: return .green
+            case .fair: return .orange
+            case .poor: return .red
+            case .unknown: return .secondary
+            }
+        }
+    }
+
+    static func connectionHealth(
+        isConnected: Bool,
+        rttMs: Int?,
+        isLowQualityLink: Bool = false
+    ) -> ConnectionHealth {
+        guard isConnected else { return .poor }
+        guard let rtt = rttMs else { return .unknown }
+        if rtt <= 60 { return isLowQualityLink ? .fair : .good }
+        if rtt <= 180 { return .fair }
+        return .poor
+    }
+
+    static func isLowQualityLink(
+        stats: StatsMessage?,
+        videoDimensions: CGSize,
+        hasActiveCrispTile: Bool = false
+    ) -> Bool {
+        guard let stats else { return false }
+        if let kbps = stats.bitrateKbps,
+           let fps = stats.fps,
+           fps >= 10,
+           videoDimensions.width > 0,
+           videoDimensions.height > 0 {
+            let minBps = JustRemoteProtocol.minLegibleBitrateBps(
+                width: Int(videoDimensions.width),
+                height: Int(videoDimensions.height)
+            )
+            if kbps * 1_000 < minBps {
+                return true
+            }
+        }
+        if !hasActiveCrispTile,
+           let codec = stats.codec,
+           codec == "videotoolbox-h264" || codec == "dirty-rect-jpeg" {
+            return true
+        }
+        return false
+    }
 
     @ViewBuilder
     private func capsuleActionButton(_ action: CapsuleActionID, compact: Bool, isVertical: Bool) -> some View {
@@ -297,95 +414,100 @@ struct UnifiedFloatingPill: View {
         let hitH: CGFloat = compact ? (isVertical ? 42 : 38) : 44
         let title = action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
 
-        Button {
-            trigger(action, fromExpanded: !compact)
-        } label: {
-            actionIconContent(for: action, compact: compact)
-                .frame(width: hitW, height: hitH)
-                .contentShape(Rectangle())
+        if case .shortcut(let shortcutID) = action,
+           let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID),
+           item.isHoldableModifierShortcut,
+           case .shortcut(let key, let code, _) = item.kind {
+            HoldableCapsuleShortcutButton(
+                client: client,
+                title: title,
+                key: key,
+                code: code
+            ) { isHeld in
+                shortcutKeycapBadge(for: shortcutID, compact: compact, isActive: isHeld)
+                    .frame(width: hitW, height: hitH)
+                    .contentShape(Rectangle())
+            }
+        } else {
+            Button {
+                trigger(action, fromExpanded: !compact)
+            } label: {
+                actionIconContent(for: action, compact: compact)
+                    .frame(width: hitW, height: hitH)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(accessibilityValue(for: action))
+            .accessibilityAddTraits(isActionActive(action) ? .isSelected : [])
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
+    }
+
+    private func accessibilityValue(for action: CapsuleActionID) -> String {
+        CapsuleActionPresentation.accessibilityValue(for: action, client: client, language: lang)
+    }
+
+    private func isActionActive(_ action: CapsuleActionID) -> Bool {
+        CapsuleActionPresentation.isActive(
+            action,
+            client: client,
+            hostStore: hostStore,
+            isVoiceListening: isVoiceListening,
+            isNativeKeyboardActive: isNativeKeyboardActive
+        )
+    }
+
+    private func iconStyle(for action: CapsuleActionID, isActive: Bool) -> (color: Color, pulse: Bool) {
+        CapsuleActionPresentation.style(for: action, isActive: isActive, defaultColor: .primary)
     }
 
     @ViewBuilder
     private func actionIconContent(for action: CapsuleActionID, compact: Bool) -> some View {
-        let iconSize: CGFloat = compact ? 15.5 : 17.5
-
         switch action {
-        case .voice:
-            Image(systemName: action.systemImage(isActive: isVoiceListening))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(isVoiceListening ? Color.red : Color.primary)
-                .symbolEffect(.pulse, isActive: isVoiceListening)
-
-        case .keyboard:
-            Image(systemName: action.systemImage(isActive: isNativeKeyboardActive))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(isNativeKeyboardActive ? Color.accentColor : Color.primary)
-
-        case .audio:
-            Image(systemName: action.systemImage(isActive: !client.isAudioMuted))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(!client.isAudioMuted ? Color.accentColor : Color.primary)
-
-        case .disconnect:
-            Image(systemName: action.systemImage())
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(Color.red.opacity(0.9))
-
-        case .lockInput:
-            Image(systemName: action.systemImage(isActive: client.isObserveOnly))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(client.isObserveOnly ? Color.orange : Color.primary)
-
-        case .privacy:
-            Image(systemName: action.systemImage(isActive: client.privacyModeEnabled))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(client.privacyModeEnabled ? Color.orange : Color.primary)
-
-        case .pip:
-            Image(systemName: action.systemImage(isActive: client.isPiPActive))
-                .font(.system(size: iconSize, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(client.isPiPActive ? Color.accentColor : Color.primary)
+        case .connectionStatus:
+            let dotColor = CapsuleActionPresentation.connectionStatusColor(client: client)
+            StatusPulseDot(color: dotColor, outerSize: 15, innerSize: 9, frameSize: 16)
 
         case .shortcut(let shortcutID):
-            Text(verbatim: CapsuleShortcutFormatter.badge(for: shortcutID, in: hostStore.preferences))
-                .font(.system(size: compact ? 10.5 : 12, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-                .padding(.horizontal, 3)
+            shortcutKeycapBadge(for: shortcutID, compact: compact, isActive: false)
 
         default:
-            Image(systemName: action.systemImage())
-                .font(.system(size: iconSize, weight: .semibold))
+            let active = isActionActive(action)
+            let style = iconStyle(for: action, isActive: active)
+            Image(systemName: action.systemImage(isActive: active))
+                .font(.system(size: compact ? 15.5 : 17.5, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.primary)
+                .foregroundStyle(style.color)
+                .symbolEffect(.pulse, isActive: style.pulse)
         }
+    }
+
+    private func shortcutKeycapBadge(for shortcutID: String, compact: Bool, isActive: Bool) -> some View {
+        let cap = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return Text(verbatim: CapsuleShortcutFormatter.badge(for: shortcutID, in: hostStore.preferences))
+            .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold, design: .rounded))
+            .foregroundStyle(isActive ? Color.white : Color.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+            .padding(.horizontal, compact ? 4 : 5)
+            .frame(minWidth: compact ? 24 : 28, maxWidth: compact ? 30 : 36, minHeight: compact ? 22 : 26, maxHeight: compact ? 22 : 26)
+            .background {
+                cap.fill(isActive ? Color.accentColor : Color.primary.opacity(0.08))
+                    .overlay {
+                        if !isActive {
+                            cap.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                        }
+                    }
+            }
     }
 
     private func trigger(_ action: CapsuleActionID, fromExpanded: Bool) {
         onExecuteAction(action)
         guard fromExpanded else { return }
-        let shouldCollapseImmediately: Bool = {
-            switch action {
-            case .settings, .disconnect, .sendFile, .pip:
-                return true
-            case .audio, .lockInput, .privacy:
-                return false
-            default:
-                return hostStore.preferences.quickDockAutoCollapse
-            }
-        }()
-        if shouldCollapseImmediately {
+        switch action {
+        case .audio, .phoneMic, .lockInput, .touchMode, .windowFocusMode:
+            break
+        default:
             isExpanded = false
         }
     }
@@ -458,34 +580,22 @@ struct UnifiedFloatingPill: View {
 
     private func center(for slot: PillSnapSlot, in size: CGSize) -> CGPoint {
         let pad = Self.edgeInset
-        let cornerPad = Self.cornerInset
-        let halfThickness: CGFloat = isExpanded ? 24 : 19
-        let isSlotVertical = (slot.edgeAnchor != .top)
-        let mainLen: CGFloat = {
-            if isExpanded {
-                let maxLen = isSlotVertical
-                    ? max(min(size.height * 0.78, size.height - 20), 88)
-                    : max(min(size.width * 0.78, size.width - 20), 120)
-                return min(naturalExpandedLength, maxLen)
-            } else {
-                let maxLen = isSlotVertical
-                    ? max(size.height - 16, 44)
-                    : max(size.width - 16, 44)
-                return min(collapsedVisualLength, maxLen)
-            }
-        }()
-        let halfMain = mainLen * 0.5
-        let topY = min(cornerPad + halfMain, size.height * 0.5)
+        let topPad = max(Self.edgeInset, topSafeArea)
+        let cornerPad = max(Self.cornerInset, topSafeArea)
+        let frame = pillSize(for: slot.edgeAnchor, expanded: isExpanded, in: size)
+        let halfW = frame.width * 0.5
+        let halfH = frame.height * 0.5
+        let topY = min(cornerPad + halfH, size.height * 0.5)
         let midY = size.height * 0.5
-        let bottomY = max(size.height - cornerPad - halfMain, size.height * 0.5)
-        let leadingX = min(pad + halfThickness, size.width * 0.5)
-        let trailingX = max(size.width - pad - halfThickness, size.width * 0.5)
+        let bottomY = max(size.height - Self.cornerInset - halfH, size.height * 0.5)
+        let leadingX = min(pad + halfW, size.width * 0.5)
+        let trailingX = max(size.width - pad - halfW, size.width * 0.5)
 
         switch slot {
         case .topLeading:     return CGPoint(x: leadingX, y: topY)
         case .centerLeading:  return CGPoint(x: leadingX, y: midY)
         case .bottomLeading:  return CGPoint(x: leadingX, y: bottomY)
-        case .topCenter:      return CGPoint(x: size.width * 0.5, y: min(pad + halfThickness, size.height * 0.5))
+        case .topCenter:      return CGPoint(x: size.width * 0.5, y: min(topPad + halfH, size.height * 0.5))
         case .topTrailing:    return CGPoint(x: trailingX, y: topY)
         case .centerTrailing: return CGPoint(x: trailingX, y: midY)
         case .bottomTrailing: return CGPoint(x: trailingX, y: bottomY)
@@ -493,53 +603,110 @@ struct UnifiedFloatingPill: View {
     }
 
     private func nearestSlot(to point: CGPoint, in size: CGSize) -> PillSnapSlot {
-        var bestSlot = snapSlot
-        var bestDistSq = CGFloat.greatestFiniteMagnitude
-        for candidate in PillSnapSlot.allCases {
-            let c = center(for: candidate, in: size)
-            let dx = point.x - c.x
-            let dy = point.y - c.y
-            let distSq = dx * dx + dy * dy
-            if distSq < bestDistSq {
-                bestDistSq = distSq
-                bestSlot = candidate
-            }
-        }
-        return bestSlot
+        PillSnapSlot.allCases.min { a, b in
+            let ca = center(for: a, in: size)
+            let cb = center(for: b, in: size)
+            return hypot(point.x - ca.x, point.y - ca.y) < hypot(point.x - cb.x, point.y - cb.y)
+        } ?? snapSlot
     }
 
     private func snappedCenter(in size: CGSize) -> CGPoint {
         center(for: snapSlot, in: size)
     }
 
-    private func clampedX(_ x: CGFloat, in width: CGFloat) -> CGFloat {
+    private func clampedPosition(_ point: CGPoint, in size: CGSize) -> CGPoint {
         let pad = Self.edgeInset
-        let maxExpandedW = max(min(width * 0.78, width - 20), 120)
-        let maxCollapsedW = max(width - 16, 44)
-        let desiredHalfW: CGFloat = isExpanded
-            ? (anchor == .top ? min(naturalExpandedLength, maxExpandedW) * 0.5 : 24)
-            : (anchor == .top ? min(collapsedVisualLength, maxCollapsedW) * 0.5 : 19)
-        let minX = min(pad + desiredHalfW, width * 0.5)
-        let maxX = max(width - pad - desiredHalfW, width * 0.5)
-        return min(max(x, minX), maxX)
-    }
-
-    private func clampedY(_ y: CGFloat, in height: CGFloat) -> CGFloat {
-        let pad = Self.edgeInset
-        let maxExpandedH = max(min(height * 0.78, height - 20), 88)
-        let maxCollapsedH = max(height - 16, 44)
-        let desiredHalfH: CGFloat = isExpanded
-            ? (anchor == .top ? 24 : min(naturalExpandedLength, maxExpandedH) * 0.5)
-            : (anchor == .top ? 19 : min(collapsedVisualLength, maxCollapsedH) * 0.5)
-        let minY = min(pad + desiredHalfH, height * 0.5)
-        let maxY = max(height - pad - desiredHalfH, height * 0.5)
-        return min(max(y, minY), maxY)
+        let topPad = max(Self.edgeInset, topSafeArea)
+        let frame = pillSize(for: anchor, expanded: isExpanded, in: size)
+        let halfW = frame.width * 0.5
+        let halfH = frame.height * 0.5
+        let clampedX = min(max(point.x, min(pad + halfW, size.width * 0.5)), max(size.width - pad - halfW, size.width * 0.5))
+        let clampedY = min(max(point.y, min(topPad + halfH, size.height * 0.5)), max(size.height - pad - halfH, size.height * 0.5))
+        return CGPoint(x: clampedX, y: clampedY)
     }
 }
 
-// MARK: - Apple-Native Edge Capsule Customizer (`边缘胶囊`, strictly aligned with Settings → Control Center)
+// MARK: - Shared Action Presentation Semantics (Reused 100% by Edge Capsule & Half-Fold Touch Bar)
+
+enum CapsuleActionPresentation {
+    @MainActor
+    static func isActive(
+        _ action: CapsuleActionID,
+        client: RemoteClient,
+        hostStore: HostStore,
+        isVoiceListening: Bool,
+        isNativeKeyboardActive: Bool
+    ) -> Bool {
+        switch action {
+        case .voice: return isVoiceListening
+        case .phoneMic: return client.isPhoneMicEnabled
+        case .keyboard: return isNativeKeyboardActive
+        case .audio: return !client.isAudioMuted
+        case .lockInput: return client.isObserveOnly
+        case .touchMode: return hostStore.preferences.touchInputMode == .direct
+        case .windowFocusMode: return client.viewDisplayMode == .windowFocus
+        default: return false
+        }
+    }
+
+    static func style(
+        for action: CapsuleActionID,
+        isActive: Bool,
+        defaultColor: Color = .primary
+    ) -> (color: Color, pulse: Bool) {
+        switch action {
+        case .voice, .phoneMic:
+            return (isActive ? .red : defaultColor, isActive)
+        case .keyboard, .audio, .touchMode, .windowFocusMode:
+            return (isActive ? .accentColor : defaultColor, false)
+        case .lockInput:
+            return (isActive ? .orange : defaultColor, false)
+        case .disconnect:
+            return (Color.red.opacity(0.9), false)
+        default:
+            return (defaultColor, false)
+        }
+    }
+
+    @MainActor
+    static func accessibilityValue(
+        for action: CapsuleActionID,
+        client: RemoteClient,
+        language: AppLanguage
+    ) -> String {
+        guard action == .connectionStatus else { return "" }
+        if !client.connectionState.isConnected {
+            return client.connectionState.statusLabel
+        }
+        if let rtt = client.rttMs {
+            return "\(rtt) ms"
+        }
+        return L10n.tr("已连接", "Connected", language: language)
+    }
+
+    @MainActor
+    static func connectionStatusColor(client: RemoteClient) -> Color {
+        let degraded = UnifiedFloatingPill.isLowQualityLink(
+            stats: client.stats,
+            videoDimensions: client.videoDimensions,
+            hasActiveCrispTile: client.latestCrispTile != nil
+        )
+        return UnifiedFloatingPill.connectionHealth(
+            isConnected: client.connectionState.isConnected,
+            rttMs: client.rttMs,
+            isLowQualityLink: degraded
+        ).color
+    }
+}
+
+// MARK: - Apple-Native Edge Capsule & Touch Bar Customizer (100% Shared Control Center List)
 
 struct CustomizeCapsuleView: View {
+    enum Target: Equatable {
+        case edgeCapsule
+        case touchBar
+    }
+
     private enum LayerTab: Int, CaseIterable, Identifiable {
         case collapsed
         case expanded
@@ -547,48 +714,97 @@ struct CustomizeCapsuleView: View {
     }
 
     @ObservedObject var hostStore: HostStore
+    var target: Target = .edgeCapsule
     @State private var selectedTab: LayerTab = .collapsed
     @State private var editMode: EditMode = .active
     @State private var showingAddShortcut = false
 
     private var lang: AppLanguage { hostStore.preferences.language }
     private var layout: CapsuleLayoutConfig { hostStore.preferences.capsuleLayout }
+    private var touchBarLayout: TouchBarLayoutConfig { hostStore.preferences.touchBarLayout }
 
     private var activeItems: [CapsuleActionID] {
-        selectedTab == .collapsed ? layout.collapsedItems : layout.expandedItems
+        switch target {
+        case .edgeCapsule:
+            return selectedTab == .collapsed ? layout.collapsedItems : layout.expandedItems
+        case .touchBar:
+            return touchBarLayout.items
+        }
+    }
+
+    static func addableItems(for layout: CapsuleLayoutConfig, shortcuts: [QuickDockItem]) -> [CapsuleActionID] {
+        layout.hiddenItems(allShortcuts: shortcuts)
     }
 
     private var addableItems: [CapsuleActionID] {
-        let allItems = CapsuleActionID.allBuiltIns + hostStore.preferences.allCapsuleShortcuts.map { .shortcut($0.id) }
-        let currentSet = Set(activeItems)
-        return allItems.filter { !currentSet.contains($0) }
+        switch target {
+        case .edgeCapsule:
+            return Self.addableItems(for: layout, shortcuts: hostStore.preferences.allCapsuleShortcuts)
+        case .touchBar:
+            return touchBarLayout.hiddenItems(allShortcuts: hostStore.preferences.allCapsuleShortcuts)
+        }
     }
 
-    private var canAddToSelectedTab: Bool {
-        selectedTab == .expanded || layout.canAddToCollapsed
+    private var canAddToCurrentTarget: Bool {
+        switch target {
+        case .edgeCapsule:
+            return selectedTab == .expanded || layout.canAddToCollapsed
+        case .touchBar:
+            return true
+        }
+    }
+
+    private var isDefaultLayout: Bool {
+        switch target {
+        case .edgeCapsule:
+            return layout == .defaultLayout
+        case .touchBar:
+            return touchBarLayout == .defaultLayout
+        }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
-                Text(L10n.tr("收起时", "Collapsed", language: lang)).tag(LayerTab.collapsed)
-                Text(L10n.tr("展开时", "Expanded", language: lang)).tag(LayerTab.expanded)
+            if target == .edgeCapsule {
+                Picker(L10n.tr("胶囊层级", "Capsule Layer", language: lang), selection: $selectedTab) {
+                    Text(L10n.tr("常驻", "Pinned", language: lang)).tag(LayerTab.collapsed)
+                    Text(L10n.tr("展开", "Expanded", language: lang)).tag(LayerTab.expanded)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .background(Color(.systemGroupedBackground))
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-            .background(Color(.systemGroupedBackground))
 
             List {
+                if target == .edgeCapsule {
+                    Section {
+                        SettingsSliderRow(
+                            title: L10n.tr("背景透明度", "Background Transparency", language: lang),
+                            valueText: "\(Int((layout.backgroundTransparency * 100).rounded()))%",
+                            value: $hostStore.preferences.capsuleLayout.backgroundTransparency,
+                            range: 0...1,
+                            step: 0.05
+                        )
+                    }
+                }
                 includedSection
-                availableSection
+                if !addableItems.isEmpty {
+                    availableSection
+                }
 
-                if layout != .defaultLayout {
+                if !isDefaultLayout {
                     Section {
                         Button(role: .destructive) {
                             HapticFeedback.selection()
-                            hostStore.resetCapsuleLayout()
+                            switch target {
+                            case .edgeCapsule:
+                                hostStore.resetCapsuleLayout()
+                            case .touchBar:
+                                hostStore.resetTouchBarLayout()
+                            }
                         } label: {
                             Text(L10n.tr("恢复默认", "Reset to Default", language: lang))
                         }
@@ -596,7 +812,7 @@ struct CustomizeCapsuleView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .id(selectedTab)
+            .id(target == .edgeCapsule ? selectedTab.rawValue : -1)
             .environment(\.editMode, $editMode)
         }
         .background(Color(.systemGroupedBackground))
@@ -606,7 +822,7 @@ struct CustomizeCapsuleView: View {
         .onChange(of: selectedTab) { _, _ in
             editMode = .active
         }
-        .navigationTitle(L10n.tr("边缘胶囊", "Edge Capsule", language: lang))
+        .navigationTitle(target == .touchBar ? "Touch Bar" : L10n.tr("边缘胶囊", "Edge Capsule", language: lang))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -621,11 +837,18 @@ struct CustomizeCapsuleView: View {
         .sheet(isPresented: $showingAddShortcut) {
             AddCustomShortcutSheet(language: lang) { newItem in
                 hostStore.addCustomQuickItem(newItem)
-                hostStore.updateCapsuleLayout { cfg in
-                    if selectedTab == .collapsed && cfg.canAddToCollapsed {
-                        _ = cfg.moveToCollapsed(.shortcut(newItem.id))
-                    } else {
-                        cfg.moveToExpanded(.shortcut(newItem.id))
+                switch target {
+                case .edgeCapsule:
+                    hostStore.updateCapsuleLayout { cfg in
+                        if selectedTab == .collapsed && cfg.canAddToCollapsed {
+                            _ = cfg.moveToCollapsed(.shortcut(newItem.id))
+                        } else {
+                            cfg.moveToExpanded(.shortcut(newItem.id))
+                        }
+                    }
+                case .touchBar:
+                    hostStore.updateTouchBarLayout { cfg in
+                        cfg.add(.shortcut(newItem.id))
                     }
                 }
             }
@@ -638,7 +861,7 @@ struct CustomizeCapsuleView: View {
         Section {
             if activeItems.isEmpty {
                 Text(
-                    selectedTab == .collapsed
+                    target == .edgeCapsule && selectedTab == .collapsed
                         ? L10n.tr("仅保留展开按钮", "Expand button only", language: lang)
                         : L10n.tr("暂无按钮", "No buttons", language: lang)
                 )
@@ -653,25 +876,41 @@ struct CustomizeCapsuleView: View {
                     .deleteDisabled(!action.isHideable)
                 }
                 .onMove { source, destination in
-                    hostStore.updateCapsuleLayout { cfg in
-                        if selectedTab == .collapsed {
-                            cfg.reorderCollapsed(fromOffsets: source, toOffset: destination)
-                        } else {
-                            cfg.reorderExpanded(fromOffsets: source, toOffset: destination)
+                    switch target {
+                    case .edgeCapsule:
+                        hostStore.updateCapsuleLayout { cfg in
+                            if selectedTab == .collapsed {
+                                cfg.reorderCollapsed(fromOffsets: source, toOffset: destination)
+                            } else {
+                                cfg.reorderExpanded(fromOffsets: source, toOffset: destination)
+                            }
+                        }
+                    case .touchBar:
+                        hostStore.updateTouchBarLayout { cfg in
+                            cfg.reorder(fromOffsets: source, toOffset: destination)
                         }
                     }
                 }
                 .onDelete { offsets in
                     let items = offsets.map { activeItems[$0] }
-                    hostStore.updateCapsuleLayout { cfg in
-                        for item in items {
-                            _ = cfg.hide(item)
+                    switch target {
+                    case .edgeCapsule:
+                        hostStore.updateCapsuleLayout { cfg in
+                            for item in items {
+                                _ = cfg.hide(item)
+                            }
+                        }
+                    case .touchBar:
+                        hostStore.updateTouchBarLayout { cfg in
+                            for item in items {
+                                _ = cfg.remove(item)
+                            }
                         }
                     }
                 }
             }
         } header: {
-            if selectedTab == .collapsed {
+            if target == .edgeCapsule && selectedTab == .collapsed {
                 Text(verbatim: L10n.tr(
                     "已添加（\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount)）",
                     "Included (\(layout.collapsedItems.count)/\(CapsuleLayoutConfig.maxCollapsedCount))",
@@ -684,11 +923,8 @@ struct CustomizeCapsuleView: View {
     }
 
     private var availableSection: some View {
-        Section(L10n.tr("可添加", "More Controls", language: lang)) {
+        Section(L10n.tr("可添加", "Available", language: lang)) {
             ForEach(addableItems) { action in
-                let inOtherLayer = selectedTab == .collapsed
-                    ? layout.expandedItems.contains(action)
-                    : layout.collapsedItems.contains(action)
                 let customShortcutID: String? = {
                     if case .shortcut(let id) = action,
                        hostStore.preferences.customQuickItems.contains(where: { $0.id == id }) {
@@ -699,42 +935,39 @@ struct CustomizeCapsuleView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        guard canAddToSelectedTab else { return }
+                        guard canAddToCurrentTarget else { return }
                         HapticFeedback.selection()
-                        hostStore.updateCapsuleLayout { cfg in
-                            if selectedTab == .collapsed {
-                                _ = cfg.moveToCollapsed(action)
-                            } else {
-                                cfg.moveToExpanded(action)
+                        switch target {
+                        case .edgeCapsule:
+                            hostStore.updateCapsuleLayout { cfg in
+                                if selectedTab == .collapsed {
+                                    _ = cfg.moveToCollapsed(action)
+                                } else {
+                                    cfg.moveToExpanded(action)
+                                }
+                            }
+                        case .touchBar:
+                            hostStore.updateTouchBarLayout { cfg in
+                                cfg.add(action)
                             }
                         }
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "plus.circle.fill")
                                 .font(.title3)
-                                .foregroundStyle(canAddToSelectedTab ? Color.green : Color.secondary.opacity(0.35))
+                                .foregroundStyle(canAddToCurrentTarget ? Color.green : Color.secondary.opacity(0.35))
 
                             rowIcon(for: action)
 
                             Text(verbatim: displayTitle(for: action))
-                                .foregroundStyle(canAddToSelectedTab ? Color.primary : Color.secondary)
+                                .foregroundStyle(canAddToCurrentTarget ? Color.primary : Color.secondary)
 
                             Spacer(minLength: 8)
-
-                            if inOtherLayer {
-                                Text(
-                                    selectedTab == .collapsed
-                                        ? L10n.tr("展开中", "Expanded", language: lang)
-                                        : L10n.tr("收起中", "Collapsed", language: lang)
-                                )
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                            }
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!canAddToSelectedTab)
+                    .disabled(!canAddToCurrentTarget)
 
                     if let customShortcutID {
                         Button(role: .destructive) {
@@ -744,7 +977,7 @@ struct CustomizeCapsuleView: View {
                             Image(systemName: "trash")
                                 .font(.subheadline)
                                 .foregroundStyle(.red.opacity(0.85))
-                                .frame(width: 28, height: 28)
+                                .frame(width: 36, height: 36)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -762,6 +995,11 @@ struct CustomizeCapsuleView: View {
                 .font(.subheadline.weight(.semibold).monospaced())
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 26, alignment: .center)
+        } else if action == .connectionStatus {
+            Image(systemName: action.systemImage(isActive: false))
+                .font(.system(size: 11))
+                .foregroundStyle(.green)
+                .frame(width: 24, alignment: .center)
         } else {
             Image(systemName: action.systemImage(isActive: false))
                 .font(.body)
@@ -775,27 +1013,94 @@ struct CustomizeCapsuleView: View {
     }
 }
 
-private enum CapsuleShortcutFormatter {
+struct HoldableCapsuleShortcutButton<Label: View>: View {
+    let title: String
+    let isEnabled: Bool
+    let onKeyDown: () -> Void
+    let onKeyUp: () -> Void
+    let onTapFallback: () -> Void
+    @ViewBuilder let label: (Bool) -> Label
+
+    init(
+        title: String,
+        isEnabled: Bool,
+        onKeyDown: @escaping () -> Void,
+        onKeyUp: @escaping () -> Void,
+        onTapFallback: @escaping () -> Void,
+        @ViewBuilder label: @escaping (Bool) -> Label
+    ) {
+        self.title = title
+        self.isEnabled = isEnabled
+        self.onKeyDown = onKeyDown
+        self.onKeyUp = onKeyUp
+        self.onTapFallback = onTapFallback
+        self.label = label
+    }
+
+    @MainActor
+    init(
+        client: RemoteClient,
+        title: String,
+        key: String,
+        code: String,
+        @ViewBuilder label: @escaping (Bool) -> Label
+    ) {
+        self.init(
+            title: title,
+            isEnabled: client.connectionState.isConnected && !client.isObserveOnly,
+            onKeyDown: {
+                HapticFeedback.light()
+                client.sendKeyDown(key: key, code: code, modifiers: [])
+            },
+            onKeyUp: {
+                client.sendKeyUp(key: key, code: code, modifiers: [])
+            },
+            onTapFallback: {
+                HapticFeedback.light()
+                client.sendKeyCombo(key: key, code: code, modifiers: [])
+            },
+            label: label
+        )
+    }
+
+    var body: some View {
+        HoldablePressControl(
+            isEnabled: isEnabled,
+            maxDragDistance: 10,
+            useSimultaneousGesture: true,
+            onPressDown: onKeyDown,
+            onPressUp: { _ in onKeyUp() }
+        ) { isHeld in
+            label(isHeld)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(title)
+        .accessibilityAction {
+            guard isEnabled else { return }
+            onTapFallback()
+        }
+    }
+}
+
+enum CapsuleShortcutFormatter {
+    static func format(modifiers: [String], glyph: String) -> String {
+        var combo = ""
+        if modifiers.contains("ctrl") { combo += "⌃" }
+        if modifiers.contains("opt") { combo += "⌥" }
+        if modifiers.contains("shift") { combo += "⇧" }
+        if modifiers.contains("cmd") { combo += "⌘" }
+        return combo + glyph
+    }
+
     static func badge(for shortcutID: String, in preferences: UserPreferences) -> String {
         guard let item = preferences.resolveCapsuleShortcut(id: shortcutID) else {
             return "⌘"
         }
-        if case .shortcut(let key, _, let modifiers) = item.kind {
-            var combo = ""
-            if modifiers.contains("ctrl") { combo += "⌃" }
-            if modifiers.contains("opt") { combo += "⌥" }
-            if modifiers.contains("shift") { combo += "⇧" }
-            if modifiers.contains("cmd") { combo += "⌘" }
-            let glyph: String = {
-                switch key {
-                case " ": return "␣"
-                case "Tab": return "⇥"
-                case "Escape": return "Esc"
-                case "Enter": return "↵"
-                default: return key.uppercased()
-                }
-            }()
-            let result = combo + glyph
+        switch item.kind {
+        case .shortcut(let key, let code, let modifiers):
+            let glyph = ANSIKeyMap.displayGlyph(key: key, code: code, isChinese: preferences.language.isChinese)
+            let result = format(modifiers: modifiers, glyph: glyph)
             if !result.isEmpty { return result }
         }
         return String(item.localizedTitle(in: preferences.language).prefix(4))
@@ -826,54 +1131,88 @@ private struct AddCustomShortcutSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var label: String = ""
-    @State private var keyChoice: String = "s"
+    @State private var codeChoice: String = "KeyS"
     @State private var useCmd: Bool = true
     @State private var useCtrl: Bool = false
     @State private var useOpt: Bool = false
     @State private var useShift: Bool = false
 
-    private let commonKeys: [(title: String, key: String, code: String)] = [
-        ("Space", " ", "Space"),
-        ("Tab", "Tab", "Tab"),
-        ("Esc", "Escape", "Escape"),
-        ("Enter", "Enter", "Enter"),
-        ("A", "a", "KeyA"), ("C", "c", "KeyC"), ("F", "f", "KeyF"),
-        ("K", "k", "KeyK"), ("L", "l", "KeyL"), ("N", "n", "KeyN"),
-        ("P", "p", "KeyP"), ("Q", "q", "KeyQ"), ("R", "r", "KeyR"),
-        ("S", "s", "KeyS"), ("T", "t", "KeyT"), ("V", "v", "KeyV"),
-        ("W", "w", "KeyW"), ("X", "x", "KeyX"), ("Z", "z", "KeyZ"),
-    ]
+    private struct KeySpec {
+        let title: String
+        let badge: String
+        let code: String
+        let isStandaloneModifier: Bool
 
-    private var selectedSpec: (title: String, key: String, code: String) {
-        commonKeys.first(where: { $0.key == keyChoice }) ?? commonKeys[0]
+        var key: String {
+            ANSIKeyMap.keyForCode(code) ?? code
+        }
+    }
+
+    private var commonKeys: [KeySpec] {
+        let isChinese = language.isChinese
+        let standalone: [(String, String)] = [
+            ("Fn", "Fn"),
+            (isChinese ? "左 ⌃" : "Left ⌃", "ControlLeft"),
+            (isChinese ? "左 ⌥" : "Left ⌥", "AltLeft"),
+            (isChinese ? "右 ⌥" : "Right ⌥", "AltRight"),
+            (isChinese ? "左 ⌘" : "Left ⌘", "MetaLeft"),
+            (isChinese ? "右 ⌘" : "Right ⌘", "MetaRight"),
+            (isChinese ? "左 ⇧" : "Left ⇧", "ShiftLeft"),
+            (isChinese ? "右 ⇧" : "Right ⇧", "ShiftRight"),
+        ]
+        let standard: [(String, String)] = [
+            ("Space", "Space"), ("Tab", "Tab"), ("Esc", "Escape"), ("Enter", "Enter"),
+            ("A", "KeyA"), ("C", "KeyC"), ("F", "KeyF"), ("K", "KeyK"), ("L", "KeyL"),
+            ("N", "KeyN"), ("P", "KeyP"), ("Q", "KeyQ"), ("R", "KeyR"), ("S", "KeyS"),
+            ("T", "KeyT"), ("V", "KeyV"), ("W", "KeyW"), ("X", "KeyX"), ("Z", "KeyZ"),
+        ]
+        return standalone.map { title, code in
+            let key = ANSIKeyMap.keyForCode(code) ?? code
+            return KeySpec(
+                title: title,
+                badge: ANSIKeyMap.displayGlyph(key: key, code: code, isChinese: isChinese),
+                code: code,
+                isStandaloneModifier: true
+            )
+        } + standard.map { title, code in
+            KeySpec(title: title, badge: title, code: code, isStandaloneModifier: false)
+        }
+    }
+
+    private var selectedSpec: KeySpec {
+        commonKeys.first(where: { $0.code == codeChoice }) ?? commonKeys[0]
     }
 
     private var previewSymbol: String {
-        var s = ""
-        if useCtrl { s += "⌃" }
-        if useOpt { s += "⌥" }
-        if useShift { s += "⇧" }
-        if useCmd { s += "⌘" }
-        s += selectedSpec.title
-        return s
+        guard !selectedSpec.isStandaloneModifier else {
+            return selectedSpec.badge
+        }
+        var mods: [String] = []
+        if useCtrl { mods.append("ctrl") }
+        if useOpt { mods.append("opt") }
+        if useShift { mods.append("shift") }
+        if useCmd { mods.append("cmd") }
+        return CapsuleShortcutFormatter.format(modifiers: mods, glyph: selectedSpec.badge)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section(L10n.tr("按键与修饰键", "Key & Modifiers", language: language)) {
-                    TextField(L10n.tr("名称", "Name", language: language), text: $label)
+                    TextField(L10n.tr("名称（可选）", "Name (Optional)", language: language), text: $label)
 
-                    Picker(L10n.tr("按键", "Key", language: language), selection: $keyChoice) {
-                        ForEach(commonKeys, id: \.key) { item in
-                            Text(verbatim: item.title).tag(item.key)
+                    Picker(L10n.tr("按键", "Key", language: language), selection: $codeChoice) {
+                        ForEach(commonKeys, id: \.code) { item in
+                            Text(verbatim: item.title).tag(item.code)
                         }
                     }
 
-                    Toggle("Command (⌘)", isOn: $useCmd)
-                    Toggle("Control (⌃)", isOn: $useCtrl)
-                    Toggle("Option (⌥)", isOn: $useOpt)
-                    Toggle("Shift (⇧)", isOn: $useShift)
+                    if !selectedSpec.isStandaloneModifier {
+                        Toggle("Command (⌘)", isOn: $useCmd)
+                        Toggle("Control (⌃)", isOn: $useCtrl)
+                        Toggle("Option (⌥)", isOn: $useOpt)
+                        Toggle("Shift (⇧)", isOn: $useShift)
+                    }
                 }
 
                 Section {
@@ -882,37 +1221,29 @@ private struct AddCustomShortcutSheet: View {
             }
             .navigationTitle(L10n.tr("新增组合键", "New Shortcut", language: language))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                    }
-                    .accessibilityLabel(L10n.tr("取消", "Cancel", language: language))
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        var mods: [String] = []
+            .sheetCancelConfirmToolbar(
+                language: language,
+                confirmLabel: L10n.tr("添加", "Add", language: language),
+                onCancel: { dismiss() },
+                onConfirm: {
+                    var mods: [String] = []
+                    if !selectedSpec.isStandaloneModifier {
                         if useCmd { mods.append("cmd") }
                         if useCtrl { mods.append("ctrl") }
                         if useOpt { mods.append("opt") }
                         if useShift { mods.append("shift") }
-                        let cleanName = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let item = QuickDockItem.customShortcut(
-                            title: cleanName.isEmpty ? previewSymbol : "\(cleanName) (\(previewSymbol))",
-                            key: selectedSpec.key,
-                            code: selectedSpec.code,
-                            modifiers: mods
-                        )
-                        onAdd(item)
-                        dismiss()
-                    } label: {
-                        Image(systemName: "checkmark")
                     }
-                    .accessibilityLabel(L10n.tr("添加", "Add", language: language))
+                    let cleanName = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let item = QuickDockItem.customShortcut(
+                        title: cleanName.isEmpty ? previewSymbol : "\(cleanName) (\(previewSymbol))",
+                        key: selectedSpec.key,
+                        code: selectedSpec.code,
+                        modifiers: mods
+                    )
+                    onAdd(item)
+                    dismiss()
                 }
-            }
+            )
         }
     }
 }

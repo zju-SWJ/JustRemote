@@ -24,6 +24,7 @@ public enum HostNotice: String, CaseIterable, Sendable {
     case invalidMessage = "无法解析控制消息"
     case keyboardPermission = "需要开启辅助功能权限以注入键盘和文本"
     case passwordPermission = "需要开启辅助功能权限以直接输入密码"
+    case appSwitchFailed = "无法切换到该应用"
     case targetNotFound = "目标不存在或已关闭"
     case wakeFailed = "唤醒请求失败"
     case accessibilityPermission = "请在系统设置中开启辅助功能权限"
@@ -34,6 +35,8 @@ public enum HostNotice: String, CaseIterable, Sendable {
     case waitingForPermission = "等待屏幕录制权限以获取显示器列表"
     case switchFailed = "无法切换目标"
     case streamInterrupted = "捕获流中断且无法恢复"
+    case micDriverNotInstalled = "请先在 Mac 菜单栏轻远控中安装虚拟麦克风"
+    case micStartFailed = "无法启动虚拟麦克风，请重试"
 
     public var english: String {
         switch self {
@@ -58,6 +61,7 @@ public enum HostNotice: String, CaseIterable, Sendable {
         case .invalidMessage: return "Your Mac couldn’t read the control message."
         case .keyboardPermission: return "Allow Accessibility access on your Mac to send keystrokes and text."
         case .passwordPermission: return "Allow Accessibility access on your Mac to type passwords."
+        case .appSwitchFailed: return "Couldn’t switch to this app."
         case .targetNotFound: return "The selected display or window is no longer available."
         case .wakeFailed: return "Couldn’t wake the display."
         case .accessibilityPermission: return "Allow Accessibility access in System Settings on your Mac."
@@ -68,6 +72,8 @@ public enum HostNotice: String, CaseIterable, Sendable {
         case .waitingForPermission: return "Allow Screen Recording to see the list of displays."
         case .switchFailed: return "Couldn’t switch the display or window"
         case .streamInterrupted: return "Couldn’t resume screen capture"
+        case .micDriverNotInstalled: return "Install the Virtual Microphone from the JustRemote menu bar on your Mac first."
+        case .micStartFailed: return "Couldn’t start the virtual microphone. Try again."
         }
     }
 

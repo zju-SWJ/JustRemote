@@ -94,10 +94,11 @@ struct MenuBarView: View {
             }
         }
         .onAppear {
-            refreshStateOnOpen()
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            refreshStateOnOpen()
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            engine.refreshPermissions()
         }
         .task(id: engine.permissions.allGranted) {
             guard !engine.isMockMode && !engine.permissions.allGranted else { return }
@@ -475,7 +476,7 @@ struct MenuBarView: View {
                 if let encodeMs = engine.lastEncodeMs {
                     let codecLabel = engine.activeStreamEngine.localizedCaseInsensitiveContains("HEVC") ? "HEVC" : "H.264"
                     JustTagPill(
-                        text: String(format: "%@ · %.1fms", codecLabel, encodeMs),
+                        text: String(format: "%@ · %.1f ms", codecLabel, encodeMs),
                         tint: .accentColor
                     )
                 }
@@ -524,10 +525,13 @@ struct MenuBarView: View {
                 }
             }
 
-            if engine.isAudioEnabled || engine.isPrivacyModeEnabled {
+            if engine.isAudioEnabled || engine.isPrivacyModeEnabled || engine.isMicEnabled {
                 HStack(spacing: 6) {
                     if engine.isAudioEnabled {
                         JustTagPill(text: lang.t("音频", "Audio"), tint: .accentColor)
+                    }
+                    if engine.isMicEnabled {
+                        JustTagPill(text: lang.t("手机麦", "Phone Mic"), tint: .accentColor)
                     }
                     if engine.isPrivacyModeEnabled {
                         JustTagPill(text: lang.t("隐私保护中", "Privacy On"), tint: .orange)
@@ -590,19 +594,48 @@ struct MenuBarView: View {
         VStack(alignment: .leading, spacing: 8) {
             JustSwitchRow(
                 title: lang.t("开机启动", "Launch at Login"),
-                isOn: $launchAtLogin
+                isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { updateLaunchAtLogin(enabled: $0) }
+                )
             )
-            .onChange(of: launchAtLogin) { _, newValue in
-                updateLaunchAtLogin(enabled: newValue)
+
+            JustSwitchRow(
+                title: lang.t("断线自动锁屏", "Auto-Lock on Disconnect"),
+                isOn: Binding(
+                    get: { engine.isAutoLockOnDisconnectEnabled },
+                    set: { engine.setAutoLockOnDisconnectEnabled($0) }
+                )
+            )
+
+            JustKeyValueRow(label: lang.t("虚拟麦克风", "Virtual Mic"), labelColor: .primary, alignment: .center) {
+                HStack(spacing: 8) {
+                    Text(verbatim: engine.isMicDriverInstalled ? lang.t("已安装", "Installed") : lang.t("未安装", "Not Installed"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button(engine.isMicDriverInstalled ? lang.t("卸载", "Uninstall") : lang.t("安装", "Install")) {
+                        Task {
+                            if engine.isMicDriverInstalled {
+                                await engine.uninstallVirtualMicDriver()
+                            } else {
+                                await engine.installVirtualMicDriver()
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(engine.isUpdatingMicDriver)
+                }
             }
 
-            HStack(alignment: .center, spacing: 8) {
-                Text(verbatim: lang.t("语言", "Language"))
-                    .font(.caption)
-                    .foregroundStyle(.primary)
+            if let micErr = engine.micDriverActionError {
+                Text(verbatim: micErr)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
 
-                Spacer()
-
+            JustKeyValueRow(label: lang.t("语言", "Language"), labelColor: .primary, alignment: .center) {
                 Menu {
                     ForEach(AppLanguage.allCases) { option in
                         Button {
@@ -641,10 +674,7 @@ struct MenuBarView: View {
     private var footerSection: some View {
         HStack(spacing: 4) {
             JustMenuFooterButton(title: lang.t("退出轻远控", "Quit JustRemote")) {
-                Task { @MainActor in
-                    await engine.stop()
-                    NSApplication.shared.terminate(nil)
-                }
+                NSApplication.shared.terminate(nil)
             }
 
             Spacer(minLength: 4)
@@ -667,12 +697,11 @@ struct MenuBarView: View {
 
     // MARK: - Actions
 
-    private func refreshStateOnOpen() {
-        engine.refreshPermissions()
-        launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        Task {
-            await engine.refreshNetwork()
-            await engine.refreshTargets()
+    private func flashFeedback(_ set: @escaping @MainActor (Bool) -> Void, duration: Duration) {
+        withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) { set(true) }
+        Task { @MainActor in
+            try? await Task.sleep(for: duration)
+            withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) { set(false) }
         }
     }
 
@@ -681,38 +710,23 @@ struct MenuBarView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(url.absoluteString, forType: .string)
-
-        withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
-            copiedFeedback = true
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
-            withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
-                copiedFeedback = false
-            }
-        }
+        flashFeedback({ copiedFeedback = $0 }, duration: .seconds(1.8))
     }
 
     private func showTokenRegeneratedFeedback() {
-        withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
-            tokenRegeneratedFeedback = true
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.6))
-            withAnimation(JustDesignTokens.quick(reduceMotion: reduceMotion)) {
-                tokenRegeneratedFeedback = false
-            }
-        }
+        flashFeedback({ tokenRegeneratedFeedback = $0 }, duration: .seconds(1.6))
     }
 
     private func updateLaunchAtLogin(enabled: Bool) {
         loginItemError = nil
+        launchAtLogin = enabled
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            launchAtLogin = (SMAppService.mainApp.status == .enabled)
         } catch {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
             loginItemError = lang.t(

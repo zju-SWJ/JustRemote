@@ -8,18 +8,20 @@ import os
 public enum HardwareVideoCodec: String, Sendable, Equatable {
     case h264
     case hevc
+    case hevc422
+    case hevc444
 
     public var cmCodecType: CMVideoCodecType {
         switch self {
         case .h264: return kCMVideoCodecType_H264
-        case .hevc: return kCMVideoCodecType_HEVC
+        case .hevc, .hevc422, .hevc444: return kCMVideoCodecType_HEVC
         }
     }
 
     public var binaryEncoding: BinaryFrameEncoding {
         switch self {
         case .h264: return .h264
-        case .hevc: return .hevc
+        case .hevc, .hevc422, .hevc444: return .hevc
         }
     }
 
@@ -27,6 +29,29 @@ public enum HardwareVideoCodec: String, Sendable, Equatable {
         switch self {
         case .h264: return "videotoolbox-h264"
         case .hevc: return "videotoolbox-hevc"
+        case .hevc422: return "videotoolbox-hevc-422"
+        case .hevc444: return "videotoolbox-hevc-444"
+        }
+    }
+
+    public var isHEVCFamily: Bool {
+        self != .h264
+    }
+
+    public var pixelFormat: OSType {
+        switch self {
+        case .hevc444: return kCVPixelFormatType_444YpCbCr8BiPlanarFullRange
+        case .hevc422: return kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        case .hevc, .h264: return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        }
+    }
+
+    public var vtProfileLevel: CFString {
+        switch self {
+        case .h264: return kVTProfileLevel_H264_High_AutoLevel
+        case .hevc: return kVTProfileLevel_HEVC_Main_AutoLevel
+        case .hevc422: return kVTProfileLevel_HEVC_Main42210_AutoLevel
+        case .hevc444: return "HEVC_Main444_AutoLevel" as CFString
         }
     }
 }
@@ -39,7 +64,6 @@ public struct EncodedVideoUnit: Sendable {
     public let isHardwareAccelerated: Bool
     public let width: Int
     public let height: Int
-    public let codecString: String
     public let encodeMs: Double
 
     public init(
@@ -49,7 +73,6 @@ public struct EncodedVideoUnit: Sendable {
         isHardwareAccelerated: Bool,
         width: Int,
         height: Int,
-        codecString: String,
         encodeMs: Double
     ) {
         self.annexBData = annexBData
@@ -58,7 +81,6 @@ public struct EncodedVideoUnit: Sendable {
         self.isHardwareAccelerated = isHardwareAccelerated
         self.width = width
         self.height = height
-        self.codecString = codecString
         self.encodeMs = encodeMs
     }
 }
@@ -103,17 +125,92 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.sunwujie.justremote.vt-encoder", qos: .userInteractive)
     private var session: VTCompressionSession?
-    private var activeGeometry: SessionGeometry?
+    private var requestedGeometry: SessionGeometry?
     private var activeRate: RateConfig?
     private var activeCodec: HardwareVideoCodec = .h264
     private var isHardwareSession: Bool = true
     private var sessionCreateCount: Int = 0
     private var transferSession: VTPixelTransferSession?
     private var scalePool: CVPixelBufferPool?
-    private var scalePoolSize: (Int, Int) = (0, 0)
-    private var firstFrameHostTime: CFAbsoluteTime?
+    private var scalePoolKey: (Int, Int, OSType) = (0, 0, 0)
+    private var lastFrameHostTime: CFAbsoluteTime?
     private var lastPTSMs: Int64 = 0
     private var pendingForceKeyframe: Bool = true
+
+    /// Minimum legible desktop bitrate scaled by encoded pixel area (`0.80 bps/px`, clamped to `[400 kbps, 2.5 Mbps]`):
+    /// e.g. `800×600` -> `400 kbps`, `1440×1012` -> `~1.17 Mbps`, `1920×1350` -> `~2.07 Mbps`.
+    public static func minLegibleBitrateBps(width: Int, height: Int) -> Int {
+        let pixels = max(1, width * height)
+        return min(2_500_000, max(400_000, Int((Double(pixels) * 0.80).rounded())))
+    }
+
+    /// VideoToolbox `DataRateLimits` byte budget per second guaranteeing >= `0.30 B/px` IDR burst headroom
+    /// (typical crisp desktop keyframe compressed size) so low-bitrate sessions never trip encoder rejection.
+    public static func dataRateLimitBytesPerSecond(forBitrateBps bitrateBps: Int, width: Int, height: Int) -> Int {
+        let effectiveBitrate = max(minLegibleBitrateBps(width: width, height: height), bitrateBps)
+        let idrBurstBytes = Int(ceil(Double(max(1, width * height)) * 0.30))
+        return max(idrBurstBytes, Int(ceil(Double(effectiveBitrate) / 8.0 * 2.5)))
+    }
+
+    /// Dynamically probed once per process via `VTSessionCopySupportedPropertyDictionary` + HW verification.
+    public static let supportsHardwareHEVC444: Bool = probeHardwareHEVCProfile(.hevc444)
+    public static let supportsHardwareHEVC42210: Bool = probeHardwareHEVCProfile(.hevc422)
+
+    private static func probeHardwareHEVCProfile(_ codec: HardwareVideoCodec) -> Bool {
+        let srcAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: codec.pixelFormat,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
+        ]
+        var created: VTCompressionSession?
+        let st = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: 64,
+            height: 64,
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: srcAttrs as CFDictionary,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &created
+        )
+        guard st == noErr, let created else { return false }
+        defer { VTCompressionSessionInvalidate(created) }
+
+        var supportedDict: CFDictionary?
+        if VTSessionCopySupportedPropertyDictionary(created, supportedPropertyDictionaryOut: &supportedDict) == noErr,
+           let dict = supportedDict as? [String: Any],
+           let profileSpec = dict[kVTCompressionPropertyKey_ProfileLevel as String] as? [String: Any],
+           let supportedProfiles = profileSpec[kVTPropertySupportedValueListKey as String] as? [String],
+           !supportedProfiles.contains(codec.vtProfileLevel as String) {
+            return false
+        }
+
+        guard VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: codec.vtProfileLevel) == noErr,
+              VTCompressionSessionPrepareToEncodeFrames(created) == noErr else {
+            return false
+        }
+        return queryUsingHardwareEncoder(created)
+    }
+
+    private static func queryUsingHardwareEncoder(_ session: VTCompressionSession) -> Bool {
+        var rawHWValue: UnsafeMutableRawPointer?
+        let hwStatus = withUnsafeMutablePointer(to: &rawHWValue) { ptr in
+            VTSessionCopyProperty(
+                session,
+                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                allocator: kCFAllocatorDefault,
+                valueOut: ptr
+            )
+        }
+        guard hwStatus == noErr, let rawHWValue else { return false }
+        let cfVal = Unmanaged<CFTypeRef>.fromOpaque(rawHWValue).takeRetainedValue()
+        return (cfVal as? Bool) ?? false
+    }
 
     public init() {}
 
@@ -146,7 +243,8 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
         maxLongEdge: Int = 2400,
         bitrateBps: Int = 16_000_000,
         quality: Double = 0.85,
-        forceKeyframe: Bool = false
+        forceKeyframe: Bool = false,
+        paced: Bool = false
     ) -> EncodedVideoUnit? {
         queue.sync {
             let srcW = CVPixelBufferGetWidth(pixelBuffer)
@@ -155,30 +253,42 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
 
             let (dstW, dstH) = Self.alignedTargetSize(srcW: srcW, srcH: srcH, maxLongEdge: maxLongEdge)
             let clampedQ = min(max(quality, 0.35), 0.98)
+            let safeBitrateBps = max(Self.minLegibleBitrateBps(width: dstW, height: dstH), bitrateBps)
             let desiredGeometry = SessionGeometry(codec: preferredCodec, width: dstW, height: dstH)
-            let desiredRate = RateConfig(bitrateBps: bitrateBps, quality: clampedQ)
+            let desiredRate = RateConfig(bitrateBps: safeBitrateBps, quality: clampedQ)
 
-            if activeGeometry != desiredGeometry || session == nil {
-                if !configureSessionLocked(geometry: desiredGeometry, rate: desiredRate) {
-                    // Automatic graceful fallback from HEVC -> H.264 if HEVC session fails to initialize.
-                    if preferredCodec == .hevc {
-                        let fallbackGeometry = SessionGeometry(codec: .h264, width: dstW, height: dstH)
-                        guard configureSessionLocked(geometry: fallbackGeometry, rate: desiredRate) else { return nil }
-                    } else {
-                        return nil
-                    }
+            if requestedGeometry != desiredGeometry || session == nil {
+                var fallbackChain = [preferredCodec]
+                if preferredCodec == .hevc444 || preferredCodec == .hevc422 {
+                    fallbackChain.append(.hevc)
                 }
+                if preferredCodec.isHEVCFamily {
+                    fallbackChain.append(.h264)
+                }
+                let configured = fallbackChain.contains { candidate in
+                    configureSessionLocked(
+                        geometry: SessionGeometry(codec: candidate, width: dstW, height: dstH),
+                        rate: desiredRate
+                    )
+                }
+                guard configured else { return nil }
+                requestedGeometry = desiredGeometry
                 pendingForceKeyframe = true
             } else if activeRate != desiredRate, let liveSession = session {
                 // Live rate/quality update without tearing down VTCompressionSession or forcing an IDR spike!
-                applyRatePropertiesLocked(liveSession, rate: desiredRate)
+                applyRatePropertiesLocked(liveSession, width: dstW, height: dstH, rate: desiredRate)
                 activeRate = desiredRate
             }
 
-            // ALWAYS transfer through GPU VTPixelTransferSession into explicit full-range sRGB 420f
-            // (even at 1:1 resolution, <0.3ms on Apple Silicon!) so VideoToolbox never emits limited-range
-            // 420v or BT.709 1.96-gamma video that looks like a milky white veil vs sRGB PNG crisp tiles!
-            guard let inputBuffer = prepareFullRangeSRGBPixelBufferLocked(pixelBuffer, width: dstW, height: dstH) else {
+            // ALWAYS transfer through GPU VTPixelTransferSession into explicit full-range sRGB
+            // (444f / xf22 / 420f, <0.3ms on Apple Silicon!) so VideoToolbox never emits limited-range
+            // 420v or BT.709 1.96-gamma video that looks like a milky white veil vs sRGB crisp tiles!
+            guard let inputBuffer = prepareFullRangeSRGBPixelBufferLocked(
+                pixelBuffer,
+                width: dstW,
+                height: dstH,
+                pixelFormat: activeCodec.pixelFormat
+            ) else {
                 return nil
             }
 
@@ -194,15 +304,11 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
             }
 
             let now = CFAbsoluteTimeGetCurrent()
-            let origin = firstFrameHostTime ?? now
-            if firstFrameHostTime == nil {
-                firstFrameHostTime = origin
-            }
-            let elapsedMs = max(16, Int64(((now - origin) * 1000.0).rounded()))
-            // Maintain >= 16ms (~60fps) PTS step so LowLatencyRateControl never perceives a bogus >60fps VBV overflow!
-            let ptsMs = (lastPTSMs == 0) ? elapsedMs : max(lastPTSMs + 16, elapsedMs)
-            lastPTSMs = ptsMs
-            let pts = CMTime(value: ptsMs, timescale: 1000)
+            // Clamp post-idle PTS jump to [16, 200]ms so a long static reading pause never bursts VBV budget.
+            let elapsedMs = Int64(((now - (lastFrameHostTime ?? now)) * 1000).rounded())
+            lastFrameHostTime = now
+            lastPTSMs += paced ? 16 : min(200, max(16, elapsedMs))
+            let pts = CMTime(value: lastPTSMs, timescale: 1000)
             let duration = CMTime(value: 16, timescale: 1000)
 
             let ctx = EncodeContext(
@@ -233,7 +339,9 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
                 return nil
             }
 
-            _ = ctx.semaphore.wait(timeout: .now() + .milliseconds(120))
+            guard ctx.semaphore.wait(timeout: .now() + .milliseconds(120)) == .success else {
+                return nil
+            }
             return ctx.result
         }
     }
@@ -243,18 +351,20 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
     private func configureSessionLocked(geometry: SessionGeometry, rate: RateConfig) -> Bool {
         invalidateSessionLocked()
 
+        let requireHW = (geometry.codec == .hevc444 || geometry.codec == .hevc422)
+        if geometry.codec == .hevc444 && !Self.supportsHardwareHEVC444 { return false }
+        if geometry.codec == .hevc422 && !Self.supportsHardwareHEVC42210 { return false }
+
         let sourceAttrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferPixelFormatTypeKey: geometry.codec.pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
 
         // Note: We deliberately omit `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` because its
         // strict 1-frame VBV drops post-IDR frames (`sampleBuffer == nil`) at 2.5–10 Mbps on Retina desktops!
-        // Standard real-time hardware RC with `MaxAllowedFrameQP = 28` + `AllowFrameReordering = false` delivers
-        // ~4-5ms P-frames, sharp text, live bitrate updates, and ZERO post-IDR frame drops across LAN & Tailscale.
         let encoderSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true,
-            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: false
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: requireHW
         ]
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -276,57 +386,64 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
 
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        switch geometry.codec {
-        case .hevc:
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
-        case .h264:
-            VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowOpenGOP, value: kCFBooleanFalse)
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+
+        let profileStatus = VTSessionSetProperty(
+            created,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: geometry.codec.vtProfileLevel
+        )
+        if requireHW && profileStatus != noErr {
+            VTCompressionSessionInvalidate(created)
+            return false
+        }
+        if geometry.codec == .h264 {
             VTSessionSetProperty(created, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
         }
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 240))
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 4.0))
-        // Cap worst-case quantization parameter at QP 28 so Retina text stays sharp even during rapid motion bursts!
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 28))
-        applyRatePropertiesLocked(created, rate: rate)
+        // Avoid VideoToolbox's default periodic refresh. Force keyframes on demand for recovery.
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32.max))
+        applyRatePropertiesLocked(created, width: geometry.width, height: geometry.height, rate: rate)
 
-        // Match Retina PNG crisp tiles 1:1: sRGB primaries (ITU-R 709) + IEC sRGB transfer (~2.2 gamma, NOT BT.709 1.96!) + full-range 420f.
+        // Match Retina crisp tiles 1:1: sRGB primaries (ITU-R 709) + IEC sRGB transfer (~2.2 gamma) + full-range YCbCr.
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
 
-        VTCompressionSessionPrepareToEncodeFrames(created)
+        let prepStatus = VTCompressionSessionPrepareToEncodeFrames(created)
+        if requireHW && prepStatus != noErr {
+            VTCompressionSessionInvalidate(created)
+            return false
+        }
 
-        var rawHWValue: UnsafeMutableRawPointer?
-        let hwStatus = withUnsafeMutablePointer(to: &rawHWValue) { ptr in
-            VTSessionCopyProperty(
-                created,
-                key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
-                allocator: kCFAllocatorDefault,
-                valueOut: ptr
-            )
+        let isHW = Self.queryUsingHardwareEncoder(created)
+        if requireHW && !isHW {
+            VTCompressionSessionInvalidate(created)
+            return false
         }
-        if hwStatus == noErr, let rawHWValue {
-            let cfVal = Unmanaged<CFTypeRef>.fromOpaque(rawHWValue).takeRetainedValue()
-            isHardwareSession = (cfVal as? Bool) ?? true
-        } else {
-            isHardwareSession = true
-        }
+        isHardwareSession = isHW
 
         self.session = created
-        self.activeGeometry = geometry
         self.activeRate = rate
         self.activeCodec = geometry.codec
         self.sessionCreateCount += 1
         return true
     }
 
-    private func applyRatePropertiesLocked(_ session: VTCompressionSession, rate: RateConfig) {
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: rate.quality))
-        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate.bitrateBps))
-        // Give bursty Retina text scrolling generous 1.8× headroom so VideoToolbox avoids transient macroblocking.
-        let maxBytesPerSec = max(300_000, Int(Double(rate.bitrateBps) / 8.0 * 1.8))
+    private func applyRatePropertiesLocked(_ session: VTCompressionSession, width: Int, height: Int, rate: RateConfig) {
+        // On Apple Silicon VideoToolbox, setting `AverageBitRate` overrides `Quality`.
+        // Use true Quality-driven VBR + `DataRateLimits` cap at >= 10 Mbps so `rate.quality` actively
+        // sharpens text, and engage `AverageBitRate` below 10 Mbps for strict low-bandwidth pacing.
+        let effectiveBitrate = max(Self.minLegibleBitrateBps(width: width, height: height), rate.bitrateBps)
+        let maxBytesPerSec = Self.dataRateLimitBytesPerSecond(forBitrateBps: effectiveBitrate, width: width, height: height)
         let limits: [NSNumber] = [NSNumber(value: maxBytesPerSec), NSNumber(value: 1.0)]
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: rate.quality))
+        if effectiveBitrate < 10_000_000 {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: effectiveBitrate))
+        } else {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 0))
+        }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
     }
 
@@ -335,19 +452,24 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
             VTCompressionSessionInvalidate(existing)
             session = nil
         }
-        activeGeometry = nil
+        requestedGeometry = nil
         activeRate = nil
         if let transfer = transferSession {
             VTPixelTransferSessionInvalidate(transfer)
             transferSession = nil
         }
         scalePool = nil
-        scalePoolSize = (0, 0)
-        firstFrameHostTime = nil
+        scalePoolKey = (0, 0, 0)
+        lastFrameHostTime = nil
         lastPTSMs = 0
     }
 
-    private func prepareFullRangeSRGBPixelBufferLocked(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+    private func prepareFullRangeSRGBPixelBufferLocked(
+        _ source: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        pixelFormat: OSType
+    ) -> CVPixelBuffer? {
         if transferSession == nil {
             var created: VTPixelTransferSession?
             guard VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault, pixelTransferSessionOut: &created) == noErr,
@@ -363,10 +485,10 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
             transferSession = created
         }
 
-        if scalePool == nil || scalePoolSize != (width, height) {
+        if scalePool == nil || scalePoolKey != (width, height, pixelFormat) {
             let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
             let bufferAttrs: [CFString: Any] = [
-                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                kCVPixelBufferPixelFormatTypeKey: pixelFormat,
                 kCVPixelBufferWidthKey: width,
                 kCVPixelBufferHeightKey: height,
                 kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
@@ -375,7 +497,7 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
             let st = CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, bufferAttrs as CFDictionary, &createdPool)
             guard st == kCVReturnSuccess, let createdPool else { return nil }
             scalePool = createdPool
-            scalePoolSize = (width, height)
+            scalePoolKey = (width, height, pixelFormat)
         }
 
         guard let transfer = transferSession, let pool = scalePool else { return nil }
@@ -430,7 +552,6 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
             isHardwareAccelerated: ctx.isHardware,
             width: ctx.width,
             height: ctx.height,
-            codecString: converted.codecString,
             encodeMs: encodeMs
         )
     }
@@ -440,7 +561,7 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
     private static func convertSampleBufferToAnnexB(
         _ sampleBuffer: CMSampleBuffer,
         codec: HardwareVideoCodec
-    ) -> (data: Data, isKeyframe: Bool, codecString: String)? {
+    ) -> (data: Data, isKeyframe: Bool)? {
         var isKeyframe = true
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
            let first = attachments.first,
@@ -455,114 +576,112 @@ public final class HardwareVideoEncoder: @unchecked Sendable {
 
         var nalHeaderLength: Int32 = 4
         var paramCount: Int = 0
-        var codecString = (codec == .hevc) ? "hvc1.1.6.L120.90" : "avc1.64002A"
+        var lengthAtOffset: Int = 0
         var totalLength: Int = 0
         var dataPointer: UnsafeMutablePointer<CChar>?
         guard CMBlockBufferGetDataPointer(
             dataBuffer,
             atOffset: 0,
-            lengthAtOffsetOut: nil,
+            lengthAtOffsetOut: &lengthAtOffset,
             totalLengthOut: &totalLength,
             dataPointerOut: &dataPointer
         ) == kCMBlockBufferNoErr,
+        totalLength > 0,
         let basePtr = dataPointer else {
             return nil
         }
 
-        switch codec {
-        case .hevc:
+        var contiguousCopy: [UInt8]?
+        if lengthAtOffset < totalLength {
+            var copy = [UInt8](repeating: 0, count: totalLength)
+            let copyStatus = copy.withUnsafeMutableBytes { dst -> OSStatus in
+                guard let dstBase = dst.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                return CMBlockBufferCopyDataBytes(dataBuffer, atOffset: 0, dataLength: totalLength, destination: dstBase)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { return nil }
+            contiguousCopy = copy
+        }
+
+        if codec.isHEVCFamily {
             _ = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
                 formatDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLength
             )
-        case .h264:
+        } else {
             _ = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 formatDesc, parameterSetIndex: 0, parameterSetPointerOut: nil,
                 parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: &nalHeaderLength
             )
         }
 
-        // First scan VCL NALUs so `isKeyframe` is 100% consistent with actual IDR/CRA slice NAL types.
         let headerLen = max(1, Int(nalHeaderLength))
-        let rawBytes = UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self)
-        var naluSlices: [(offset: Int, length: Int)] = []
-        var scan = 0
-        while scan + headerLen <= totalLength {
-            var naluLen = 0
-            for i in 0..<headerLen {
-                naluLen = (naluLen << 8) | Int(rawBytes[scan + i])
-            }
-            scan += headerLen
-            guard naluLen > 0, scan + naluLen <= totalLength else { break }
-            let firstByte = rawBytes[scan]
-            switch codec {
-            case .hevc:
-                let nalType = (firstByte >> 1) & 0x3F
-                if nalType == 19 || nalType == 20 || nalType == 21 {
-                    isKeyframe = true
+        func parseAndBuild(_ rawBytes: UnsafePointer<UInt8>) -> (data: Data, isKeyframe: Bool)? {
+            var naluSlices: [(offset: Int, length: Int)] = []
+            var scan = 0
+            while scan + headerLen <= totalLength {
+                var naluLen = 0
+                for i in 0..<headerLen {
+                    naluLen = (naluLen << 8) | Int(rawBytes[scan + i])
                 }
-            case .h264:
-                let nalType = firstByte & 0x1F
-                if nalType == 5 {
-                    isKeyframe = true
+                scan += headerLen
+                guard naluLen > 0, scan + naluLen <= totalLength else { break }
+                let firstByte = rawBytes[scan]
+                if codec.isHEVCFamily {
+                    let nalType = (firstByte >> 1) & 0x3F
+                    if nalType == 19 || nalType == 20 || nalType == 21 {
+                        isKeyframe = true
+                    }
+                } else {
+                    let nalType = firstByte & 0x1F
+                    if nalType == 5 {
+                        isKeyframe = true
+                    }
                 }
+                naluSlices.append((scan, naluLen))
+                scan += naluLen
             }
-            naluSlices.append((scan, naluLen))
-            scan += naluLen
-        }
-        guard !naluSlices.isEmpty else { return nil }
+            guard !naluSlices.isEmpty else { return nil }
 
-        var out = Data()
-        out.reserveCapacity(totalLength + 192)
+            var out = Data()
+            out.reserveCapacity(totalLength + 192)
 
-        if isKeyframe && paramCount > 0 {
-            switch codec {
-            case .hevc:
+            if isKeyframe && paramCount > 0 {
                 for idx in 0..<paramCount {
                     var ptr: UnsafePointer<UInt8>?
                     var size: Int = 0
-                    let st = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                        formatDesc,
-                        parameterSetIndex: idx,
-                        parameterSetPointerOut: &ptr,
-                        parameterSetSizeOut: &size,
-                        parameterSetCountOut: nil,
-                        nalUnitHeaderLengthOut: nil
-                    )
+                    let st = codec.isHEVCFamily
+                        ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                            formatDesc, parameterSetIndex: idx,
+                            parameterSetPointerOut: &ptr, parameterSetSizeOut: &size,
+                            parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+                        )
+                        : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                            formatDesc, parameterSetIndex: idx,
+                            parameterSetPointerOut: &ptr, parameterSetSizeOut: &size,
+                            parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
+                        )
                     if st == noErr, let ptr, size > 0 {
                         out.append(contentsOf: startCode)
                         out.append(ptr, count: size)
                     }
                 }
-            case .h264:
-                for idx in 0..<paramCount {
-                    var ptr: UnsafePointer<UInt8>?
-                    var size: Int = 0
-                    let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                        formatDesc,
-                        parameterSetIndex: idx,
-                        parameterSetPointerOut: &ptr,
-                        parameterSetSizeOut: &size,
-                        parameterSetCountOut: nil,
-                        nalUnitHeaderLengthOut: nil
-                    )
-                    if st == noErr, let ptr, size > 0 {
-                        if idx == 0 && size >= 4 {
-                            codecString = String(format: "avc1.%02X%02X%02X", ptr[1], ptr[2], ptr[3])
-                        }
-                        out.append(contentsOf: startCode)
-                        out.append(ptr, count: size)
-                    }
-                }
+            }
+
+            for slice in naluSlices {
+                out.append(contentsOf: startCode)
+                out.append(rawBytes.advanced(by: slice.offset), count: slice.length)
+            }
+
+            guard !out.isEmpty else { return nil }
+            return (out, isKeyframe)
+        }
+
+        if let copy = contiguousCopy {
+            return copy.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return nil }
+                return parseAndBuild(base)
             }
         }
-
-        for slice in naluSlices {
-            out.append(contentsOf: startCode)
-            out.append(rawBytes.advanced(by: slice.offset), count: slice.length)
-        }
-
-        guard !out.isEmpty else { return nil }
-        return (out, isKeyframe, codecString)
+        return parseAndBuild(UnsafeRawPointer(basePtr).assumingMemoryBound(to: UInt8.self))
     }
 }

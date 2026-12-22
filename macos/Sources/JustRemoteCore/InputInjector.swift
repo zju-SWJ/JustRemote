@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
-import CryptoKit
 import Foundation
 import IOKit.pwr_mgt
 import os
@@ -233,99 +232,71 @@ public enum KeyCodeMapper {
         return lowercasedMap[code.lowercased()]
     }
 
-    private static let exactMap: [String: UInt16] = [
-        // Letters
-        "KeyA": UInt16(kVK_ANSI_A), "KeyB": UInt16(kVK_ANSI_B), "KeyC": UInt16(kVK_ANSI_C),
-        "KeyD": UInt16(kVK_ANSI_D), "KeyE": UInt16(kVK_ANSI_E), "KeyF": UInt16(kVK_ANSI_F),
-        "KeyG": UInt16(kVK_ANSI_G), "KeyH": UInt16(kVK_ANSI_H), "KeyI": UInt16(kVK_ANSI_I),
-        "KeyJ": UInt16(kVK_ANSI_J), "KeyK": UInt16(kVK_ANSI_K), "KeyL": UInt16(kVK_ANSI_L),
-        "KeyM": UInt16(kVK_ANSI_M), "KeyN": UInt16(kVK_ANSI_N), "KeyO": UInt16(kVK_ANSI_O),
-        "KeyP": UInt16(kVK_ANSI_P), "KeyQ": UInt16(kVK_ANSI_Q), "KeyR": UInt16(kVK_ANSI_R),
-        "KeyS": UInt16(kVK_ANSI_S), "KeyT": UInt16(kVK_ANSI_T), "KeyU": UInt16(kVK_ANSI_U),
-        "KeyV": UInt16(kVK_ANSI_V), "KeyW": UInt16(kVK_ANSI_W), "KeyX": UInt16(kVK_ANSI_X),
-        "KeyY": UInt16(kVK_ANSI_Y), "KeyZ": UInt16(kVK_ANSI_Z),
-        // Digits
-        "Digit0": UInt16(kVK_ANSI_0), "Digit1": UInt16(kVK_ANSI_1), "Digit2": UInt16(kVK_ANSI_2),
-        "Digit3": UInt16(kVK_ANSI_3), "Digit4": UInt16(kVK_ANSI_4), "Digit5": UInt16(kVK_ANSI_5),
-        "Digit6": UInt16(kVK_ANSI_6), "Digit7": UInt16(kVK_ANSI_7), "Digit8": UInt16(kVK_ANSI_8),
-        "Digit9": UInt16(kVK_ANSI_9),
-        // Punctuation
-        "Minus": UInt16(kVK_ANSI_Minus), "Equal": UInt16(kVK_ANSI_Equal),
-        "BracketLeft": UInt16(kVK_ANSI_LeftBracket), "BracketRight": UInt16(kVK_ANSI_RightBracket),
-        "Backslash": UInt16(kVK_ANSI_Backslash), "Semicolon": UInt16(kVK_ANSI_Semicolon),
-        "Quote": UInt16(kVK_ANSI_Quote), "Backquote": UInt16(kVK_ANSI_Grave),
-        "Comma": UInt16(kVK_ANSI_Comma), "Period": UInt16(kVK_ANSI_Period), "Slash": UInt16(kVK_ANSI_Slash),
-        // Controls
-        "Escape": UInt16(kVK_Escape), "Tab": UInt16(kVK_Tab),
-        "Enter": UInt16(kVK_Return), "Return": UInt16(kVK_Return),
-        "NumpadEnter": UInt16(kVK_ANSI_KeypadEnter),
-        "Backspace": UInt16(kVK_Delete), "Delete": UInt16(kVK_ForwardDelete),
-        "Space": UInt16(kVK_Space),
-        "ArrowUp": UInt16(kVK_UpArrow), "ArrowDown": UInt16(kVK_DownArrow),
-        "ArrowLeft": UInt16(kVK_LeftArrow), "ArrowRight": UInt16(kVK_RightArrow),
-        "Home": UInt16(kVK_Home), "End": UInt16(kVK_End),
-        "PageUp": UInt16(kVK_PageUp), "PageDown": UInt16(kVK_PageDown),
-        // Modifiers
-        "MetaLeft": UInt16(kVK_Command), "MetaRight": UInt16(kVK_RightCommand),
-        "ControlLeft": UInt16(kVK_Control), "ControlRight": UInt16(kVK_RightControl),
-        "AltLeft": UInt16(kVK_Option), "AltRight": UInt16(kVK_RightOption),
-        "ShiftLeft": UInt16(kVK_Shift), "ShiftRight": UInt16(kVK_RightShift),
-        // Function keys
-        "F1": UInt16(kVK_F1), "F2": UInt16(kVK_F2), "F3": UInt16(kVK_F3), "F4": UInt16(kVK_F4),
-        "F5": UInt16(kVK_F5), "F6": UInt16(kVK_F6), "F7": UInt16(kVK_F7), "F8": UInt16(kVK_F8),
-        "F9": UInt16(kVK_F9), "F10": UInt16(kVK_F10), "F11": UInt16(kVK_F11), "F12": UInt16(kVK_F12)
+    private static let ansiKeyEntries: [(code: String, unshifted: Character, shifted: Character, vk: Int)] = [
+        ("KeyA", "a", "A", kVK_ANSI_A), ("KeyB", "b", "B", kVK_ANSI_B), ("KeyC", "c", "C", kVK_ANSI_C),
+        ("KeyD", "d", "D", kVK_ANSI_D), ("KeyE", "e", "E", kVK_ANSI_E), ("KeyF", "f", "F", kVK_ANSI_F),
+        ("KeyG", "g", "G", kVK_ANSI_G), ("KeyH", "h", "H", kVK_ANSI_H), ("KeyI", "i", "I", kVK_ANSI_I),
+        ("KeyJ", "j", "J", kVK_ANSI_J), ("KeyK", "k", "K", kVK_ANSI_K), ("KeyL", "l", "L", kVK_ANSI_L),
+        ("KeyM", "m", "M", kVK_ANSI_M), ("KeyN", "n", "N", kVK_ANSI_N), ("KeyO", "o", "O", kVK_ANSI_O),
+        ("KeyP", "p", "P", kVK_ANSI_P), ("KeyQ", "q", "Q", kVK_ANSI_Q), ("KeyR", "r", "R", kVK_ANSI_R),
+        ("KeyS", "s", "S", kVK_ANSI_S), ("KeyT", "t", "T", kVK_ANSI_T), ("KeyU", "u", "U", kVK_ANSI_U),
+        ("KeyV", "v", "V", kVK_ANSI_V), ("KeyW", "w", "W", kVK_ANSI_W), ("KeyX", "x", "X", kVK_ANSI_X),
+        ("KeyY", "y", "Y", kVK_ANSI_Y), ("KeyZ", "z", "Z", kVK_ANSI_Z),
+        ("Digit0", "0", ")", kVK_ANSI_0), ("Digit1", "1", "!", kVK_ANSI_1), ("Digit2", "2", "@", kVK_ANSI_2),
+        ("Digit3", "3", "#", kVK_ANSI_3), ("Digit4", "4", "$", kVK_ANSI_4), ("Digit5", "5", "%", kVK_ANSI_5),
+        ("Digit6", "6", "^", kVK_ANSI_6), ("Digit7", "7", "&", kVK_ANSI_7), ("Digit8", "8", "*", kVK_ANSI_8),
+        ("Digit9", "9", "(", kVK_ANSI_9),
+        ("Minus", "-", "_", kVK_ANSI_Minus), ("Equal", "=", "+", kVK_ANSI_Equal),
+        ("BracketLeft", "[", "{", kVK_ANSI_LeftBracket), ("BracketRight", "]", "}", kVK_ANSI_RightBracket),
+        ("Backslash", "\\", "|", kVK_ANSI_Backslash), ("Semicolon", ";", ":", kVK_ANSI_Semicolon),
+        ("Quote", "'", "\"", kVK_ANSI_Quote), ("Backquote", "`", "~", kVK_ANSI_Grave),
+        ("Comma", ",", "<", kVK_ANSI_Comma), ("Period", ".", ">", kVK_ANSI_Period), ("Slash", "/", "?", kVK_ANSI_Slash)
     ]
+
+    private static let exactSpecialMap: [String: Int] = [
+        // Controls
+        "Escape": kVK_Escape, "Tab": kVK_Tab,
+        "Enter": kVK_Return, "Return": kVK_Return, "NumpadEnter": kVK_ANSI_KeypadEnter,
+        "Backspace": kVK_Delete, "Delete": kVK_ForwardDelete, "Space": kVK_Space,
+        "ArrowUp": kVK_UpArrow, "ArrowDown": kVK_DownArrow,
+        "ArrowLeft": kVK_LeftArrow, "ArrowRight": kVK_RightArrow,
+        "Home": kVK_Home, "End": kVK_End, "PageUp": kVK_PageUp, "PageDown": kVK_PageDown,
+        // Modifiers
+        "Fn": kVK_Function, "Function": kVK_Function,
+        "MetaLeft": kVK_Command, "MetaRight": kVK_RightCommand,
+        "ControlLeft": kVK_Control, "ControlRight": kVK_RightControl,
+        "AltLeft": kVK_Option, "AltRight": kVK_RightOption,
+        "ShiftLeft": kVK_Shift, "ShiftRight": kVK_RightShift,
+        // Function keys
+        "F1": kVK_F1, "F2": kVK_F2, "F3": kVK_F3, "F4": kVK_F4,
+        "F5": kVK_F5, "F6": kVK_F6, "F7": kVK_F7, "F8": kVK_F8,
+        "F9": kVK_F9, "F10": kVK_F10, "F11": kVK_F11, "F12": kVK_F12
+    ]
+
+    private static let exactMap: [String: UInt16] = {
+        var map: [String: UInt16] = [:]
+        map.reserveCapacity(ansiKeyEntries.count + exactSpecialMap.count)
+        for entry in ansiKeyEntries {
+            map[entry.code] = UInt16(entry.vk)
+        }
+        for (code, vk) in exactSpecialMap {
+            map[code] = UInt16(vk)
+        }
+        return map
+    }()
 
     private static let lowercasedMap: [String: UInt16] = {
         var map: [String: UInt16] = [
-            "esc": UInt16(kVK_Escape),
-            "escape": UInt16(kVK_Escape),
-            "tab": UInt16(kVK_Tab),
-            "enter": UInt16(kVK_Return),
-            "return": UInt16(kVK_Return),
-            "backspace": UInt16(kVK_Delete),
-            "delete": UInt16(kVK_ForwardDelete),
-            "space": UInt16(kVK_Space),
-            " ": UInt16(kVK_Space),
-            "up": UInt16(kVK_UpArrow),
-            "down": UInt16(kVK_DownArrow),
-            "left": UInt16(kVK_LeftArrow),
-            "right": UInt16(kVK_RightArrow),
-            "cmd": UInt16(kVK_Command),
-            "command": UInt16(kVK_Command),
-            "meta": UInt16(kVK_Command),
-            "ctrl": UInt16(kVK_Control),
-            "control": UInt16(kVK_Control),
-            "opt": UInt16(kVK_Option),
-            "option": UInt16(kVK_Option),
-            "alt": UInt16(kVK_Option),
-            "shift": UInt16(kVK_Shift),
-            "-": UInt16(kVK_ANSI_Minus),
-            "=": UInt16(kVK_ANSI_Equal),
-            "[": UInt16(kVK_ANSI_LeftBracket),
-            "]": UInt16(kVK_ANSI_RightBracket),
-            "\\": UInt16(kVK_ANSI_Backslash),
-            ";": UInt16(kVK_ANSI_Semicolon),
-            "'": UInt16(kVK_ANSI_Quote),
-            "`": UInt16(kVK_ANSI_Grave),
-            ",": UInt16(kVK_ANSI_Comma),
-            ".": UInt16(kVK_ANSI_Period),
-            "/": UInt16(kVK_ANSI_Slash)
+            "esc": UInt16(kVK_Escape), " ": UInt16(kVK_Space),
+            "up": UInt16(kVK_UpArrow), "down": UInt16(kVK_DownArrow),
+            "left": UInt16(kVK_LeftArrow), "right": UInt16(kVK_RightArrow),
+            "cmd": UInt16(kVK_Command), "command": UInt16(kVK_Command), "meta": UInt16(kVK_Command),
+            "ctrl": UInt16(kVK_Control), "control": UInt16(kVK_Control),
+            "opt": UInt16(kVK_Option), "option": UInt16(kVK_Option), "alt": UInt16(kVK_Option),
+            "shift": UInt16(kVK_Shift)
         ]
-        let letterCodes: [(String, Int)] = [
-            ("a", kVK_ANSI_A), ("b", kVK_ANSI_B), ("c", kVK_ANSI_C), ("d", kVK_ANSI_D),
-            ("e", kVK_ANSI_E), ("f", kVK_ANSI_F), ("g", kVK_ANSI_G), ("h", kVK_ANSI_H),
-            ("i", kVK_ANSI_I), ("j", kVK_ANSI_J), ("k", kVK_ANSI_K), ("l", kVK_ANSI_L),
-            ("m", kVK_ANSI_M), ("n", kVK_ANSI_N), ("o", kVK_ANSI_O), ("p", kVK_ANSI_P),
-            ("q", kVK_ANSI_Q), ("r", kVK_ANSI_R), ("s", kVK_ANSI_S), ("t", kVK_ANSI_T),
-            ("u", kVK_ANSI_U), ("v", kVK_ANSI_V), ("w", kVK_ANSI_W), ("x", kVK_ANSI_X),
-            ("y", kVK_ANSI_Y), ("z", kVK_ANSI_Z),
-            ("0", kVK_ANSI_0), ("1", kVK_ANSI_1), ("2", kVK_ANSI_2), ("3", kVK_ANSI_3),
-            ("4", kVK_ANSI_4), ("5", kVK_ANSI_5), ("6", kVK_ANSI_6), ("7", kVK_ANSI_7),
-            ("8", kVK_ANSI_8), ("9", kVK_ANSI_9)
-        ]
-        for (ch, code) in letterCodes {
-            map[ch] = UInt16(code)
+        for entry in ansiKeyEntries {
+            map[String(entry.unshifted)] = UInt16(entry.vk)
         }
         for (k, v) in exactMap {
             map[k.lowercased()] = v
@@ -339,295 +310,19 @@ public enum KeyCodeMapper {
         guard character.isASCII, let scalar = character.asciiValue, scalar >= 0x20 && scalar <= 0x7E else {
             return nil
         }
-        if let entry = asciiChordMap[character] {
-            return entry
-        }
-        return nil
+        return asciiChordMap[character]
     }
 
     private static let asciiChordMap: [Character: (UInt16, KeyModifiers)] = {
-        var m: [Character: (UInt16, KeyModifiers)] = [
-            " ": (UInt16(kVK_Space), [])
-        ]
-        let unshifted: [(Character, Int)] = [
-            ("a", kVK_ANSI_A), ("b", kVK_ANSI_B), ("c", kVK_ANSI_C), ("d", kVK_ANSI_D),
-            ("e", kVK_ANSI_E), ("f", kVK_ANSI_F), ("g", kVK_ANSI_G), ("h", kVK_ANSI_H),
-            ("i", kVK_ANSI_I), ("j", kVK_ANSI_J), ("k", kVK_ANSI_K), ("l", kVK_ANSI_L),
-            ("m", kVK_ANSI_M), ("n", kVK_ANSI_N), ("o", kVK_ANSI_O), ("p", kVK_ANSI_P),
-            ("q", kVK_ANSI_Q), ("r", kVK_ANSI_R), ("s", kVK_ANSI_S), ("t", kVK_ANSI_T),
-            ("u", kVK_ANSI_U), ("v", kVK_ANSI_V), ("w", kVK_ANSI_W), ("x", kVK_ANSI_X),
-            ("y", kVK_ANSI_Y), ("z", kVK_ANSI_Z),
-            ("0", kVK_ANSI_0), ("1", kVK_ANSI_1), ("2", kVK_ANSI_2), ("3", kVK_ANSI_3),
-            ("4", kVK_ANSI_4), ("5", kVK_ANSI_5), ("6", kVK_ANSI_6), ("7", kVK_ANSI_7),
-            ("8", kVK_ANSI_8), ("9", kVK_ANSI_9),
-            ("-", kVK_ANSI_Minus), ("=", kVK_ANSI_Equal),
-            ("[", kVK_ANSI_LeftBracket), ("]", kVK_ANSI_RightBracket), ("\\", kVK_ANSI_Backslash),
-            (";", kVK_ANSI_Semicolon), ("'", kVK_ANSI_Quote), ("`", kVK_ANSI_Grave),
-            (",", kVK_ANSI_Comma), (".", kVK_ANSI_Period), ("/", kVK_ANSI_Slash)
-        ]
-        for (ch, code) in unshifted {
-            m[ch] = (UInt16(code), [])
-        }
-        let shifted: [(Character, Int)] = [
-            ("A", kVK_ANSI_A), ("B", kVK_ANSI_B), ("C", kVK_ANSI_C), ("D", kVK_ANSI_D),
-            ("E", kVK_ANSI_E), ("F", kVK_ANSI_F), ("G", kVK_ANSI_G), ("H", kVK_ANSI_H),
-            ("I", kVK_ANSI_I), ("J", kVK_ANSI_J), ("K", kVK_ANSI_K), ("L", kVK_ANSI_L),
-            ("M", kVK_ANSI_M), ("N", kVK_ANSI_N), ("O", kVK_ANSI_O), ("P", kVK_ANSI_P),
-            ("Q", kVK_ANSI_Q), ("R", kVK_ANSI_R), ("S", kVK_ANSI_S), ("T", kVK_ANSI_T),
-            ("U", kVK_ANSI_U), ("V", kVK_ANSI_V), ("W", kVK_ANSI_W), ("X", kVK_ANSI_X),
-            ("Y", kVK_ANSI_Y), ("Z", kVK_ANSI_Z),
-            (")", kVK_ANSI_0), ("!", kVK_ANSI_1), ("@", kVK_ANSI_2), ("#", kVK_ANSI_3),
-            ("$", kVK_ANSI_4), ("%", kVK_ANSI_5), ("^", kVK_ANSI_6), ("&", kVK_ANSI_7),
-            ("*", kVK_ANSI_8), ("(", kVK_ANSI_9),
-            ("_", kVK_ANSI_Minus), ("+", kVK_ANSI_Equal),
-            ("{", kVK_ANSI_LeftBracket), ("}", kVK_ANSI_RightBracket), ("|", kVK_ANSI_Backslash),
-            (":", kVK_ANSI_Semicolon), ("\"", kVK_ANSI_Quote), ("~", kVK_ANSI_Grave),
-            ("<", kVK_ANSI_Comma), (">", kVK_ANSI_Period), ("?", kVK_ANSI_Slash)
-        ]
-        for (ch, code) in shifted {
-            m[ch] = (UInt16(code), [.shift])
+        var m: [Character: (UInt16, KeyModifiers)] = [" ": (UInt16(kVK_Space), [])]
+        m.reserveCapacity(1 + ansiKeyEntries.count * 2)
+        for entry in ansiKeyEntries {
+            let vk = UInt16(entry.vk)
+            m[entry.unshifted] = (vk, [])
+            m[entry.shifted] = (vk, [.shift])
         }
         return m
     }()
-}
-
-/// Generation-counted, FIFO-serialized clipboard paste transaction coordinator.
-/// - Snapshots the user's real pasteboard ONLY when entering from idle.
-/// - 0ms wait at normal typing pace; applies `minBurstSpacingNs` pacing ONLY when back-to-back pastes arrive faster than focused apps can read `⌘V`.
-/// - Restores original user pasteboard `restoreDelayNs` after the LAST paste, strictly guarded by both `generation` and `changeCount`.
-@MainActor
-public final class ClipboardPasteCoordinator<Snapshot> {
-    private struct Request {
-        let deleteCount: Int
-        let text: String
-        let submit: Bool
-    }
-
-    private let minBurstSpacingNs: UInt64
-    private let backspaceDelayNs: UInt64
-    private let submitDelayNs: UInt64
-    private let restoreDelayNs: UInt64
-    private let readChangeCount: () -> Int
-    private let captureSnapshot: () -> Snapshot
-    private let writeString: (String) -> Int
-    private let restoreSnapshot: (Snapshot) -> Void
-    private let performBackspace: () -> Void
-    private let performPaste: () -> Void
-    private let performReturn: () -> Void
-
-    private var queue: [Request] = []
-    private var isDraining: Bool = false
-    private var lastPasteDispatchedAt: Date?
-    private var generation: UInt64 = 0
-    private var savedSnapshot: Snapshot?
-    private var lastWrittenChangeCount: Int?
-    private var restoreTask: Task<Void, Never>?
-
-    public init(
-        minBurstSpacingMs: UInt64 = 32,
-        backspaceDelayMs: UInt64 = 1,
-        submitDelayMs: UInt64 = 90,
-        restoreDelayMs: UInt64 = 450,
-        readChangeCount: @escaping () -> Int,
-        captureSnapshot: @escaping () -> Snapshot,
-        writeString: @escaping (String) -> Int,
-        restoreSnapshot: @escaping (Snapshot) -> Void,
-        performBackspace: @escaping () -> Void = {},
-        performPaste: @escaping () -> Void,
-        performReturn: @escaping () -> Void
-    ) {
-        self.minBurstSpacingNs = minBurstSpacingMs * 1_000_000
-        self.backspaceDelayNs = backspaceDelayMs * 1_000_000
-        self.submitDelayNs = submitDelayMs * 1_000_000
-        self.restoreDelayNs = restoreDelayMs * 1_000_000
-        self.readChangeCount = readChangeCount
-        self.captureSnapshot = captureSnapshot
-        self.writeString = writeString
-        self.restoreSnapshot = restoreSnapshot
-        self.performBackspace = performBackspace
-        self.performPaste = performPaste
-        self.performReturn = performReturn
-    }
-
-    public func enqueue(text: String, submit: Bool, deleteCount: Int = 0) {
-        let clampedDeletes = max(0, min(512, deleteCount))
-        guard clampedDeletes > 0 || !text.isEmpty || submit else { return }
-        generation &+= 1
-        restoreTask?.cancel()
-        restoreTask = nil
-        queue.append(Request(deleteCount: clampedDeletes, text: text, submit: submit))
-        if !isDraining {
-            isDraining = true
-            Task { @MainActor [weak self] in
-                await self?.drainLoop()
-            }
-        }
-    }
-
-    private func drainLoop() async {
-        defer { isDraining = false }
-
-        while !queue.isEmpty {
-            let req = queue.removeFirst()
-
-            // Pace ONLY rapid back-to-back mutations so focused apps (Electron/Codex/WeChat/Safari)
-            // finish applying a prior Cmd+V BEFORE any queued backspaces or subsequent Cmd+V run!
-            if let last = lastPasteDispatchedAt, minBurstSpacingNs > 0 {
-                let elapsedNs = UInt64(max(0.0, Date().timeIntervalSince(last) * 1_000_000_000.0))
-                if elapsedNs < minBurstSpacingNs {
-                    try? await Task.sleep(nanoseconds: minBurstSpacingNs - elapsedNs)
-                }
-            }
-
-            // 1) Execute serialized backspaces STRICTLY BEFORE writing/pasting replacement text.
-            if req.deleteCount > 0 {
-                for idx in 0..<req.deleteCount {
-                    performBackspace()
-                    if backspaceDelayNs > 0 && (idx + 1 < req.deleteCount || !req.text.isEmpty || req.submit) {
-                        try? await Task.sleep(nanoseconds: backspaceDelayNs)
-                    }
-                }
-            }
-
-            // 2) Write & paste replacement text ONLY when non-empty (delete-only diffs never touch NSPasteboard).
-            if !req.text.isEmpty {
-                // Snapshot user's original pasteboard ONLY when entering from idle (or if user copied something externally on Mac).
-                let currentCount = readChangeCount()
-                let continuingOurBurst = (savedSnapshot != nil) && (lastWrittenChangeCount == currentCount)
-                if !continuingOurBurst {
-                    savedSnapshot = captureSnapshot()
-                }
-
-                let writtenCount = writeString(req.text)
-                lastWrittenChangeCount = writtenCount
-                lastPasteDispatchedAt = Date()
-                performPaste()
-            }
-
-            if req.submit {
-                if submitDelayNs > 0 {
-                    try? await Task.sleep(nanoseconds: submitDelayNs)
-                }
-                performReturn()
-            }
-        }
-
-        guard savedSnapshot != nil, let expectedChangeCount = lastWrittenChangeCount else {
-            return
-        }
-        let expectedGen = generation
-        let delay = restoreDelayNs
-        restoreTask = Task { @MainActor [weak self] in
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: delay)
-            }
-            guard !Task.isCancelled, let self else { return }
-            guard self.generation == expectedGen else { return }
-            defer {
-                self.savedSnapshot = nil
-                self.lastWrittenChangeCount = nil
-                self.restoreTask = nil
-            }
-            guard self.readChangeCount() == expectedChangeCount else {
-                // User copied new content locally on Mac during the window — never clobber!
-                return
-            }
-            if let snap = self.savedSnapshot {
-                self.restoreSnapshot(snap)
-            }
-        }
-    }
-}
-
-/// Pure, unit-testable evaluator for silent Mac → iPhone Universal-Clipboard-grade auto-sync.
-/// - Skips unchanged `changeCount` (O(1) integer check).
-/// - Skips internal JustRemote writes (typing paste / remote clipboard pushes) to guarantee zero echo loops.
-/// - Skips password-manager concealed/transient/auto-generated pasteboard items (1Password, Apple Passwords, Bitwarden).
-/// - Caps payload at 256 KB UTF-8 and deduplicates identical consecutive text.
-public struct ClipboardSyncEvaluator: Sendable {
-    public static let maxSyncBytes: Int = 262_144 // 256 KB
-    public static let maxImageBytes: Int = 6 * 1024 * 1024 // 6 MB
-    public static let concealedTypes: Set<String> = [
-        "org.nspasteboard.ConcealedType",
-        "org.nspasteboard.TransientType",
-        "org.nspasteboard.AutoGeneratedType"
-    ]
-
-    public private(set) var lastObservedChangeCount: Int?
-    public private(set) var lastSyncedText: String?
-    public private(set) var lastSyncedImageDigest: Data?
-
-    public init() {}
-
-    public mutating func seed(changeCount: Int) {
-        lastObservedChangeCount = changeCount
-    }
-
-    public mutating func reset() {
-        lastObservedChangeCount = nil
-        lastSyncedText = nil
-        lastSyncedImageDigest = nil
-    }
-
-    public mutating func noteRemoteWrite(text: String) {
-        lastSyncedText = text
-    }
-
-    public mutating func noteRemoteImageWrite(pngData: Data) {
-        lastSyncedImageDigest = Data(SHA256.hash(data: pngData))
-    }
-
-    public mutating func evaluate(
-        changeCount: Int,
-        isInternalWrite: Bool,
-        types: [String],
-        text: String?
-    ) -> String? {
-        if lastObservedChangeCount == changeCount {
-            return nil
-        }
-        lastObservedChangeCount = changeCount
-
-        guard !isInternalWrite else { return nil }
-        if types.contains(where: { Self.concealedTypes.contains($0) }) {
-            return nil
-        }
-        guard let text, !text.isEmpty, text.utf8.count <= Self.maxSyncBytes else {
-            return nil
-        }
-        guard text != lastSyncedText else {
-            return nil
-        }
-        lastSyncedText = text
-        return text
-    }
-
-    /// Evaluates a Mac pasteboard image snapshot (`<= 6 MB` PNG), skipping concealed/transient/internal items and deduping by SHA-256.
-    public mutating func evaluateImage(
-        changeCount: Int,
-        isInternalWrite: Bool,
-        types: [String],
-        pngData: Data?
-    ) -> Data? {
-        if lastObservedChangeCount == changeCount {
-            return nil
-        }
-        lastObservedChangeCount = changeCount
-
-        guard !isInternalWrite else { return nil }
-        if types.contains(where: { Self.concealedTypes.contains($0) }) {
-            return nil
-        }
-        guard let pngData, !pngData.isEmpty, pngData.count <= Self.maxImageBytes else {
-            return nil
-        }
-        let digest = Data(SHA256.hash(data: pngData))
-        guard digest != lastSyncedImageDigest else {
-            return nil
-        }
-        lastSyncedImageDigest = digest
-        return pngData
-    }
 }
 
 /// Injects mouse, smooth scroll, keyboard, and clipboard-preserving UTF-8 prompt events into macOS.
@@ -638,27 +333,36 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         var leftButtonDown: Bool = false
         var rightButtonDown: Bool = false
         var middleButtonDown: Bool = false
-        var pressedKeyCodes: Set<UInt16> = []
-        var pressedModifiers: KeyModifiers = []
+        var scrollRemainderX: Double = 0
+        var scrollRemainderY: Double = 0
+        var pressedKeyModifiers: [UInt16: KeyModifiers] = [:]
         var lastClickTime: Date = .distantPast
         var lastClickPoint: CGPoint = .zero
         var lastClickButton: RemoteMouseButton = .left
         var clickStreak: Int64 = 0
         var recordedActions: [RecordedInputAction] = []
-        var mockClipboard: String = "https://github.com/sunwujie/JustRemote"
+        var mockClipboard: String = "https://github.com/zju-SWJ/JustRemote"
         var mockClipboardImage: Data? = nil
         var internalClipboardChangeCounts: [Int] = []
     }
 
+    public enum UnicodeTextToken: Sendable, Equatable {
+        case unicode([UniChar])
+        case returnKey
+        case tabKey
+    }
+
     public static let maxClipboardBytes: Int = 256 * 1024
-    public static let maxClipboardImageBytes: Int = 6 * 1024 * 1024
+    public static let maxClipboardImageBytes: Int = JustRemoteProtocol.maxClipboardImageBytes
     private static let multiClickIntervalSeconds: TimeInterval = 0.45
     private static let multiClickMaxDistancePoints: Double = 10.0
 
     public let isDryRun: Bool
     private let lock: OSAllocatedUnfairLock<State>
+    private let promptTypeQueue = DispatchQueue(label: "com.sunwujie.justremote.prompt-type", qos: .userInteractive)
     private let passwordTypeQueue = DispatchQueue(label: "com.sunwujie.justremote.password-type", qos: .userInteractive)
-    @MainActor private var pasteCoordinator: ClipboardPasteCoordinator<[[(NSPasteboard.PasteboardType, Data)]]>?
+    /// Isolated private HID state for Unicode text injection so physical CapsLock/modifier state cannot corrupt pasted text.
+    private let unicodeEventSource = CGEventSource(stateID: .privateState)
 
     public init(targetBounds: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900), isDryRun: Bool = false) {
         self.isDryRun = isDryRun
@@ -860,6 +564,14 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         }
     }
 
+    /// Accumulates fractional scroll deltas across continuous trackpad ticks so slow reading never stalls at 0.
+    public static func accumulateScrollStep(delta: Double, remainder: inout Double) -> Int32 {
+        let total = remainder + delta
+        let step = Int32(clamping: Int(total.rounded(.towardZero)))
+        remainder = total - Double(step)
+        return step
+    }
+
     public func scroll(
         dx: Double,
         dy: Double,
@@ -870,9 +582,19 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
     ) {
         let clampedDX = min(max(dx, -2400.0), 2400.0)
         let clampedDY = min(max(dy, -2400.0), 2400.0)
-        let point = lock.withLock { state -> CGPoint in
+        let (point, wheelX, wheelY) = lock.withLock { state -> (CGPoint, Int32, Int32) in
             if let nx, let ny {
                 state.currentNormalized = CGPoint(x: min(max(nx, 0), 1), y: min(max(ny, 0), 1))
+            }
+            if phase == .began {
+                state.scrollRemainderX = 0
+                state.scrollRemainderY = 0
+            }
+            let stepX = Self.accumulateScrollStep(delta: clampedDX, remainder: &state.scrollRemainderX)
+            let stepY = Self.accumulateScrollStep(delta: clampedDY, remainder: &state.scrollRemainderY)
+            if phase == .ended || phase == .cancelled {
+                state.scrollRemainderX = 0
+                state.scrollRemainderY = 0
             }
             let global = Self.mapNormalizedToGlobal(
                 nx: Double(state.currentNormalized.x),
@@ -889,14 +611,12 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
                     momentumPhase: momentumPhase
                 ))
             }
-            return global
+            return (global, stepX, stepY)
         }
 
         guard !isDryRun else { return }
         // Ensure cursor is positioned at target before scrolling so the right window receives wheel events.
         postMouseEvent(type: .mouseMoved, point: point, button: .left, clickCount: 0)
-        let wheelY = Int32(clamping: Int(clampedDY.rounded()))
-        let wheelX = Int32(clamping: Int(clampedDX.rounded()))
         if let event = CGEvent(
             scrollWheelEvent2Source: nil,
             units: .pixel,
@@ -907,6 +627,8 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         ) {
             event.setIntegerValueField(.eventSourceUserData, value: PrivacyInputFilter.remoteEventMagicTag)
             event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: clampedDY)
+            event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis2, value: clampedDX)
             if phase != .none {
                 event.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase.cgRawValue)
             }
@@ -917,40 +639,96 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         }
     }
 
+    /// Snapshot of currently held virtual key codes (including standalone modifiers), exposed for deterministic tests.
+    public var pressedKeyCodesSnapshot: Set<UInt16> {
+        lock.withLock { Set($0.pressedKeyModifiers.keys) }
+    }
+
+    /// Derives currently held `KeyModifiers` strictly from held standalone modifier key codes in `pressedKeyCodes`.
+    public static func heldStandaloneModifiers(from pressedKeyCodes: Set<UInt16>) -> KeyModifiers {
+        var mods: KeyModifiers = []
+        for kc in pressedKeyCodes {
+            switch Int(kc) {
+            case kVK_Command, kVK_RightCommand: mods.insert(.command)
+            case kVK_Control, kVK_RightControl: mods.insert(.control)
+            case kVK_Option, kVK_RightOption: mods.insert(.option)
+            case kVK_Shift, kVK_RightShift: mods.insert(.shift)
+            default: break
+            }
+        }
+        return mods
+    }
+
+    private static func modifierKeyCodes(for mods: KeyModifiers) -> [UInt16] {
+        var result: [UInt16] = []
+        if mods.contains(.command) { result.append(UInt16(kVK_Command)) }
+        if mods.contains(.control) { result.append(UInt16(kVK_Control)) }
+        if mods.contains(.option) { result.append(UInt16(kVK_Option)) }
+        if mods.contains(.shift) { result.append(UInt16(kVK_Shift)) }
+        return result
+    }
+
+    private func recordIfDryRun(_ action: RecordedInputAction) -> Bool {
+        guard isDryRun else { return false }
+        lock.withLock { $0.recordedActions.append(action) }
+        return true
+    }
+
+    private func postKeyTap(keyCode: UInt16, modifiers: KeyModifiers = [], unicodeChar: Character? = nil) {
+        postKeyEvent(keyCode: keyCode, keyDown: true, modifiers: modifiers, unicodeChar: unicodeChar)
+        postKeyEvent(keyCode: keyCode, keyDown: false, modifiers: modifiers, unicodeChar: unicodeChar)
+    }
+
     public func keyDown(code: String, modifiers: KeyModifiers = []) {
         guard let keyCode = KeyCodeMapper.virtualKeyCode(for: code) else { return }
-        lock.withLock { state in
-            state.pressedKeyCodes.insert(keyCode)
-            state.pressedModifiers.formUnion(modifiers)
+        let heldKeys = lock.withLock { state -> Set<UInt16> in
+            state.pressedKeyModifiers[keyCode] = modifiers
             if isDryRun {
                 state.recordedActions.append(.keyDown(keyCode: keyCode, modifiers: modifiers))
             }
+            return Set(state.pressedKeyModifiers.keys)
         }
         guard !isDryRun else { return }
-        postKeyEvent(keyCode: keyCode, keyDown: true, modifiers: modifiers)
+        let dispatchMods = Self.isStandaloneModifierKeyCode(keyCode)
+            ? modifiers
+            : modifiers.union(Self.heldStandaloneModifiers(from: heldKeys))
+        // Serialize on `promptTypeQueue` so keystrokes never overtake an in-flight multi-chunk `injectPrompt`.
+        promptTypeQueue.async { [weak self] in
+            self?.postKeyEvent(keyCode: keyCode, keyDown: true, modifiers: dispatchMods, pressedKeyCodes: heldKeys)
+        }
     }
 
     public func keyUp(code: String, modifiers: KeyModifiers = []) {
         guard let keyCode = KeyCodeMapper.virtualKeyCode(for: code) else { return }
-        lock.withLock { state in
-            state.pressedKeyCodes.remove(keyCode)
-            state.pressedModifiers.subtract(modifiers)
+        let remainingKeys = lock.withLock { state -> Set<UInt16> in
+            state.pressedKeyModifiers.removeValue(forKey: keyCode)
             if isDryRun {
                 state.recordedActions.append(.keyUp(keyCode: keyCode, modifiers: modifiers))
             }
+            return Set(state.pressedKeyModifiers.keys)
         }
         guard !isDryRun else { return }
-        postKeyEvent(keyCode: keyCode, keyDown: false, modifiers: modifiers)
+        let dispatchMods = Self.isStandaloneModifierKeyCode(keyCode)
+            ? modifiers
+            : modifiers.union(Self.heldStandaloneModifiers(from: remainingKeys))
+        promptTypeQueue.async { [weak self] in
+            self?.postKeyEvent(keyCode: keyCode, keyDown: false, modifiers: dispatchMods, pressedKeyCodes: remainingKeys)
+        }
     }
 
     public func keyCombo(code: String, modifiers: KeyModifiers = []) {
         guard let keyCode = KeyCodeMapper.virtualKeyCode(for: code) else { return }
-        if isDryRun {
-            lock.withLock { $0.recordedActions.append(.keyCombo(keyCode: keyCode, modifiers: modifiers)) }
-            return
+        guard !recordIfDryRun(.keyCombo(keyCode: keyCode, modifiers: modifiers)) else { return }
+        let isStandaloneMod = Self.isStandaloneModifierKeyCode(keyCode)
+        // Serialize on `promptTypeQueue` so Backspace/Enter/shortcuts stay strictly FIFO with `injectPrompt`.
+        promptTypeQueue.async { [weak self] in
+            guard let self else { return }
+            self.postKeyEvent(keyCode: keyCode, keyDown: true, modifiers: modifiers)
+            if isStandaloneMod {
+                usleep(35_000)
+            }
+            self.postKeyEvent(keyCode: keyCode, keyDown: false, modifiers: modifiers)
         }
-        postKeyEvent(keyCode: keyCode, keyDown: true, modifiers: modifiers)
-        postKeyEvent(keyCode: keyCode, keyDown: false, modifiers: modifiers)
     }
 
     /// Safety cleanup called on client disconnect or server stop so mouse buttons & modifier keys never stick down.
@@ -975,10 +753,11 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
                 state.middleButtonDown = false
                 buttons.append(.middle)
             }
-            let keys = Array(state.pressedKeyCodes).sorted()
-            state.pressedKeyCodes.removeAll()
-            let mods = state.pressedModifiers
-            state.pressedModifiers = []
+            let keys = Array(state.pressedKeyModifiers.keys).sorted()
+            let mods = state.pressedKeyModifiers.values.reduce(KeyModifiers()) { $0.union($1) }
+            state.pressedKeyModifiers.removeAll()
+            state.scrollRemainderX = 0
+            state.scrollRemainderY = 0
 
             if isDryRun {
                 for btn in buttons {
@@ -999,59 +778,146 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
             let (upType, cgButton) = cgUpMapping(for: btn)
             postMouseEvent(type: upType, point: point, button: cgButton, clickCount: 1)
         }
-        for kc in keysToRelease {
-            postKeyEvent(keyCode: kc, keyDown: false, modifiers: [])
+        let extraModCodes = Self.modifierKeyCodes(for: modsToRelease).filter { !keysToRelease.contains($0) }
+        if !keysToRelease.isEmpty || !extraModCodes.isEmpty {
+            promptTypeQueue.async { [weak self] in
+                guard let self else { return }
+                for kc in keysToRelease {
+                    self.postKeyEvent(keyCode: kc, keyDown: false, modifiers: [])
+                }
+                for modCode in extraModCodes {
+                    self.postKeyEvent(keyCode: modCode, keyDown: false, modifiers: [])
+                }
+            }
         }
-        for modCode in Self.modifierKeyCodes(for: modsToRelease) where !keysToRelease.contains(modCode) {
-            postKeyEvent(keyCode: modCode, keyDown: false, modifiers: [])
+    }
+
+    /// Splits UTF-8 text into safe `CGEventKeyboardSetUnicodeString` chunks (`<= 16` UTF-16 code units,
+    /// well under macOS's 20-unit hardware event limit, never splitting UTF-16 surrogate pairs) while mapping
+    /// newlines and tabs to native hardware keys.
+    public static func splitIntoUnicodeTokens(_ text: String, maxUTF16Units: Int = 18) -> [UnicodeTextToken] {
+        let limit = max(2, min(20, maxUTF16Units))
+        var tokens: [UnicodeTextToken] = []
+        var current: [UniChar] = []
+        current.reserveCapacity(limit)
+
+        func flushCurrent() {
+            if !current.isEmpty {
+                tokens.append(.unicode(current))
+                current.removeAll(keepingCapacity: true)
+            }
         }
+
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                flushCurrent()
+                tokens.append(.returnKey)
+                continue
+            }
+            if ch == "\t" {
+                flushCurrent()
+                tokens.append(.tabKey)
+                continue
+            }
+
+            let units = Array(String(ch).utf16)
+            guard !units.isEmpty else { continue }
+            if units.count <= limit {
+                if current.count + units.count > limit {
+                    flushCurrent()
+                }
+                current.append(contentsOf: units)
+            } else {
+                // Rare long grapheme (e.g. multi-person ZWJ emoji): split on scalar boundaries without breaking surrogate pairs.
+                for scalar in ch.unicodeScalars {
+                    let sUnits = Array(String(scalar).utf16)
+                    if current.count + sUnits.count > limit {
+                        flushCurrent()
+                    }
+                    current.append(contentsOf: sUnits)
+                }
+            }
+        }
+        flushCurrent()
+        return tokens
     }
 
-    private static func modifierKeyCodes(for mods: KeyModifiers) -> [UInt16] {
-        var result: [UInt16] = []
-        if mods.contains(.command) { result.append(UInt16(kVK_Command)) }
-        if mods.contains(.control) { result.append(UInt16(kVK_Control)) }
-        if mods.contains(.option) { result.append(UInt16(kVK_Option)) }
-        if mods.contains(.shift) { result.append(UInt16(kVK_Shift)) }
-        return result
-    }
-
-    /// Injects text (with optional atomic leading `deleteCount` backspaces for streaming Voice ASR diffs) with zero-race fast paths:
-    /// 1. Single printable US ANSI ASCII character (`submit == false`, `deleteCount == 0`): direct native `CGEvent` keycode tap (~0.2ms, zero clipboard touch!).
-    /// 2. Chinese / IME / Dictation / streaming Voice ASR diff (`deleteCount > 0`) / multi-character / `submit == true`:
-    ///    generation-counted, FIFO-serialized transaction executing `deleteCount` × `kVK_Delete` (1ms pacing) strictly before `⌘V`,
-    ///    snapshotting once on idle, pacing rapid back-to-back bursts (~32ms), and restoring the user's clipboard 450ms after the last paste.
-    public func injectPrompt(text: String, submit: Bool) {
-        injectPrompt(text: text, submit: submit, deleteCount: 0)
-    }
-
-    public func injectPrompt(text: String, submit: Bool, deleteCount: Int) {
+    /// Injects UTF-8 text directly via serialized `CGEventKeyboardSetUnicodeString` without EVER touching `NSPasteboard`.
+    /// This completely prevents both Apple Universal Clipboard and third-party cross-device clipboard tools
+    /// (such as macOS WeChat Keyboard) from echoing typed/dictated text back to the user's iPhone.
+    public func injectPrompt(
+        text: String,
+        submit: Bool,
+        deleteCount: Int = 0,
+        onComplete: (@Sendable () -> Void)? = nil
+    ) {
         let clampedDeletes = max(0, min(512, deleteCount))
-        guard clampedDeletes > 0 || !text.isEmpty else { return }
+        guard clampedDeletes > 0 || !text.isEmpty || submit else {
+            onComplete?()
+            return
+        }
 
         // Fast path: single printable ASCII character without submit or deletes -> direct native CGEvent keycode tap (~0.2ms, zero clipboard mutation!)
+        // Dispatched onto `promptTypeQueue` to preserve strict FIFO ordering behind any in-flight multi-char prompt.
         if clampedDeletes == 0, !submit, text.count == 1, let ch = text.first, let chord = KeyCodeMapper.asciiKeyChord(for: ch) {
-            if isDryRun {
-                lock.withLock { $0.recordedActions.append(.keyCombo(keyCode: chord.keyCode, modifiers: chord.modifiers)) }
+            if recordIfDryRun(.keyCombo(keyCode: chord.keyCode, modifiers: chord.modifiers)) {
+                onComplete?()
                 return
             }
-            postKeyEvent(keyCode: chord.keyCode, keyDown: true, modifiers: chord.modifiers, unicodeChar: ch)
-            postKeyEvent(keyCode: chord.keyCode, keyDown: false, modifiers: chord.modifiers, unicodeChar: ch)
-            return
-        }
-
-        if isDryRun {
-            if clampedDeletes > 0 {
-                lock.withLock { $0.recordedActions.append(.promptDiff(deleteCount: clampedDeletes, text: text, submit: submit)) }
-            } else {
-                lock.withLock { $0.recordedActions.append(.promptInject(text: text, submit: submit)) }
+            promptTypeQueue.async { [weak self] in
+                guard let self else { return }
+                self.postKeyTap(keyCode: chord.keyCode, modifiers: chord.modifiers, unicodeChar: ch)
+                onComplete?()
             }
             return
         }
 
-        Task { @MainActor [weak self] in
+        let dryAction: RecordedInputAction = clampedDeletes > 0
+            ? .promptDiff(deleteCount: clampedDeletes, text: text, submit: submit)
+            : .promptInject(text: text, submit: submit)
+        if recordIfDryRun(dryAction) {
+            onComplete?()
+            return
+        }
+
+        let tokens = Self.splitIntoUnicodeTokens(text)
+        promptTypeQueue.async { [weak self] in
             guard let self else { return }
-            self.getOrCreatePasteCoordinator().enqueue(text: text, submit: submit, deleteCount: clampedDeletes)
+            if clampedDeletes > 0 {
+                for idx in 0..<clampedDeletes {
+                    self.postKeyTap(keyCode: UInt16(kVK_Delete))
+                    if idx + 1 < clampedDeletes || !tokens.isEmpty || submit {
+                        usleep(3_000)
+                    }
+                }
+                if !tokens.isEmpty {
+                    usleep(12_000)
+                }
+            }
+
+            for (idx, token) in tokens.enumerated() {
+                switch token {
+                case .unicode(let units):
+                    self.postUnicodeChunk(units)
+                    if idx + 1 < tokens.count {
+                        usleep(3_500)
+                    }
+                case .returnKey:
+                    // Use Shift+Return for embedded newlines so multi-paragraph dictated/polished text
+                    // inserts a line break instead of prematurely submitting chat apps (WeChat, Slack, Antigravity).
+                    self.postKeyTap(keyCode: UInt16(kVK_Return), modifiers: .shift)
+                    usleep(6_000)
+                case .tabKey:
+                    self.postKeyTap(keyCode: UInt16(kVK_Tab))
+                    usleep(4_000)
+                }
+            }
+
+            if submit {
+                usleep(15_000)
+                self.postKeyTap(keyCode: UInt16(kVK_Return))
+            }
+            onComplete?()
         }
     }
 
@@ -1059,116 +925,33 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
     /// STRICTLY NEVER touches `NSPasteboard` and NEVER logs the password — works on macOS Lock Screen, `sudo`, and secure password sheets!
     public func typePassword(_ password: String, submit: Bool) {
         guard !password.isEmpty else { return }
-        if isDryRun {
-            lock.withLock { $0.recordedActions.append(.typePassword(length: password.count, submit: submit)) }
-            return
-        }
+        guard !recordIfDryRun(.typePassword(length: password.count, submit: submit)) else { return }
 
         passwordTypeQueue.async { [weak self] in
             guard let self else { return }
             for ch in password {
                 if let chord = KeyCodeMapper.asciiKeyChord(for: ch) {
-                    self.postKeyEvent(keyCode: chord.keyCode, keyDown: true, modifiers: chord.modifiers, unicodeChar: ch)
-                    self.postKeyEvent(keyCode: chord.keyCode, keyDown: false, modifiers: chord.modifiers, unicodeChar: ch)
+                    self.postKeyTap(keyCode: chord.keyCode, modifiers: chord.modifiers, unicodeChar: ch)
                 } else {
-                    self.postKeyEvent(keyCode: 0, keyDown: true, modifiers: [], unicodeChar: ch)
-                    self.postKeyEvent(keyCode: 0, keyDown: false, modifiers: [], unicodeChar: ch)
+                    self.postKeyTap(keyCode: 0, unicodeChar: ch)
                 }
                 usleep(10_000) // ~10ms pacing for macOS Lock Screen & secure input fields
             }
             if submit {
                 usleep(12_000)
-                self.postKeyEvent(keyCode: UInt16(kVK_Return), keyDown: true, modifiers: [])
-                self.postKeyEvent(keyCode: UInt16(kVK_Return), keyDown: false, modifiers: [])
+                self.postKeyTap(keyCode: UInt16(kVK_Return))
             }
         }
     }
 
-    @MainActor
-    private func getOrCreatePasteCoordinator() -> ClipboardPasteCoordinator<[[(NSPasteboard.PasteboardType, Data)]]> {
-        if let existing = pasteCoordinator {
-            return existing
-        }
-        let coordinator = ClipboardPasteCoordinator<[[(NSPasteboard.PasteboardType, Data)]]>(
-            minBurstSpacingMs: 32,
-            backspaceDelayMs: 1,
-            submitDelayMs: 90,
-            restoreDelayMs: 450,
-            readChangeCount: { NSPasteboard.general.changeCount },
-            captureSnapshot: {
-                (NSPasteboard.general.pasteboardItems ?? []).map { item in
-                    item.types.compactMap { type in
-                        item.data(forType: type).map { (type, $0) }
-                    }
-                }
-            },
-            writeString: { [weak self] text in
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(text, forType: .string)
-                let count = pb.changeCount
-                self?.recordInternalClipboardChangeCount(count)
-                return count
-            },
-            restoreSnapshot: { [weak self] savedItems in
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                if !savedItems.isEmpty {
-                    let restored: [NSPasteboardItem] = savedItems.compactMap { pairs in
-                        guard !pairs.isEmpty else { return nil }
-                        let item = NSPasteboardItem()
-                        for (type, data) in pairs {
-                            item.setData(data, forType: type)
-                        }
-                        return item
-                    }
-                    if !restored.isEmpty {
-                        pb.writeObjects(restored)
-                    }
-                }
-                self?.recordInternalClipboardChangeCount(pb.changeCount)
-            },
-            performBackspace: { [weak self] in
-                self?.postKeyEvent(keyCode: UInt16(kVK_Delete), keyDown: true, modifiers: [])
-                self?.postKeyEvent(keyCode: UInt16(kVK_Delete), keyDown: false, modifiers: [])
-            },
-            performPaste: { [weak self] in
-                self?.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: true, modifiers: .command)
-                self?.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: false, modifiers: .command)
-            },
-            performReturn: { [weak self] in
-                self?.postKeyEvent(keyCode: UInt16(kVK_Return), keyDown: true, modifiers: [])
-                self?.postKeyEvent(keyCode: UInt16(kVK_Return), keyDown: false, modifiers: [])
-            }
-        )
-        self.pasteCoordinator = coordinator
-        return coordinator
-    }
-
-    /// Reads current UTF-8 clipboard text (capped safely at 256 KB).
-    public func readClipboard() async -> String? {
-        if isDryRun {
-            return lock.withLock { $0.mockClipboard }
-        }
-        return await MainActor.run {
-            guard let raw = NSPasteboard.general.string(forType: .string) else { return nil }
-            let utf8 = raw.utf8
-            if utf8.count <= Self.maxClipboardBytes {
-                return raw
-            }
-            let prefix = Data(utf8.prefix(Self.maxClipboardBytes))
-            return String(decoding: prefix, as: UTF8.self)
-        }
-    }
-
-    /// Writes UTF-8 text directly to macOS pasteboard (without pasting).
-    public func writeClipboard(_ text: String) async {
-        await writeClipboard(text, paste: false)
+    /// Dry-run clipboard snapshot for deterministic unit tests (never reads real `NSPasteboard`).
+    public var mockClipboard: String? {
+        lock.withLock { $0.mockClipboard }
     }
 
     /// Writes UTF-8 text to macOS pasteboard, records its `changeCount` so the Mac→iPhone clipboard watcher
     /// never echoes it back, and optionally posts `⌘V` immediately at the focused Mac cursor.
-    public func writeClipboard(_ text: String, paste: Bool) async {
+    public func writeClipboard(_ text: String, paste: Bool = false) async {
         let capped: String
         if text.utf8.count > Self.maxClipboardBytes {
             capped = String(decoding: Data(text.utf8.prefix(Self.maxClipboardBytes)), as: UTF8.self)
@@ -1187,12 +970,13 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         }
         await MainActor.run {
             let pb = NSPasteboard.general
-            pb.clearContents()
+            pb.prepareForNewContents(with: .currentHostOnly)
             pb.setString(capped, forType: .string)
             self.recordInternalClipboardChangeCount(pb.changeCount)
             if paste {
-                self.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: true, modifiers: .command)
-                self.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: false, modifiers: .command)
+                self.promptTypeQueue.async { [weak self] in
+                    self?.postKeyTap(keyCode: UInt16(kVK_ANSI_V), modifiers: .command)
+                }
             }
         }
     }
@@ -1221,12 +1005,13 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         return await MainActor.run {
             guard NSImage(data: pngData) != nil else { return false }
             let pb = NSPasteboard.general
-            pb.clearContents()
+            pb.prepareForNewContents(with: .currentHostOnly)
             let ok = pb.setData(pngData, forType: .png)
             self.recordInternalClipboardChangeCount(pb.changeCount)
             if ok && paste {
-                self.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: true, modifiers: .command)
-                self.postKeyEvent(keyCode: UInt16(kVK_ANSI_V), keyDown: false, modifiers: .command)
+                self.promptTypeQueue.async { [weak self] in
+                    self?.postKeyTap(keyCode: UInt16(kVK_ANSI_V), modifiers: .command)
+                }
             }
             return ok
         }
@@ -1267,6 +1052,45 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         UInt16(kVK_F9), UInt16(kVK_F10), UInt16(kVK_F11), UInt16(kVK_F12)
     ]
 
+    /// Returns the macOS `CGEventFlags` bit for standalone modifier / `Fn` keys that real keyboards emit as `.flagsChanged`.
+    public static func standaloneModifierFlag(for keyCode: UInt16) -> CGEventFlags? {
+        switch Int(keyCode) {
+        case kVK_Function: return .maskSecondaryFn
+        case kVK_Command, kVK_RightCommand: return .maskCommand
+        case kVK_Option, kVK_RightOption: return .maskAlternate
+        case kVK_Control, kVK_RightControl: return .maskControl
+        case kVK_Shift, kVK_RightShift: return .maskShift
+        default: return nil
+        }
+    }
+
+    public static func isStandaloneModifierKeyCode(_ keyCode: UInt16) -> Bool {
+        standaloneModifierFlag(for: keyCode) != nil
+    }
+
+    /// Computes exact `CGEventFlags` for a standalone modifier `.flagsChanged` event, merging any other held modifiers.
+    public static func standaloneModifierFlags(
+        forKeyCode keyCode: UInt16,
+        keyDown: Bool,
+        otherModifiers: KeyModifiers = [],
+        pressedKeyCodes: Set<UInt16> = []
+    ) -> CGEventFlags {
+        var flags = otherModifiers.cgEventFlags
+        for heldCode in pressedKeyCodes where heldCode != keyCode {
+            if let heldFlag = standaloneModifierFlag(for: heldCode) {
+                flags.insert(heldFlag)
+            }
+        }
+        if let selfFlag = standaloneModifierFlag(for: keyCode) {
+            if keyDown {
+                flags.insert(selfFlag)
+            } else if !pressedKeyCodes.contains(where: { $0 != keyCode && standaloneModifierFlag(for: $0) == selfFlag }) {
+                flags.remove(selfFlag)
+            }
+        }
+        return flags
+    }
+
     public static func effectiveCGEventFlags(forKeyCode keyCode: UInt16, modifiers: KeyModifiers) -> CGEventFlags {
         var flags = modifiers.cgEventFlags
         if secondaryFnKeyCodes.contains(keyCode) {
@@ -1275,19 +1099,67 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
         return flags
     }
 
-    private func postKeyEvent(keyCode: UInt16, keyDown: Bool, modifiers: KeyModifiers, unicodeChar: Character? = nil) {
+    private func postUnicodeChunk(_ units: [UniChar]) {
+        guard !units.isEmpty else { return }
+        var buffer = units
+        if let down = CGEvent(keyboardEventSource: unicodeEventSource, virtualKey: 0, keyDown: true) {
+            down.setIntegerValueField(.eventSourceUserData, value: PrivacyInputFilter.remoteEventMagicTag)
+            down.flags = []
+            down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: &buffer)
+            down.post(tap: .cghidEventTap)
+        }
+        if let up = CGEvent(keyboardEventSource: unicodeEventSource, virtualKey: 0, keyDown: false) {
+            up.setIntegerValueField(.eventSourceUserData, value: PrivacyInputFilter.remoteEventMagicTag)
+            up.flags = []
+            up.post(tap: .cghidEventTap)
+        }
+    }
+
+    public static func makeKeyEvent(
+        keyCode: UInt16,
+        keyDown: Bool,
+        modifiers: KeyModifiers = [],
+        pressedKeyCodes: Set<UInt16> = [],
+        unicodeChar: Character? = nil
+    ) -> CGEvent? {
         guard let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(keyCode), keyDown: keyDown) else {
-            return
+            return nil
         }
         event.setIntegerValueField(.eventSourceUserData, value: PrivacyInputFilter.remoteEventMagicTag)
-        event.flags = Self.effectiveCGEventFlags(forKeyCode: keyCode, modifiers: modifiers)
-        if let unicodeChar {
-            var utf16 = Array(String(unicodeChar).utf16)
-            if !utf16.isEmpty {
-                event.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+        if isStandaloneModifierKeyCode(keyCode) {
+            event.type = .flagsChanged
+            event.flags = standaloneModifierFlags(
+                forKeyCode: keyCode,
+                keyDown: keyDown,
+                otherModifiers: modifiers,
+                pressedKeyCodes: pressedKeyCodes
+            )
+        } else {
+            event.flags = effectiveCGEventFlags(forKeyCode: keyCode, modifiers: modifiers)
+            if let unicodeChar {
+                var utf16 = Array(String(unicodeChar).utf16)
+                if !utf16.isEmpty {
+                    event.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+                }
             }
         }
-        event.post(tap: .cghidEventTap)
+        return event
+    }
+
+    private func postKeyEvent(
+        keyCode: UInt16,
+        keyDown: Bool,
+        modifiers: KeyModifiers,
+        pressedKeyCodes: Set<UInt16> = [],
+        unicodeChar: Character? = nil
+    ) {
+        Self.makeKeyEvent(
+            keyCode: keyCode,
+            keyDown: keyDown,
+            modifiers: modifiers,
+            pressedKeyCodes: pressedKeyCodes,
+            unicodeChar: unicodeChar
+        )?.post(tap: .cghidEventTap)
     }
 
     private func cgDownMapping(for button: RemoteMouseButton) -> (CGEventType, CGMouseButton) {

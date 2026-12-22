@@ -14,6 +14,10 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 BUILD_CONFIG="release"
 SKIP_SWIFT=0
 ICONS_ONLY=0
+SYNC_IOS_ICON="${SYNC_IOS_ICON:-0}"
+APP_VERSION="${APP_VERSION:-1.0.0}"
+APP_BUILD="${APP_BUILD:-11}"
+APP_BUNDLE_ID="${APP_BUNDLE_ID:-com.sunwujie.JustRemote}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,8 +33,13 @@ while [[ $# -gt 0 ]]; do
       ICONS_ONLY=1
       shift
       ;;
+    --sync-ios-icon)
+      SYNC_IOS_ICON=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--debug] [--skip-swift] [--icons-only]"
+      echo "Usage: $0 [--debug] [--skip-swift] [--icons-only] [--sync-ios-icon]"
+      echo "Env: APP_VERSION (1.0.0), APP_BUILD (11), APP_BUNDLE_ID (com.sunwujie.JustRemote), SYNC_IOS_ICON (0|1)"
       exit 0
       ;;
     *)
@@ -344,21 +353,18 @@ ICONSET_DIR="$TMP_ICON_DIR/AppIcon.iconset"
 MENUBAR_ICON_DIR="$TMP_ICON_DIR/menubar"
 
 IOS_ICON_TARGET=""
-if [[ -d "$IOS_APPICON_DIR" ]]; then
+if [[ "$ICONS_ONLY" -eq 1 || "$SYNC_IOS_ICON" -eq 1 ]]; then
   IOS_ICON_TARGET="$IOS_APPICON_DIR/AppIcon.png"
 fi
 
 if [[ "$ICONS_ONLY" -eq 1 ]]; then
-  if [[ -z "$IOS_ICON_TARGET" ]]; then
-    IOS_ICON_TARGET="$IOS_APPICON_DIR/AppIcon.png"
-  fi
   log "Generating procedural vector iOS 1024x1024 AppIcon.png..."
   generate_icons "" "$IOS_ICON_TARGET" ""
   log "Done: $IOS_ICON_TARGET"
   exit 0
 fi
 
-# 1. Generate 100% procedural CoreGraphics vector icons (macOS .icns + iOS 1024x1024 + MenuBarIcon@2x)
+# 1. Generate 100% procedural CoreGraphics vector icons (macOS .icns + MenuBarIcon@2x; iOS icon only when --sync-ios-icon)
 log "Generating procedural vector Apple icons & Menu Bar template..."
 generate_icons "$ICONSET_DIR" "$IOS_ICON_TARGET" "$MENUBAR_ICON_DIR"
 
@@ -429,6 +435,27 @@ cp "$MENUBAR_ICON_DIR/MenuBarIcon.png" "$RESOURCES_DIR/MenuBarIcon.png"
 cp "$MENUBAR_ICON_DIR/MenuBarIcon@2x.png" "$RESOURCES_DIR/MenuBarIcon@2x.png"
 cp "$ROOT_DIR/docs/licenses/Sparkle.txt" "$RESOURCES_DIR/Sparkle-LICENSE.txt"
 
+# Build embedded CoreAudio AudioServerPlugIn (`JustRemoteMic.driver`) into Resources
+DRIVER_SRC_DIR="$MACOS_DIR/Driver/JustRemoteMic"
+DRIVER_BUNDLE_DIR="$RESOURCES_DIR/JustRemoteMic.driver"
+if [[ -f "$DRIVER_SRC_DIR/JustRemoteMic.c" && -f "$DRIVER_SRC_DIR/Info.plist" ]]; then
+  log "Compiling embedded JustRemoteMic.driver (CoreAudio AudioServerPlugIn)..."
+  mkdir -p "$DRIVER_BUNDLE_DIR/Contents/MacOS"
+  cp "$DRIVER_SRC_DIR/Info.plist" "$DRIVER_BUNDLE_DIR/Contents/Info.plist"
+  if ! clang -std=c11 -O2 -Wall -Wextra -bundle \
+      -arch arm64 -arch x86_64 -mmacosx-version-min=14.0 \
+      -framework CoreAudio -framework CoreFoundation \
+      "$DRIVER_SRC_DIR/JustRemoteMic.c" \
+      -o "$DRIVER_BUNDLE_DIR/Contents/MacOS/JustRemoteMic" 2>/dev/null; then
+    log "Universal driver compile unavailable; falling back to host arch ($(uname -m))..."
+    clang -std=c11 -O2 -Wall -Wextra -bundle \
+      -mmacosx-version-min=14.0 \
+      -framework CoreAudio -framework CoreFoundation \
+      "$DRIVER_SRC_DIR/JustRemoteMic.c" \
+      -o "$DRIVER_BUNDLE_DIR/Contents/MacOS/JustRemoteMic"
+  fi
+fi
+
 # Localized macOS bundle display names & privacy strings (zh-Hans: 轻远控 / en: JustRemote)
 mkdir -p "$RESOURCES_DIR/zh-Hans.lproj" "$RESOURCES_DIR/en.lproj"
 
@@ -494,7 +521,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST_EOF
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.sunwujie.JustRemote</string>
+    <string>${APP_BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -502,9 +529,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST_EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>10</string>
+    <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -580,6 +607,8 @@ sign_item "$SPARKLE_FW/Versions/B/XPCServices/Downloader.xpc"
 sign_item "$SPARKLE_FW/Versions/B/Autoupdate"
 sign_item "$SPARKLE_FW/Versions/B/Updater.app"
 sign_item "$SPARKLE_FW"
+sign_item "$RESOURCES_DIR/JustRemoteMic.driver/Contents/MacOS/JustRemoteMic"
+sign_item "$RESOURCES_DIR/JustRemoteMic.driver"
 sign_item "$MACOS_BIN_DIR/$APP_NAME"
 sign_item "$APP_DIR"
 

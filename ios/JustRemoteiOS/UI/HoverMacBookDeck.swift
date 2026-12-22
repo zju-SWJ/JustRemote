@@ -9,16 +9,11 @@ struct HoverMacBookDeck: View {
     @ObservedObject var hostStore: HostStore
     var isVoiceListening: Bool = false
     var isSystemKeyboardActive: Bool = false
-    let onToggleNativeKeyboard: () -> Void
-    let onToggleVoiceDictation: () -> Void
-    let onPasteFromPhone: () -> Void
-    let onSendFile: () -> Void
-    let onMissionControl: () -> Void
-    let onOpenControlSheet: () -> Void
+    var bottomSafeAreaInset: CGFloat = 0
+    let onExecuteAction: (CapsuleActionID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var stickyModifiers: Set<String> = []
-    @State private var fnLayerActive: Bool = false
+    @State private var modifierPolicy = HoverModifierKeyPolicy()
     @State private var capsLockActive: Bool = false
 
     private var isDark: Bool { colorScheme == .dark }
@@ -68,14 +63,14 @@ struct HoverMacBookDeck: View {
 
             // Recessed matte-black OLED Touch Bar strip
             Group {
-                if fnLayerActive {
+                if modifierPolicy.isFnActive {
                     HStack(spacing: 2) {
                         ForEach(1...12, id: \.self) { index in
                             let keyName = "F\(index)"
                             Button {
                                 HapticFeedback.light()
                                 sendKeyWithSticky(key: keyName, code: keyName, extraModifiers: [])
-                                fnLayerActive = false
+                                modifierPolicy.fnLayerActive = false
                             } label: {
                                 Text(verbatim: keyName)
                                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
@@ -88,128 +83,41 @@ struct HoverMacBookDeck: View {
                     }
                     .padding(3)
                 } else {
-                    HStack(spacing: 5) {
-                        // Left Input Group: Native System IME + Direct Voice-to-Text
-                        touchBarPill(
-                            title: L10n.tr("输入", "IME", language: lang),
-                            systemImage: "character.cursor.ibeam",
-                            fill: isSystemKeyboardActive ? Color.accentColor : Color(white: 0.22),
-                            accessibilityLabel: L10n.tr("系统输入法", "System Keyboard", language: lang)
-                        ) {
-                            HapticFeedback.light()
-                            onToggleNativeKeyboard()
-                        }
+                    HStack(spacing: 4) {
+                        // Pixel-art Cream British Shorthair flanking left edge of the customizable OLED strip
+                        TouchBarPixelPet(species: .creamBritishShorthair, language: lang)
 
-                        Button {
-                            onToggleVoiceDictation()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "mic.fill")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .symbolEffect(.pulse, isActive: isVoiceListening)
-                                Text(L10n.tr("语音", "Voice", language: lang))
-                                    .font(.system(size: 11, weight: .medium))
+                        // Customizable OLED Touch Bar action items (centered when <= 8 fit; smooth horizontal scroll otherwise)
+                        GeometryReader { stripGeo in
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(hostStore.preferences.touchBarLayout.items) { action in
+                                        touchBarDynamicButton(for: action)
+                                    }
+                                }
+                                .frame(minWidth: stripGeo.size.width, alignment: .center)
+                                .frame(height: stripGeo.size.height)
                             }
-                            .foregroundStyle(.white.opacity(0.95))
-                            .padding(.horizontal, 9)
-                            .frame(maxHeight: .infinity)
-                            .background(
-                                isVoiceListening ? Color.red.opacity(0.88) : Color(white: 0.22),
-                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            )
-                            .padding(.vertical, 3)
+                            .scrollBounceBehavior(.basedOnSize)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isVoiceListening
-                                            ? L10n.tr("完成语音输入并填入", "Finish Voice Input & Insert", language: lang)
-                                            : L10n.tr("语音转文字", "Voice to Text", language: lang))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        Spacer(minLength: 2)
-
-                        // Pixel-art Cream British Shorthair divider between Input group and Action group
-                        TouchBarPixelPet(species: .creamBritishShorthair)
-
-                        Spacer(minLength: 2)
-
-                        // Center Touch Bar Quick Actions (high-frequency phone-to-Mac & macOS desktop actions not on a single ANSI key)
-                        touchBarPill(
-                            title: L10n.tr("粘贴", "Paste", language: lang),
-                            systemImage: "doc.on.clipboard",
-                            accessibilityLabel: L10n.tr("粘贴到 Mac", "Paste to Mac", language: lang)
-                        ) {
-                            onPasteFromPhone()
-                        }
+                        // Pixel-art Border Collie flanking right edge before fixed Keyboard Deck Toggle
+                        TouchBarPixelPet(species: .borderCollie, language: lang)
 
                         touchBarPill(
-                            title: L10n.tr("文件", "File", language: lang),
-                            systemImage: "arrow.up.doc",
-                            accessibilityLabel: L10n.tr("发送文件到 Mac", "Send File to Mac", language: lang)
+                            systemImage: isKeyboardVisible ? "keyboard.chevron.compact.down" : "rectangle.bottomhalf.inset.filled",
+                            fill: nil,
+                            foreground: .white.opacity(0.86),
+                            accessibilityLabel: isKeyboardVisible
+                                ? L10n.tr("收起键盘", "Hide Keyboard", language: lang)
+                                : L10n.tr("显示键盘", "Show Keyboard", language: lang)
                         ) {
-                            onSendFile()
-                        }
-
-                        touchBarPill(
-                            title: L10n.tr("调度", "Spaces", language: lang),
-                            systemImage: "rectangle.3.group",
-                            accessibilityLabel: L10n.tr("调度中心", "Mission Control", language: lang)
-                        ) {
-                            onMissionControl()
-                        }
-
-                        Spacer(minLength: 2)
-
-                        // Pixel-art Border Collie divider between Action group and Control Strip
-                        TouchBarPixelPet(species: .borderCollie)
-
-                        Spacer(minLength: 2)
-
-                        Button {
-                            HapticFeedback.selection()
-                            client.toggleAudioMute()
-                        } label: {
-                            Image(systemName: client.isAudioMuted ? "speaker.slash" : "speaker.wave.2.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(client.isAudioMuted ? Color.white.opacity(0.82) : Color.accentColor)
-                                .frame(width: 30)
-                                .frame(maxHeight: .infinity)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(client.isAudioMuted
-                                            ? L10n.tr("取消静音", "Unmute Audio", language: lang)
-                                            : L10n.tr("静音", "Mute Audio", language: lang))
-
-                        Button {
                             HapticFeedback.selection()
                             withAnimation(.snappy(duration: 0.24)) {
                                 hostStore.preferences.hoverKeyboardCollapsed.toggle()
                             }
-                        } label: {
-                            Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "rectangle.bottomhalf.inset.filled")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 30)
-                                .frame(maxHeight: .infinity)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(isKeyboardVisible
-                                            ? L10n.tr("隐藏键盘", "Hide Keyboard", language: lang)
-                                            : L10n.tr("显示键盘", "Show Keyboard", language: lang))
-
-                        Button {
-                            HapticFeedback.light()
-                            onOpenControlSheet()
-                        } label: {
-                            Image(systemName: "gearshape")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.86))
-                                .frame(width: 30)
-                                .frame(maxHeight: .infinity)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("设置", "Settings", language: lang))
                     }
                     .padding(.horizontal, 4)
                 }
@@ -232,29 +140,137 @@ struct HoverMacBookDeck: View {
                 .overlay(recess.strokeBorder(.black.opacity(0.85), lineWidth: 0.75))
                 .shadow(color: .white.opacity(isDark ? 0.16 : 0.48), radius: 0.5, y: 0.8)
         }
-        .animation(.snappy(duration: 0.18), value: fnLayerActive)
+        .animation(.snappy(duration: 0.18), value: modifierPolicy.isFnActive)
+    }
+
+    @ViewBuilder
+    private func touchBarDynamicButton(for action: CapsuleActionID) -> some View {
+        let title = action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
+
+        if case .shortcut(let shortcutID) = action,
+           let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID),
+           item.isHoldableModifierShortcut,
+           case .shortcut(let key, let code, _) = item.kind {
+            HoldableCapsuleShortcutButton(
+                client: client,
+                title: title,
+                key: key,
+                code: code
+            ) { isHeld in
+                touchBarShortcutBadge(for: shortcutID, isHeld: isHeld)
+            }
+        } else if case .shortcut(let shortcutID) = action {
+            Button {
+                onExecuteAction(action)
+            } label: {
+                touchBarShortcutBadge(for: shortcutID, isHeld: false)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+        } else if action == .connectionStatus {
+            let dotColor = CapsuleActionPresentation.connectionStatusColor(client: client)
+            Button {
+                onExecuteAction(action)
+            } label: {
+                StatusPulseDot(color: dotColor, outerSize: 13, innerSize: 7.5, frameSize: 14)
+                    .frame(width: 34)
+                    .frame(maxHeight: .infinity)
+                    .background {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color(white: 0.22))
+                            .padding(.vertical, 3)
+                    }
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityValue(CapsuleActionPresentation.accessibilityValue(for: action, client: client, language: lang))
+        } else {
+            let active = CapsuleActionPresentation.isActive(
+                action,
+                client: client,
+                hostStore: hostStore,
+                isVoiceListening: isVoiceListening,
+                isNativeKeyboardActive: isSystemKeyboardActive
+            )
+            let style = CapsuleActionPresentation.style(for: action, isActive: active, defaultColor: .white.opacity(0.94))
+            let pillFill: Color = {
+                if active && (action == .voice || action == .phoneMic) {
+                    return Color.red.opacity(0.88)
+                }
+                if active && action == .keyboard {
+                    return Color.accentColor
+                }
+                if active && action == .lockInput {
+                    return Color.orange.opacity(0.85)
+                }
+                return Color(white: 0.22)
+            }()
+            let iconColor: Color = {
+                if active && (action == .voice || action == .phoneMic || action == .keyboard || action == .lockInput) {
+                    return .white
+                }
+                return style.color
+            }()
+            let symbolName: String = {
+                if action == .keyboard && !active {
+                    return "character.cursor.ibeam"
+                }
+                return action.systemImage(isActive: active)
+            }()
+
+            touchBarPill(
+                systemImage: symbolName,
+                fill: pillFill,
+                foreground: iconColor,
+                pulse: style.pulse,
+                accessibilityLabel: title
+            ) {
+                onExecuteAction(action)
+            }
+            .accessibilityAddTraits(active ? .isSelected : [])
+        }
+    }
+
+    private func touchBarShortcutBadge(for shortcutID: String, isHeld: Bool) -> some View {
+        Text(verbatim: CapsuleShortcutFormatter.badge(for: shortcutID, in: hostStore.preferences))
+            .font(.system(size: 11, weight: .semibold, design: .rounded))
+            .foregroundStyle(.white.opacity(0.96))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 34)
+            .frame(maxHeight: .infinity)
+            .background {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isHeld ? Color.accentColor : Color(white: 0.22))
+                    .padding(.vertical, 3)
+            }
+            .contentShape(Rectangle())
     }
 
     private func touchBarPill(
-        title: String,
         systemImage: String,
-        fill: Color = Color(white: 0.22),
+        fill: Color? = Color(white: 0.22),
+        foreground: Color = .white.opacity(0.94),
+        pulse: Bool = false,
         accessibilityLabel: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 10.5, weight: .semibold))
-                Text(verbatim: title)
-                    .font(.system(size: 11, weight: .medium))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.white.opacity(0.94))
-            .padding(.horizontal, 9)
-            .frame(maxHeight: .infinity)
-            .background(fill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .padding(.vertical, 3)
+            Image(systemName: systemImage)
+                .font(.system(size: fill == nil ? 12 : 11.5, weight: .semibold))
+                .symbolEffect(.pulse, isActive: pulse)
+                .foregroundStyle(foreground)
+                .frame(width: fill == nil ? 32 : 34)
+                .frame(maxHeight: .infinity)
+                .background {
+                    if let fill {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(fill)
+                            .padding(.vertical, 3)
+                    }
+                }
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
@@ -266,7 +282,7 @@ struct HoverMacBookDeck: View {
         GeometryReader { geo in
             // Generous brushed-aluminum clearance below the physical Duo hinge crease (mirrors real MacBook Pro top bezel)
             let topPad: CGFloat = 18
-            let bottomPad: CGFloat = max(geo.safeAreaInsets.bottom, 10)
+            let bottomPad: CGFloat = max(bottomSafeAreaInset, geo.safeAreaInsets.bottom, 10)
             let touchBarH: CGFloat = 34
             let touchBarGap: CGFloat = 4.5
             let spacing: CGFloat = 7
@@ -298,14 +314,22 @@ struct HoverMacBookDeck: View {
                 VStack(spacing: isKeyboardVisible ? spacing : 0) {
                     if isKeyboardVisible {
                         MacBookANSIKeyboard(
-                            stickyModifiers: $stickyModifiers,
-                            fnLayerActive: $fnLayerActive,
+                            modifierPolicy: $modifierPolicy,
                             capsLockActive: $capsLockActive,
                             onSendKeyCombo: { key, code, extra, preserveSticky in
                                 sendKeyWithSticky(key: key, code: code, extraModifiers: extra, preserveSticky: preserveSticky)
                             },
+                            onModifierKeyChange: { spec, isDown in
+                                guard client.connectionState.isConnected else { return }
+                                if isDown {
+                                    guard !client.isObserveOnly else { return }
+                                    client.sendKeyDown(key: spec.key, code: spec.code, modifiers: [])
+                                } else {
+                                    client.sendKeyUp(key: spec.key, code: spec.code, modifiers: [])
+                                }
+                            },
                             onClearStickyModifiers: {
-                                stickyModifiers.removeAll()
+                                modifierPolicy.stickyModifiers.removeAll()
                             },
                             onToggleCapsLock: {
                                 // Pure local Shift-Lock so letter case never cancels macOS CapsLock or leaves Mac stuck in CapsLock after disconnect.
@@ -351,15 +375,26 @@ struct HoverMacBookDeck: View {
             .animation(.snappy(duration: 0.22), value: isSystemKeyboardActive)
             .onChange(of: isKeyboardVisible) { _, visible in
                 if !visible {
-                    fnLayerActive = false
-                    stickyModifiers.removeAll()
+                    releaseAllHeldModifiers(clearStickyAndFn: true)
                 }
             }
             .onChange(of: isSystemKeyboardActive) { _, active in
                 if active {
-                    fnLayerActive = false
-                    stickyModifiers.removeAll()
+                    releaseAllHeldModifiers(clearStickyAndFn: true)
                 }
+            }
+            .onChange(of: client.connectionState.isConnected) { _, connected in
+                if !connected {
+                    releaseAllHeldModifiers(clearStickyAndFn: true, sendKeyUp: false)
+                }
+            }
+            .onChange(of: client.isObserveOnly) { _, observing in
+                if observing {
+                    releaseAllHeldModifiers(clearStickyAndFn: true, sendKeyUp: true)
+                }
+            }
+            .onDisappear {
+                releaseAllHeldModifiers(clearStickyAndFn: true)
             }
         }
     }
@@ -367,11 +402,123 @@ struct HoverMacBookDeck: View {
     // MARK: - Helpers
 
     private func sendKeyWithSticky(key: String, code: String, extraModifiers: [String], preserveSticky: Bool = false) {
-        let merged = Array(stickyModifiers.symmetricDifference(extraModifiers))
+        let merged = modifierPolicy.consumeForKeyCombo(
+            extraModifiers: extraModifiers,
+            preserveSticky: preserveSticky
+        )
         client.sendKeyCombo(key: key, code: code, modifiers: merged)
+    }
+
+    private func releaseAllHeldModifiers(clearStickyAndFn: Bool, sendKeyUp: Bool = true) {
+        let released = modifierPolicy.releaseAllHeld(clearStickyAndFn: clearStickyAndFn)
+        guard sendKeyUp, client.connectionState.isConnected else { return }
+        for descriptor in released {
+            client.sendKeyUp(key: descriptor.key, code: descriptor.code, modifiers: [])
+        }
+    }
+}
+
+// MARK: - Physical Hold + Double-Tap + Sticky Modifier State Machine for Half-Fold MacBook Keyboard
+
+struct HoverModifierKeyPolicy: Equatable, Sendable {
+    static let holdThreshold: TimeInterval = 0.22
+
+    struct Descriptor: Equatable, Sendable {
+        let key: String
+        let code: String
+        let stickyModifier: String?
+        let isFn: Bool
+    }
+
+    private struct ActivePress: Equatable, Sendable {
+        let descriptor: Descriptor
+        let startedAt: TimeInterval
+        var chordedWithOtherKey: Bool = false
+    }
+
+    private var activePresses: [String: ActivePress] = [:]
+    var stickyModifiers: Set<String> = []
+    var fnLayerActive: Bool = false
+
+    var heldCodes: Set<String> { Set(activePresses.keys) }
+
+    var heldModifierNames: Set<String> {
+        Set(activePresses.values.compactMap(\.descriptor.stickyModifier))
+    }
+
+    var isFnActive: Bool {
+        fnLayerActive || activePresses.values.contains(where: \.descriptor.isFn)
+    }
+
+    func isModifierActive(_ modifierName: String) -> Bool {
+        stickyModifiers.contains(modifierName) || heldModifierNames.contains(modifierName)
+    }
+
+    func isKeyHighlighted(code: String, stickyModifier: String?, isFn: Bool) -> Bool {
+        if activePresses[code] != nil { return true }
+        if isFn { return fnLayerActive }
+        if let stickyModifier { return stickyModifiers.contains(stickyModifier) }
+        return false
+    }
+
+    /// Registers a physical key press; returns `true` when a real `keyDown` should be sent.
+    @discardableResult
+    mutating func beginPress(_ descriptor: Descriptor, at now: TimeInterval) -> Bool {
+        guard activePresses[descriptor.code] == nil else { return false }
+        activePresses[descriptor.code] = ActivePress(descriptor: descriptor, startedAt: now)
+        return true
+    }
+
+    /// Marks all physically held modifiers as chorded with another key and returns the effective
+    /// modifier list (`(sticky ∪ held) Δ extraModifiers`) while clearing sticky state unless preserved.
+    mutating func consumeForKeyCombo(
+        extraModifiers: [String],
+        preserveSticky: Bool
+    ) -> [String] {
+        for code in activePresses.keys {
+            activePresses[code]?.chordedWithOtherKey = true
+        }
+        let activeMods = stickyModifiers.union(heldModifierNames)
+        let merged = Array(activeMods.symmetricDifference(extraModifiers))
         if !preserveSticky && !stickyModifiers.isEmpty {
             stickyModifiers.removeAll()
         }
+        return merged
+    }
+
+    /// Ends a physical press idempotently; returns the descriptor when a matching `keyUp` should be sent.
+    /// Short taps (`< holdThreshold`) that were not chorded toggle sticky / Fn layer when `allowStickyToggle` is true.
+    @discardableResult
+    mutating func endPress(
+        code: String,
+        at now: TimeInterval,
+        allowStickyToggle: Bool = true
+    ) -> Descriptor? {
+        guard let press = activePresses.removeValue(forKey: code) else { return nil }
+        let heldDuration = max(0, now - press.startedAt)
+        if allowStickyToggle && !press.chordedWithOtherKey && heldDuration < Self.holdThreshold {
+            if press.descriptor.isFn {
+                fnLayerActive.toggle()
+            } else if let mod = press.descriptor.stickyModifier {
+                if stickyModifiers.contains(mod) {
+                    stickyModifiers.remove(mod)
+                } else {
+                    stickyModifiers.insert(mod)
+                }
+            }
+        }
+        return press.descriptor
+    }
+
+    /// Releases every currently held modifier idempotently (anti-stuck-key on lifecycle/mode transitions).
+    mutating func releaseAllHeld(clearStickyAndFn: Bool = false) -> [Descriptor] {
+        let released = activePresses.values.map(\.descriptor)
+        activePresses.removeAll()
+        if clearStickyAndFn {
+            stickyModifiers.removeAll()
+            fnLayerActive = false
+        }
+        return released
     }
 }
 
@@ -397,15 +544,16 @@ private struct TouchBarPixelPet: View {
             }
         }
 
-        var accessibilityTitle: String {
+        func accessibilityTitle(in language: AppLanguage) -> String {
             switch self {
-            case .creamBritishShorthair: return "Cream British Shorthair"
-            case .borderCollie: return "Border Collie"
+            case .creamBritishShorthair: return L10n.tr("奶油英短", "Cream British Shorthair", language: language)
+            case .borderCollie: return L10n.tr("边牧", "Border Collie", language: language)
             }
         }
     }
 
     let species: Species
+    var language: AppLanguage = .system
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var wiggleAngle: Double = 0
@@ -454,12 +602,12 @@ private struct TouchBarPixelPet: View {
                         .transition(.scale.combined(with: .opacity))
                 }
             }
-            .frame(width: 34, height: 28)
+            .frame(width: 28, height: 28)
             .clipped()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(species.accessibilityTitle)
+        .accessibilityLabel(species.accessibilityTitle(in: language))
         .onDisappear {
             interactionTask?.cancel()
             interactionTask = nil
@@ -519,80 +667,64 @@ private struct MacKeySpec: Identifiable {
         self.weight = weight
         self.accessibilityLabel = accessibilityLabel ?? label
     }
+    static func ansi(_ ch: Character, weight: CGFloat = 1.0) -> MacKeySpec {
+        let entry = ANSIKeyMap.entry(forBaseCharacter: ch)!
+        let isLetter = ch.isASCII && ch.isLetter
+        return MacKeySpec(
+            label: entry.key,
+            shiftLabel: entry.shiftSymbol,
+            key: entry.key,
+            code: entry.code,
+            kind: isLetter ? .letter : .symbol,
+            weight: weight
+        )
+    }
+
+    var modifierDescriptor: HoverModifierKeyPolicy.Descriptor? {
+        switch kind {
+        case .modifier(let mod):
+            return HoverModifierKeyPolicy.Descriptor(key: key, code: code, stickyModifier: mod, isFn: false)
+        case .fnToggle:
+            return HoverModifierKeyPolicy.Descriptor(key: key, code: code, stickyModifier: nil, isFn: true)
+        default:
+            return nil
+        }
+    }
 }
 
 private struct MacBookANSIKeyboard: View {
-    @Binding var stickyModifiers: Set<String>
-    @Binding var fnLayerActive: Bool
+    @Binding var modifierPolicy: HoverModifierKeyPolicy
     @Binding var capsLockActive: Bool
     let onSendKeyCombo: (String, String, [String], Bool) -> Void
+    let onModifierKeyChange: (MacKeySpec, Bool) -> Void
     let onClearStickyModifiers: () -> Void
     let onToggleCapsLock: () -> Void
 
     private static let rows: [[MacKeySpec]] = [
-        // Row 1 (14 keys — Exact MacBook Pro ANSI Number Row, now that `esc` lives on the Touch Bar above!)
+        // Row 1 (14 keys — Exact MacBook Pro ANSI Number Row, driven by shared `ANSIKeyMap`)
         [
-            MacKeySpec(label: "`", shiftLabel: "~", key: "`", code: "Backquote", kind: .symbol),
-            MacKeySpec(label: "1", shiftLabel: "!", key: "1", code: "Digit1", kind: .symbol),
-            MacKeySpec(label: "2", shiftLabel: "@", key: "2", code: "Digit2", kind: .symbol),
-            MacKeySpec(label: "3", shiftLabel: "#", key: "3", code: "Digit3", kind: .symbol),
-            MacKeySpec(label: "4", shiftLabel: "$", key: "4", code: "Digit4", kind: .symbol),
-            MacKeySpec(label: "5", shiftLabel: "%", key: "5", code: "Digit5", kind: .symbol),
-            MacKeySpec(label: "6", shiftLabel: "^", key: "6", code: "Digit6", kind: .symbol),
-            MacKeySpec(label: "7", shiftLabel: "&", key: "7", code: "Digit7", kind: .symbol),
-            MacKeySpec(label: "8", shiftLabel: "*", key: "8", code: "Digit8", kind: .symbol),
-            MacKeySpec(label: "9", shiftLabel: "(", key: "9", code: "Digit9", kind: .symbol),
-            MacKeySpec(label: "0", shiftLabel: ")", key: "0", code: "Digit0", kind: .symbol),
-            MacKeySpec(label: "-", shiftLabel: "_", key: "-", code: "Minus", kind: .symbol),
-            MacKeySpec(label: "=", shiftLabel: "+", key: "=", code: "Equal", kind: .symbol),
+            .ansi("`"), .ansi("1"), .ansi("2"), .ansi("3"), .ansi("4"), .ansi("5"),
+            .ansi("6"), .ansi("7"), .ansi("8"), .ansi("9"), .ansi("0"), .ansi("-"), .ansi("="),
             MacKeySpec(label: "⌫", fnLabel: "⌦", key: "Backspace", code: "Backspace", fnKey: "Delete", fnCode: "Delete", kind: .action, weight: 1.65, accessibilityLabel: "Delete"),
         ],
         // Row 2 (14 keys — Exact MacBook QWERTY)
         [
             MacKeySpec(label: "⇥", key: "Tab", code: "Tab", kind: .action, weight: 1.5, accessibilityLabel: "Tab"),
-            MacKeySpec(label: "q", shiftLabel: "Q", key: "q", code: "KeyQ"),
-            MacKeySpec(label: "w", shiftLabel: "W", key: "w", code: "KeyW"),
-            MacKeySpec(label: "e", shiftLabel: "E", key: "e", code: "KeyE"),
-            MacKeySpec(label: "r", shiftLabel: "R", key: "r", code: "KeyR"),
-            MacKeySpec(label: "t", shiftLabel: "T", key: "t", code: "KeyT"),
-            MacKeySpec(label: "y", shiftLabel: "Y", key: "y", code: "KeyY"),
-            MacKeySpec(label: "u", shiftLabel: "U", key: "u", code: "KeyU"),
-            MacKeySpec(label: "i", shiftLabel: "I", key: "i", code: "KeyI"),
-            MacKeySpec(label: "o", shiftLabel: "O", key: "o", code: "KeyO"),
-            MacKeySpec(label: "p", shiftLabel: "P", key: "p", code: "KeyP"),
-            MacKeySpec(label: "[", shiftLabel: "{", key: "[", code: "BracketLeft", kind: .symbol),
-            MacKeySpec(label: "]", shiftLabel: "}", key: "]", code: "BracketRight", kind: .symbol),
-            MacKeySpec(label: "\\", shiftLabel: "|", key: "\\", code: "Backslash", kind: .symbol, weight: 1.15),
+            .ansi("q"), .ansi("w"), .ansi("e"), .ansi("r"), .ansi("t"), .ansi("y"),
+            .ansi("u"), .ansi("i"), .ansi("o"), .ansi("p"), .ansi("["), .ansi("]"), .ansi("\\", weight: 1.15),
         ],
         // Row 3 (13 keys — Exact MacBook ASDF + CapsLock + Return)
         [
             MacKeySpec(label: "⇪", key: "CapsLock", code: "CapsLock", kind: .capsLock, weight: 1.75, accessibilityLabel: "Caps Lock"),
-            MacKeySpec(label: "a", shiftLabel: "A", key: "a", code: "KeyA"),
-            MacKeySpec(label: "s", shiftLabel: "S", key: "s", code: "KeyS"),
-            MacKeySpec(label: "d", shiftLabel: "D", key: "d", code: "KeyD"),
-            MacKeySpec(label: "f", shiftLabel: "F", key: "f", code: "KeyF"),
-            MacKeySpec(label: "g", shiftLabel: "G", key: "g", code: "KeyG"),
-            MacKeySpec(label: "h", shiftLabel: "H", key: "h", code: "KeyH"),
-            MacKeySpec(label: "j", shiftLabel: "J", key: "j", code: "KeyJ"),
-            MacKeySpec(label: "k", shiftLabel: "K", key: "k", code: "KeyK"),
-            MacKeySpec(label: "l", shiftLabel: "L", key: "l", code: "KeyL"),
-            MacKeySpec(label: ";", shiftLabel: ":", key: ";", code: "Semicolon", kind: .symbol),
-            MacKeySpec(label: "'", shiftLabel: "\"", key: "'", code: "Quote", kind: .symbol),
+            .ansi("a"), .ansi("s"), .ansi("d"), .ansi("f"), .ansi("g"), .ansi("h"),
+            .ansi("j"), .ansi("k"), .ansi("l"), .ansi(";"), .ansi("'"),
             MacKeySpec(label: "↵", key: "Enter", code: "Enter", kind: .action, weight: 1.9, accessibilityLabel: "Return"),
         ],
         // Row 4 (12 keys — Exact MacBook ZXCV + Dual Shift)
         [
             MacKeySpec(id: "ShiftLeft", label: "⇧", key: "Shift", code: "ShiftLeft", kind: .modifier("shift"), weight: 2.25, accessibilityLabel: "Shift"),
-            MacKeySpec(label: "z", shiftLabel: "Z", key: "z", code: "KeyZ"),
-            MacKeySpec(label: "x", shiftLabel: "X", key: "x", code: "KeyX"),
-            MacKeySpec(label: "c", shiftLabel: "C", key: "c", code: "KeyC"),
-            MacKeySpec(label: "v", shiftLabel: "V", key: "v", code: "KeyV"),
-            MacKeySpec(label: "b", shiftLabel: "B", key: "b", code: "KeyB"),
-            MacKeySpec(label: "n", shiftLabel: "N", key: "n", code: "KeyN"),
-            MacKeySpec(label: "m", shiftLabel: "M", key: "m", code: "KeyM"),
-            MacKeySpec(label: ",", shiftLabel: "<", key: ",", code: "Comma", kind: .symbol),
-            MacKeySpec(label: ".", shiftLabel: ">", key: ".", code: "Period", kind: .symbol),
-            MacKeySpec(label: "/", shiftLabel: "?", key: "/", code: "Slash", kind: .symbol),
+            .ansi("z"), .ansi("x"), .ansi("c"), .ansi("v"), .ansi("b"), .ansi("n"), .ansi("m"),
+            .ansi(","), .ansi("."), .ansi("/"),
             MacKeySpec(id: "ShiftRight", label: "⇧", key: "Shift", code: "ShiftRight", kind: .modifier("shift"), weight: 2.25, accessibilityLabel: "Right Shift"),
         ],
         // Row 5 (10 slots — Exact MacBook Bottom Row: fn | ⌃ | ⌥ | ⌘ | Space | ⌘ | ⌥ | ← | ↑/↓ | →)
@@ -648,24 +780,20 @@ private struct MacBookANSIKeyboard: View {
         let halfH = max((rowHeight - 2) * 0.5, 11)
         switch spec.kind {
         case .halfBottomArrow:
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                MacKeycapButton(
-                    title: spec.label,
-                    secondaryTopLabel: nil,
-                    isActive: false,
-                    isFunctionKey: true,
-                    isSpaceKey: false,
-                    compactFont: true,
-                    supportsRepeat: true,
-                    onRelease: { onClearStickyModifiers() }
-                ) { isRepeat in
-                    handleKeyTap(spec, haptic: !isRepeat, preserveSticky: true)
-                }
-                .frame(width: width, height: halfH)
+            MacKeycapButton(
+                title: spec.label,
+                secondaryTopLabel: nil,
+                isActive: false,
+                isFunctionKey: true,
+                isSpaceKey: false,
+                compactFont: true,
+                bottomVisualHeight: halfH,
+                gestureMode: .repeating,
+                onRelease: { onClearStickyModifiers() }
+            ) { isRepeat in
+                handleKeyTap(spec, haptic: !isRepeat, preserveSticky: true)
             }
             .frame(width: width, height: rowHeight)
-            .contentShape(Rectangle())
             .accessibilityLabel(spec.accessibilityLabel)
 
         case .stackedUpDownArrows:
@@ -677,7 +805,7 @@ private struct MacBookANSIKeyboard: View {
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
-                    supportsRepeat: true,
+                    gestureMode: .repeating,
                     onRelease: { onClearStickyModifiers() }
                 ) { isRepeat in
                     if !isRepeat {
@@ -695,7 +823,7 @@ private struct MacBookANSIKeyboard: View {
                     isFunctionKey: true,
                     isSpaceKey: false,
                     compactFont: true,
-                    supportsRepeat: true,
+                    gestureMode: .repeating,
                     onRelease: { onClearStickyModifiers() }
                 ) { isRepeat in
                     if !isRepeat {
@@ -710,14 +838,19 @@ private struct MacBookANSIKeyboard: View {
 
         default:
             let repeatable = (spec.code == "Backspace")
+            let isHoldableModifier = (spec.modifierDescriptor != nil)
+            let mode: MacKeycapButton.GestureMode = isHoldableModifier ? .holdable : (repeatable ? .repeating : .tap)
             MacKeycapButton(
                 title: primaryTitle(for: spec),
                 secondaryTopLabel: secondaryLegend(for: spec),
                 isActive: isKeyActive(spec),
                 isFunctionKey: isFunctionKey(spec),
                 isSpaceKey: isSpaceKey(spec),
-                compactFont: fnLayerActive && spec.fnLabel != nil,
-                supportsRepeat: repeatable,
+                compactFont: modifierPolicy.isFnActive && spec.fnLabel != nil,
+                gestureMode: mode,
+                onHoldStateChange: isHoldableModifier ? { isDown, allowStickyToggle in
+                    handleModifierPressChange(spec, isDown: isDown, allowStickyToggle: allowStickyToggle)
+                } : nil,
                 onRelease: repeatable ? { onClearStickyModifiers() } : nil
             ) { isRepeat in
                 handleKeyTap(spec, haptic: !isRepeat, preserveSticky: repeatable)
@@ -728,7 +861,7 @@ private struct MacBookANSIKeyboard: View {
     }
 
     private func spokenLabel(for spec: MacKeySpec) -> String {
-        if fnLayerActive, let fnKey = spec.fnKey { return fnKey }
+        if modifierPolicy.isFnActive, let fnKey = spec.fnKey { return fnKey }
         switch spec.kind {
         case .symbol, .letter: return primaryTitle(for: spec)
         default: return spec.accessibilityLabel
@@ -737,10 +870,10 @@ private struct MacBookANSIKeyboard: View {
 
     private func primaryTitle(for spec: MacKeySpec) -> String {
         if case .space = spec.kind { return "" }
-        if fnLayerActive, let fn = spec.fnLabel {
+        if modifierPolicy.isFnActive, let fn = spec.fnLabel {
             return fn
         }
-        let shifted = stickyModifiers.contains("shift")
+        let shifted = modifierPolicy.isModifierActive("shift")
         switch spec.kind {
         case .letter:
             if shifted != capsLockActive, let upper = spec.shiftLabel {
@@ -758,7 +891,7 @@ private struct MacBookANSIKeyboard: View {
     }
 
     private func secondaryLegend(for spec: MacKeySpec) -> String? {
-        guard !fnLayerActive, case .symbol = spec.kind, !stickyModifiers.contains("shift") else {
+        guard !modifierPolicy.isFnActive, case .symbol = spec.kind, !modifierPolicy.isModifierActive("shift") else {
             return nil
         }
         return spec.shiftLabel
@@ -766,17 +899,21 @@ private struct MacBookANSIKeyboard: View {
 
     private func isKeyActive(_ spec: MacKeySpec) -> Bool {
         switch spec.kind {
-        case .modifier(let mod): return stickyModifiers.contains(mod)
-        case .fnToggle: return fnLayerActive
-        case .capsLock: return capsLockActive
-        default: return false
+        case .modifier(let mod):
+            return modifierPolicy.isKeyHighlighted(code: spec.code, stickyModifier: mod, isFn: false)
+        case .fnToggle:
+            return modifierPolicy.isKeyHighlighted(code: spec.code, stickyModifier: nil, isFn: true)
+        case .capsLock:
+            return capsLockActive
+        default:
+            return false
         }
     }
 
     private func isFunctionKey(_ spec: MacKeySpec) -> Bool {
         switch spec.kind {
         case .action, .modifier, .fnToggle, .capsLock, .halfBottomArrow, .stackedUpDownArrows: return true
-        default: return fnLayerActive && spec.fnLabel != nil
+        default: return modifierPolicy.isFnActive && spec.fnLabel != nil
         }
     }
 
@@ -785,21 +922,28 @@ private struct MacBookANSIKeyboard: View {
         return false
     }
 
+    private func handleModifierPressChange(_ spec: MacKeySpec, isDown: Bool, allowStickyToggle: Bool) {
+        guard let descriptor = spec.modifierDescriptor else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if isDown {
+            guard modifierPolicy.beginPress(descriptor, at: now) else { return }
+            HapticFeedback.light()
+            onModifierKeyChange(spec, true)
+        } else {
+            guard modifierPolicy.endPress(code: descriptor.code, at: now, allowStickyToggle: allowStickyToggle) != nil else {
+                return
+            }
+            onModifierKeyChange(spec, false)
+        }
+    }
+
     private func handleKeyTap(_ spec: MacKeySpec, haptic: Bool = true, preserveSticky: Bool = false) {
         switch spec.kind {
-        case .fnToggle:
-            if haptic { HapticFeedback.selection() }
-            fnLayerActive.toggle()
+        case .fnToggle, .modifier:
+            break
         case .capsLock:
             if haptic { HapticFeedback.selection() }
             onToggleCapsLock()
-        case .modifier(let mod):
-            if haptic { HapticFeedback.selection() }
-            if stickyModifiers.contains(mod) {
-                stickyModifiers.remove(mod)
-            } else {
-                stickyModifiers.insert(mod)
-            }
         default:
             if haptic {
                 switch spec.code {
@@ -808,9 +952,9 @@ private struct MacBookANSIKeyboard: View {
                 default: HapticFeedback.light()
                 }
             }
-            if fnLayerActive, let fnKey = spec.fnKey, let fnCode = spec.fnCode {
+            if modifierPolicy.isFnActive, let fnKey = spec.fnKey, let fnCode = spec.fnCode {
                 onSendKeyCombo(fnKey, fnCode, [], false)
-                fnLayerActive = false
+                modifierPolicy.fnLayerActive = false
             } else {
                 var extra: [String] = []
                 if case .letter = spec.kind, capsLockActive {
@@ -823,49 +967,53 @@ private struct MacBookANSIKeyboard: View {
 }
 
 private struct MacKeycapButton: View {
+    enum GestureMode {
+        case tap
+        case repeating
+        case holdable
+    }
+
     let title: String
     let secondaryTopLabel: String?
     let isActive: Bool
     let isFunctionKey: Bool
     let isSpaceKey: Bool
     let compactFont: Bool
-    var supportsRepeat: Bool = false
+    var bottomVisualHeight: CGFloat? = nil
+    var gestureMode: GestureMode = .tap
+    var onHoldStateChange: ((Bool, Bool) -> Void)? = nil
     var onRelease: (() -> Void)? = nil
     let action: (Bool) -> Void
 
-    /// `@GestureState` is ALWAYS reset by SwiftUI even when iOS cancels a gesture (notification, edge swipe, app background),
-    /// preventing runaway Backspace / Arrow key repeats.
-    @GestureState private var isGestureDown: Bool = false
-    @State private var isRepeatingActive: Bool = false
     @State private var repeatTask: Task<Void, Never>?
 
     private var cornerRadius: CGFloat { compactFont ? 4 : 5 }
 
-    private func stopRepeating(fireRelease: Bool) {
-        let wasActive = isRepeatingActive || repeatTask != nil
-        isRepeatingActive = false
-        repeatTask?.cancel()
-        repeatTask = nil
-        if fireRelease && wasActive {
-            onRelease?()
+    @ViewBuilder
+    private func renderedKeycap(isPressed: Bool) -> some View {
+        let cap = keyLabel
+            .modifier(MacKeycapSurface(isPressed: isPressed, isActive: isActive, cornerRadius: cornerRadius))
+        if let visualHeight = bottomVisualHeight {
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                cap.frame(height: visualHeight)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        } else {
+            cap
         }
     }
 
     var body: some View {
-        if supportsRepeat {
-            keyLabel
-                .modifier(MacKeycapSurface(isPressed: isRepeatingActive, isActive: isActive, cornerRadius: cornerRadius))
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .updating($isGestureDown) { value, state, _ in
-                            let withinKey = abs(value.translation.width) <= 36 && abs(value.translation.height) <= 36
-                            state = withinKey
-                        }
-                )
-                .onChange(of: isGestureDown) { _, down in
-                    if down {
-                        guard !isRepeatingActive else { return }
-                        isRepeatingActive = true
+        if gestureMode != .tap {
+            let isHoldable = (gestureMode == .holdable)
+            HoldablePressControl(
+                maxDragDistance: isHoldable ? nil : 36,
+                onPressDown: {
+                    if isHoldable {
+                        onHoldStateChange?(true, true)
+                    } else {
                         action(false)
                         repeatTask?.cancel()
                         repeatTask = Task { @MainActor in
@@ -875,22 +1023,31 @@ private struct MacKeycapButton: View {
                                 try? await Task.sleep(for: .milliseconds(65))
                             }
                         }
+                    }
+                },
+                onPressUp: { isCancelled in
+                    repeatTask?.cancel()
+                    repeatTask = nil
+                    if isHoldable {
+                        onHoldStateChange?(false, !isCancelled)
                     } else {
-                        stopRepeating(fireRelease: true)
+                        onRelease?()
                     }
                 }
-                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-                    stopRepeating(fireRelease: true)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction {
+            ) { isPressed in
+                renderedKeycap(isPressed: isPressed)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction {
+                if isHoldable {
+                    onHoldStateChange?(true, true)
+                    onHoldStateChange?(false, true)
+                } else {
                     action(false)
                     onRelease?()
                 }
-                .onDisappear {
-                    stopRepeating(fireRelease: false)
-                }
+            }
         } else {
             Button {
                 action(false)
@@ -1030,7 +1187,7 @@ struct ForceTouchTrackpadView: UIViewControllerRepresentable {
     }
 
     static func dismantleUIViewController(_ uiViewController: ForceTouchTrackpadViewController, coordinator: ()) {
-        uiViewController.trackpadView.cancelInput()
+        uiViewController.trackpadView.detachClientCallbacks()
     }
 }
 
@@ -1095,6 +1252,11 @@ final class ForceTouchTrackpadSurface: UIView {
         syncPreferences(client.hostStore.preferences)
     }
 
+    func detachClientCallbacks() {
+        cancelInput()
+        client.cancelTrackpadInput = nil
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -1147,6 +1309,7 @@ final class ForceTouchTrackpadSurface: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        client.cancelCanvasInput?()
         syncPreferences(client.hostStore.preferences)
         touchController.handleTouchesBegan(touches, allActiveTouches: event?.touches(for: self) ?? touches)
     }

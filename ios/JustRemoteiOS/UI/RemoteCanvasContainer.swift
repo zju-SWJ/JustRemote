@@ -7,6 +7,123 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+// MARK: - Shared Canvas Viewport Geometry (Single Source of Truth)
+
+struct CanvasGeometry: Equatable, Sendable {
+    let boundsSize: CGSize
+    let baseSize: CGSize
+    let zoomScale: CGFloat
+    let panOffset: CGPoint
+    let keyboardOcclusionHeight: CGFloat
+
+    var scaledSize: CGSize {
+        CGSize(width: baseSize.width * zoomScale, height: baseSize.height * zoomScale)
+    }
+
+    var origin: CGPoint {
+        CGPoint(
+            x: (boundsSize.width - scaledSize.width) * 0.5 + panOffset.x,
+            y: (boundsSize.height - scaledSize.height) * 0.5 + panOffset.y
+        )
+    }
+
+    var visibleHeight: CGFloat {
+        max(boundsSize.height - keyboardOcclusionHeight, 120)
+    }
+
+    var naturalBottom: CGFloat {
+        (boundsSize.height + scaledSize.height) * 0.5
+    }
+
+    var hasPanOverflow: Bool {
+        (scaledSize.width > boundsSize.width + 1.0)
+            || (scaledSize.height > visibleHeight + 1.0)
+            || (naturalBottom > visibleHeight + 1.0)
+    }
+
+    static func aspectFitRect(
+        videoDimensions: CGSize,
+        in boundsSize: CGSize,
+        screenScale: CGFloat
+    ) -> CGRect {
+        guard boundsSize.width > 0, boundsSize.height > 0,
+              videoDimensions.width > 0, videoDimensions.height > 0 else {
+            return CGRect(origin: .zero, size: boundsSize)
+        }
+        let videoAspect = videoDimensions.width / videoDimensions.height
+        let viewAspect = boundsSize.width / boundsSize.height
+        let fitW: CGFloat
+        let fitH: CGFloat
+        if videoAspect > viewAspect {
+            fitW = boundsSize.width
+            fitH = boundsSize.width / videoAspect
+        } else {
+            fitH = boundsSize.height
+            fitW = boundsSize.height * videoAspect
+        }
+        let snappedW = RemoteCanvasZoomController.snapToPixelGrid(fitW, screenScale: screenScale)
+        let snappedH = RemoteCanvasZoomController.snapToPixelGrid(fitH, screenScale: screenScale)
+        return CGRect(
+            x: RemoteCanvasZoomController.snapToPixelGrid((boundsSize.width - snappedW) * 0.5, screenScale: screenScale),
+            y: RemoteCanvasZoomController.snapToPixelGrid((boundsSize.height - snappedH) * 0.5, screenScale: screenScale),
+            width: snappedW,
+            height: snappedH
+        )
+    }
+
+    func normalizedPoint(for viewPoint: CGPoint) -> (Double, Double)? {
+        guard scaledSize.width > 0, scaledSize.height > 0 else { return nil }
+        let nx = min(max(Double((viewPoint.x - origin.x) / scaledSize.width), 0.0), 1.0)
+        let ny = min(max(Double((viewPoint.y - origin.y) / scaledSize.height), 0.0), 1.0)
+        return (nx, ny)
+    }
+
+    func viewPoint(forNormalized normalized: CGPoint) -> CGPoint {
+        CGPoint(
+            x: origin.x + normalized.x * scaledSize.width,
+            y: origin.y + normalized.y * scaledSize.height
+        )
+    }
+
+    func clampedPan(_ proposed: CGPoint) -> CGPoint {
+        let maxX = max(0, (scaledSize.width - boundsSize.width) * 0.5)
+        let maxUpwardShift = max(0, naturalBottom - visibleHeight)
+        let maxYPositive = max(0, (scaledSize.height - boundsSize.height) * 0.5)
+        let minYNegative = -max(maxYPositive, maxUpwardShift)
+        return CGPoint(
+            x: min(max(proposed.x, -maxX), maxX),
+            y: min(max(proposed.y, minYNegative), maxYPositive)
+        )
+    }
+
+    func visibleViewportRect(screenScale: CGFloat) -> ViewportRect {
+        guard zoomScale > 1.08,
+              boundsSize.width > 0, boundsSize.height > 0,
+              scaledSize.width > 0, scaledSize.height > 0 else {
+            return RemoteCanvasZoomController.unzoomedViewportRect(
+                canvasWidth: boundsSize.width,
+                canvasHeight: boundsSize.height,
+                screenScale: screenScale,
+                zoomScale: zoomScale
+            )
+        }
+        let visLeft = max(0.0, Double((0 - origin.x) / scaledSize.width))
+        let visTop = max(0.0, Double((0 - origin.y) / scaledSize.height))
+        let visRight = min(1.0, Double((boundsSize.width - origin.x) / scaledSize.width))
+        let visBottom = min(1.0, Double((boundsSize.height - origin.y) / scaledSize.height))
+        return ViewportRect(
+            x: visLeft,
+            y: visTop,
+            w: max(0.05, visRight - visLeft),
+            h: max(0.05, visBottom - visTop),
+            cssW: Double(boundsSize.width),
+            cssH: Double(boundsSize.height),
+            dpr: Double(max(screenScale, 1.0)),
+            zoom: Double(zoomScale)
+        ).clamped()
+    }
+}
+
 // MARK: - Zoom & Viewport Controller Shared Between SessionView and RemoteCanvasContainer
 
 @MainActor
@@ -14,26 +131,46 @@ final class RemoteCanvasZoomController: ObservableObject {
     @Published var zoomScale: CGFloat = 1.0
     @Published var isZoomed: Bool = false
     @Published var viewportSize: CGSize = .zero
+    var screenScale: CGFloat = 3.0
 
     fileprivate var onResetZoom: (() -> Void)?
-    fileprivate var onTogglePiP: (() -> Void)?
 
     func resetZoom() {
         onResetZoom?()
     }
 
-    func togglePictureInPicture() {
-        onTogglePiP?()
+    /// Computes even logical Mac virtual-display dimensions (`380...1920`) matching the live unobstructed
+    /// viewport ratio, smoothly scaling logical density from `scaleFactor` (`0.50` more space → `1.25` larger text).
+    func recommendedVirtualDisplayLogicalSize(scaleFactor: Double = 1.0) -> (width: Int, height: Int) {
+        Self.recommendedVirtualDisplayLogicalSize(
+            for: viewportSize,
+            screenScale: screenScale,
+            scaleFactor: scaleFactor
+        )
     }
 
-    /// Computes even logical Mac virtual-display dimensions (`640...1920`) matching the live unobstructed viewport ratio.
-    func recommendedVirtualDisplayLogicalSize() -> (width: Int, height: Int) {
-        let size = viewportSize
+    nonisolated static func recommendedVirtualDisplayLogicalSize(
+        for size: CGSize,
+        screenScale: CGFloat = 3.0,
+        scaleFactor: Double = 1.0
+    ) -> (width: Int, height: Int) {
         guard size.width > 50, size.height > 50 else {
-            return (1336, 940)
+            return (1180, 830)
         }
+        let clampedScale = min(max(scaleFactor, UserPreferences.minDisplayScaleFactor), UserPreferences.maxDisplayScaleFactor)
+        let shortViewEdge = min(size.width, size.height)
+        let longViewEdge = max(size.width, size.height)
+        let effectiveScreenScale = max(screenScale, 1.0)
+        // Anchor 3× iPhones 1:1 to `ceil(oledLongEdge / 2)` (e.g. 393×852 @ 3× -> 1278pt × 2 = 2556px native OLED)
+        // while keeping unfolded Duo (~1284pt) and 2× iPad (1440pt) smooth inside `1180...1480pt`.
+        let t = min(max((shortViewEdge - 390.0) / 370.0, 0.0), 1.0)
+        let interpolatedBase = (1180.0 + t * 260.0).rounded()
+        let oledAnchored = ceil((longViewEdge * effectiveScreenScale) / 2.0)
+        let baseLongEdge = min(1480.0, max(1180.0, max(interpolatedBase, oledAnchored)))
+        // Higher scaleFactor -> fewer logical points -> larger, easier-to-read Mac UI & text.
+        let targetLongEdge = baseLongEdge / CGFloat(clampedScale)
+
         let aspect = size.width / size.height
-        let targetLongEdge: CGFloat = 1440.0
         let rawW: CGFloat
         let rawH: CGFloat
         if aspect >= 1.0 {
@@ -43,9 +180,73 @@ final class RemoteCanvasZoomController: ObservableObject {
             rawH = targetLongEdge
             rawW = targetLongEdge * aspect
         }
-        let evenW = max(640, min(1920, (Int(rawW.rounded()) & ~1)))
-        let evenH = max(640, min(1920, (Int(rawH.rounded()) & ~1)))
-        return (evenW, evenH)
+        return RemoteClient.clampVirtualDisplayLogicalSize(
+            width: Int(rawW.rounded()),
+            height: Int(rawH.rounded())
+        )
+    }
+
+    /// Selects `.linear` minification for normal/Retina downscaling (`renderRatio >= 0.55`) to prevent
+    /// `.trilinear` half-res mipmap blur on text, reserving `.trilinear` only for extreme `>1.8×` reduction.
+    nonisolated static func preferredMinificationFilter(
+        imagePixelWidth: Int,
+        layerPointWidth: CGFloat,
+        screenScale: CGFloat
+    ) -> CALayerContentsFilter {
+        guard imagePixelWidth > 0, layerPointWidth > 0, screenScale > 0 else {
+            return .linear
+        }
+        let renderRatio = (layerPointWidth * screenScale) / CGFloat(imagePixelWidth)
+        return renderRatio >= 0.55 ? .linear : .trilinear
+    }
+
+    /// Snaps a point coordinate or dimension onto the physical display pixel grid (e.g. 1/3pt on 3× OLED).
+    nonisolated static func snapToPixelGrid(_ value: CGFloat, screenScale: CGFloat) -> CGFloat {
+        let scale = max(screenScale, 1.0)
+        return (value * scale).rounded() / scale
+    }
+
+    /// Builds an unzoomed full-frame `ViewportRect` (`x=0, y=0, w=1, h=1`) that reports full physical canvas
+    /// `cssW/cssH/dpr/zoom` (ignoring temporary software keyboard occlusion) so the Mac host can align its
+    /// video resolution ceiling to the client OLED without thrashing on keyboard open/close.
+    nonisolated static func unzoomedViewportRect(
+        canvasWidth: CGFloat,
+        canvasHeight: CGFloat,
+        screenScale: CGFloat,
+        zoomScale: CGFloat = 1.0
+    ) -> ViewportRect {
+        guard canvasWidth > 0, canvasHeight > 0 else {
+            return .full
+        }
+        return ViewportRect(
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            cssW: Double(canvasWidth),
+            cssH: Double(canvasHeight),
+            dpr: Double(max(screenScale, 1.0)),
+            zoom: Double(max(zoomScale, 1.0))
+        )
+    }
+
+    /// Builds the reported `ViewportRect` for both unzoomed (`<= 1.08×`) and zoomed (`> 1.08×`) states,
+    /// always using full unobstructed `canvasSize.height` (never subtracting software `keyboardOcclusionHeight`)
+    /// so Mac's `clipDirtyRectsToViewport` never drops updates in lower-screen input boxes when the keyboard is open.
+    nonisolated static func visibleViewportRect(
+        canvasSize: CGSize,
+        baseSize: CGSize,
+        zoomScale: CGFloat,
+        panOffset: CGPoint,
+        screenScale: CGFloat
+    ) -> ViewportRect {
+        CanvasGeometry(
+            boundsSize: canvasSize,
+            baseSize: baseSize,
+            zoomScale: zoomScale,
+            panOffset: panOffset,
+            keyboardOcclusionHeight: 0
+        ).visibleViewportRect(screenScale: screenScale)
     }
 }
 
@@ -79,7 +280,10 @@ struct RemoteCanvasContainer: UIViewControllerRepresentable {
         uiViewController.onToggleKeyboard = onToggleKeyboard
         uiViewController.syncPreferences(hostStore.preferences)
         uiViewController.syncKeyboardOcclusionHeight(keyboardOcclusionHeight)
-        uiViewController.updateVideoDimensions(client.videoDimensions)
+        // Fit the requested display under the veil, skipping a temporary physical display on reconnect.
+        if client.connectionState.isConnected && (!client.isAdaptingDisplay || client.videoMatchesExpectedAspect) {
+            uiViewController.updateVideoDimensions(client.videoDimensions)
+        }
         uiViewController.syncImageLayers()
         uiViewController.syncPictureInPictureState(isConnected: client.connectionState.isConnected)
         uiViewController.syncPreferredZoomForActiveHost()
@@ -102,14 +306,24 @@ final class RemoteCanvasViewController: UIViewController {
     private var lastConnectedForPiP: Bool = false
     private var attachedMice: [GCMouse] = []
     private var pressedMouseButtons: Set<RemoteMouseButton> = []
+    private var pressedHardwareKeys: [String: HardwareKeyMapper.MappedKey] = [:]
     private var isMouseObserving: Bool = false
     private var isLifecycleObserving: Bool = false
     private var pendingFocusRetryTask: Task<Void, Never>?
 
     var allowHardwareKeyboardFocus: Bool = true {
         didSet {
-            if allowHardwareKeyboardFocus && (!oldValue || !isFirstResponder) {
-                restoreHardwareKeyboardFocusIfNeeded()
+            if allowHardwareKeyboardFocus {
+                if !oldValue || !isFirstResponder {
+                    restoreHardwareKeyboardFocusIfNeeded()
+                }
+            } else if oldValue {
+                pendingFocusRetryTask?.cancel()
+                pendingFocusRetryTask = nil
+                releaseStuckHardwareKeys()
+                if isFirstResponder {
+                    resignFirstResponder()
+                }
             }
         }
     }
@@ -171,9 +385,6 @@ final class RemoteCanvasViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         attachPiPAudioSessionCallback()
-        zoomController.onTogglePiP = { [weak self] in
-            self?.togglePictureInPicture()
-        }
         if client.isAudioSessionReadyForPiP {
             configurePictureInPicture()
         }
@@ -189,6 +400,10 @@ final class RemoteCanvasViewController: UIViewController {
         startLifecycleObservers()
         restoreHardwareKeyboardFocusIfNeeded()
         surfaceView.attachClientCallbacks()
+        client.cancelCanvasInput = { [weak self] in
+            self?.surfaceView.cancelInput()
+            self?.releaseStuckMouseButtons()
+        }
         startHardwareMousePassthrough()
         syncPictureInPictureState(isConnected: client.connectionState.isConnected)
         if let pipController, pipController.isPictureInPictureActive {
@@ -203,7 +418,11 @@ final class RemoteCanvasViewController: UIViewController {
         stopLifecycleObservers()
         PointerLockCoordinator.shared.deferAllSystemEdgeGestures = false
         stopHardwareMousePassthrough()
-        surfaceView.stopMomentumDisplayLink()
+        releaseStuckHardwareKeys()
+        surfaceView.cancelInput()
+        if isFirstResponder {
+            resignFirstResponder()
+        }
     }
 
     func syncPreferences(_ prefs: UserPreferences) {
@@ -227,10 +446,12 @@ final class RemoteCanvasViewController: UIViewController {
     }
 
     func syncPictureInPictureState(isConnected: Bool) {
-        let shouldLockPointer = hasConnectedHardwareMouse && isConnected
-        PointerLockCoordinator.shared.prefersPointerLocked = shouldLockPointer
-        setNeedsUpdateOfPrefersPointerLocked()
-        syncActualPointerLockState()
+        updatePointerLockState(isConnected: isConnected)
+
+        if !isConnected {
+            releaseStuckHardwareKeys()
+            releaseStuckMouseButtons()
+        }
 
         let connectionTransitioned = (lastConnectedForPiP != isConnected)
         lastConnectedForPiP = isConnected
@@ -280,27 +501,18 @@ final class RemoteCanvasViewController: UIViewController {
         stopLifecycleObservers()
         PointerLockCoordinator.shared.deferAllSystemEdgeGestures = false
         stopHardwareMousePassthrough()
+        releaseStuckHardwareKeys()
+        surfaceView.cancelInput()
+        if isFirstResponder {
+            resignFirstResponder()
+        }
+        client.onPiPAudioSessionActivated = nil
         surfaceView.detachClientCallbacks()
         pipPossibleObservation?.invalidate()
         pipPossibleObservation = nil
         pipController?.canStartPictureInPictureAutomaticallyFromInline = false
         if pipController?.isPictureInPictureActive == true {
             pipController?.stopPictureInPicture()
-        }
-    }
-
-    func togglePictureInPicture() {
-        guard client.connectionState.isConnected,
-              AVPictureInPictureController.isPictureInPictureSupported() else { return }
-        if pipController == nil {
-            client.preparePiPAudioSession()
-            configurePictureInPicture()
-        }
-        guard let pipController else { return }
-        if pipController.isPictureInPictureActive {
-            pipController.stopPictureInPicture()
-        } else if pipController.isPictureInPicturePossible {
-            pipController.startPictureInPicture()
         }
     }
 
@@ -472,9 +684,9 @@ final class RemoteCanvasViewController: UIViewController {
         syncActualPointerLockState()
     }
 
-    private func updatePointerLockState() {
-        let shouldLock = hasConnectedHardwareMouse && client.connectionState.isConnected
-        PointerLockCoordinator.shared.prefersPointerLocked = shouldLock
+    private func updatePointerLockState(isConnected: Bool? = nil) {
+        let connected = isConnected ?? client.connectionState.isConnected
+        PointerLockCoordinator.shared.prefersPointerLocked = hasConnectedHardwareMouse && connected
         setNeedsUpdateOfPrefersPointerLocked()
         syncActualPointerLockState()
     }
@@ -569,6 +781,7 @@ final class RemoteCanvasViewController: UIViewController {
         let nx = client.cursorState.x
         let ny = client.cursorState.y
         if pressed {
+            guard !client.isObserveOnly else { return }
             client.cancelAllTouchInput()
             onCanvasInteraction?()
             pressedMouseButtons.insert(button)
@@ -632,12 +845,28 @@ final class RemoteCanvasViewController: UIViewController {
 
     // MARK: - Hardware Bluetooth Keyboard Pass-Through (`UIKey` -> Protocol)
 
+    private func releaseStuckHardwareKeys() {
+        guard !pressedHardwareKeys.isEmpty else { return }
+        let keys = Array(pressedHardwareKeys.values)
+        pressedHardwareKeys.removeAll()
+        for mapped in keys {
+            client.sendKeyUp(key: mapped.key, code: mapped.code, modifiers: mapped.modifiers)
+        }
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard allowHardwareKeyboardFocus else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
         var handled = false
         for press in presses {
             guard let uiKey = press.key,
                   let mapped = HardwareKeyMapper.map(uiKey) else { continue }
-            client.sendKeyDown(key: mapped.key, code: mapped.code, modifiers: mapped.modifiers)
+            if !client.isObserveOnly {
+                pressedHardwareKeys[mapped.code] = mapped
+                client.sendKeyDown(key: mapped.key, code: mapped.code, modifiers: mapped.modifiers)
+            }
             handled = true
         }
         if !handled {
@@ -650,8 +879,11 @@ final class RemoteCanvasViewController: UIViewController {
         for press in presses {
             guard let uiKey = press.key,
                   let mapped = HardwareKeyMapper.map(uiKey) else { continue }
-            client.sendKeyUp(key: mapped.key, code: mapped.code, modifiers: mapped.modifiers)
-            handled = true
+            let wasTracked = pressedHardwareKeys.removeValue(forKey: mapped.code) != nil
+            if allowHardwareKeyboardFocus || wasTracked {
+                client.sendKeyUp(key: mapped.key, code: mapped.code, modifiers: mapped.modifiers)
+                handled = true
+            }
         }
         if !handled {
             super.pressesEnded(presses, with: event)
@@ -820,6 +1052,7 @@ private final class DirectVideoEnqueueBridge: @unchecked Sendable {
 final class MacTouchSurfaceController: NSObject {
     private let client: RemoteClient
     private weak var hostView: UIView?
+    private let allowsDirectTouch: Bool
     private let engine = MacGestureEngine()
     private let holdRecognizer = UILongPressGestureRecognizer()
 
@@ -827,12 +1060,19 @@ final class MacTouchSurfaceController: NSObject {
     private var lastDisplayLinkTimestamp: CFTimeInterval = 0
 
     var onPinch: ((Double, CGPoint) -> Void)?
+    var onPan: ((Double, Double) -> Void)?
     var onToggleKeyboard: (() -> Void)?
     var onActiveTouchCentroid: ((CGPoint?) -> Void)?
+    var directLocationMapper: ((CGPoint) -> CGPoint?)? {
+        didSet {
+            engine.directLocationMapper = directLocationMapper
+        }
+    }
 
-    init(client: RemoteClient, view: UIView) {
+    init(client: RemoteClient, view: UIView, allowsDirectTouch: Bool = false) {
         self.client = client
         self.hostView = view
+        self.allowsDirectTouch = allowsDirectTouch
         super.init()
 
         holdRecognizer.addTarget(self, action: #selector(handleHoldDrag(_:)))
@@ -860,9 +1100,15 @@ final class MacTouchSurfaceController: NSObject {
         engine.surfaceSize = size
     }
 
+    func updateCanvasZoomed(_ zoomed: Bool) {
+        engine.isCanvasZoomed = zoomed
+    }
+
     func syncPreferences(_ prefs: UserPreferences) {
         engine.applyPreferences(prefs)
-        HapticFeedback.isEnabled = prefs.hapticsEnabled
+        let effectiveMode: TouchInputMode = allowsDirectTouch ? prefs.touchInputMode : .trackpad
+        engine.touchInputMode = effectiveMode
+        holdRecognizer.minimumPressDuration = (effectiveMode == .direct) ? 0.38 : 0.25
     }
 
     func syncCursor(_ state: CursorState) {
@@ -944,7 +1190,14 @@ final class MacTouchSurfaceController: NSObject {
         return CGPoint(x: sx / CGFloat(active.count), y: sy / CGFloat(active.count))
     }
 
+    private(set) var isDispatchingDirectTouch: Bool = false
+
     private func dispatch(_ actions: [GestureAction]) {
+        let wasDirect = isDispatchingDirectTouch
+        if allowsDirectTouch && engine.touchInputMode == .direct {
+            isDispatchingDirectTouch = true
+        }
+        defer { isDispatchingDirectTouch = wasDirect }
         for action in actions {
             switch action {
             case .toggleKeyboard:
@@ -952,6 +1205,12 @@ final class MacTouchSurfaceController: NSObject {
             case .canvasPinch(let scaleDelta, let center):
                 if let onPinch {
                     onPinch(scaleDelta, center)
+                } else {
+                    client.dispatchGestureAction(action)
+                }
+            case .canvasPan(let dx, let dy):
+                if let onPan {
+                    onPan(dx, dy)
                 } else {
                     client.dispatchGestureAction(action)
                 }
@@ -1003,10 +1262,11 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     private lazy var videoEnqueueBridge = DirectVideoEnqueueBridge(renderer: videoLayer.sampleBufferRenderer)
     private var activeCrispPatches: [(layer: CALayer, normalizedRect: CGRect)] = []
-    private var lastRenderedCrispTileFrameId: UInt32?
+    private weak var lastRenderedCrispImage: CGImage?
+    private var crispTilePixelWidth: Int = 0
+    private var zoomedCrispPixelWidth: Int = 0
     private var lastPatchOverflowRefreshTime: CFTimeInterval = 0
     private var zoomedCrispNormalizedRect: CGRect?
-    private var zoomCrispWorkItem: DispatchWorkItem?
     private var zoomPersistWorkItem: DispatchWorkItem?
     private var restoredZoomHostID: UUID?
 
@@ -1031,7 +1291,17 @@ private final class RemoteCanvasSurfaceView: UIView {
     private var lastIndirectScrollTranslation: CGPoint = .zero
     private var lastIndirectPointerEventTime: CFTimeInterval = 0
 
-    var isHoverMode: Bool = false
+    var isHoverMode: Bool = false {
+        didSet {
+            if oldValue != isHoverMode {
+                syncDirectTouchCursorVisibility()
+            }
+        }
+    }
+    private var prefersDirectTouchMode: Bool = false
+    private var hideCursorForDirectTouch: Bool {
+        !isHoverMode && prefersDirectTouchMode
+    }
     var isPointerLockedActive: Bool = false
     var onCanvasInteraction: (() -> Void)?
     var onToggleKeyboard: (() -> Void)?
@@ -1089,13 +1359,13 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         crispTileLayer.contentsGravity = .resize
         crispTileLayer.magnificationFilter = .linear
-        crispTileLayer.minificationFilter = .trilinear
+        crispTileLayer.minificationFilter = .linear
         crispTileLayer.isHidden = true
         contentLayer.addSublayer(crispTileLayer)
 
         zoomedCrispLayer.contentsGravity = .resize
         zoomedCrispLayer.magnificationFilter = .linear
-        zoomedCrispLayer.minificationFilter = .trilinear
+        zoomedCrispLayer.minificationFilter = .linear
         zoomedCrispLayer.isHidden = true
         contentLayer.addSublayer(zoomedCrispLayer)
 
@@ -1149,13 +1419,34 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func setupGestureEngine() {
-        let controller = MacTouchSurfaceController(client: client, view: self)
+        let controller = MacTouchSurfaceController(client: client, view: self, allowsDirectTouch: true)
+        controller.directLocationMapper = { [weak self] viewPoint in
+            guard let self, let (nx, ny) = self.normalizedPoint(for: viewPoint) else { return nil }
+            return CGPoint(x: nx, y: ny)
+        }
+        controller.onPan = { [weak self] dx, dy in
+            self?.applyPan(dx: dx, dy: dy)
+        }
         controller.onToggleKeyboard = { [weak self] in
             self?.onToggleKeyboard?()
         }
         touchController = controller
         client.cancelCanvasInput = { [weak self] in
-            self?.touchController?.cancelInput()
+            self?.cancelInput()
+        }
+    }
+
+    func cancelInput() {
+        touchController?.cancelInput()
+        if activeIndirectPointerTouch != nil {
+            if client.connectionState.isConnected {
+                client.sendMouseUp(
+                    nx: client.cursorState.x,
+                    ny: client.cursorState.y,
+                    button: activeIndirectPointerButton
+                )
+            }
+            activeIndirectPointerTouch = nil
         }
     }
 
@@ -1170,17 +1461,18 @@ private final class RemoteCanvasSurfaceView: UIView {
         addGestureRecognizer(scrollPan)
     }
 
-    private func normalizedPoint(for viewPoint: CGPoint) -> (Double, Double)? {
-        let base = fittedBaseRect()
-        let scaledW = base.width * zoomScale
-        let scaledH = base.height * zoomScale
-        guard scaledW > 0, scaledH > 0 else { return nil }
+    private func canvasGeometry(scale: CGFloat? = nil, pan: CGPoint? = nil) -> CanvasGeometry {
+        CanvasGeometry(
+            boundsSize: bounds.size,
+            baseSize: fittedBaseRect().size,
+            zoomScale: scale ?? zoomScale,
+            panOffset: pan ?? panOffset,
+            keyboardOcclusionHeight: keyboardOcclusionHeight
+        )
+    }
 
-        let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
-        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
-        let nx = min(max(Double((viewPoint.x - originX) / scaledW), 0.0), 1.0)
-        let ny = min(max(Double((viewPoint.y - originY) / scaledH), 0.0), 1.0)
-        return (nx, ny)
+    private func normalizedPoint(for viewPoint: CGPoint) -> (Double, Double)? {
+        canvasGeometry().normalizedPoint(for: viewPoint)
     }
 
     @objc private func handleIndirectHover(_ recognizer: UIHoverGestureRecognizer) {
@@ -1232,6 +1524,10 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     func attachClientCallbacks() {
         let bridge = videoEnqueueBridge
+        // A replacement renderer needs its own keyframe before it can accept deltas.
+        if !bridge.hasValidFrame && client.hasConfirmedVideoFrame {
+            client.reportVideoRendererFailure(encoding: nil)
+        }
         let onFirstKeyframe: @Sendable () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 self?.onVideoFrameReadyForPiP?()
@@ -1249,10 +1545,6 @@ private final class RemoteCanvasSurfaceView: UIView {
                 onFirstValidKeyframe: onFirstKeyframe,
                 onDecodeFailure: onDecodeFailure
             )
-        }
-
-        client.onH264SampleBuffer = { [weak self] sampleBuffer, header in
-            self?.enqueueVideoSampleBufferFallback(sampleBuffer, header: header)
         }
 
         client.onFrameImageUpdate = { [weak self] in
@@ -1281,6 +1573,10 @@ private final class RemoteCanvasSurfaceView: UIView {
             applyPinch(scaleDelta: scaleDelta, center: anchor)
         }
 
+        client.onCanvasPan = { [weak self] dx, dy in
+            self?.applyPan(dx: dx, dy: dy)
+        }
+
         syncImageLayers()
         updateCursorLayer(client.cursorState)
     }
@@ -1288,17 +1584,30 @@ private final class RemoteCanvasSurfaceView: UIView {
     func detachClientCallbacks() {
         viewportThrottleWorkItem?.cancel()
         viewportThrottleWorkItem = nil
-        zoomCrispWorkItem?.cancel()
-        zoomCrispWorkItem = nil
         zoomPersistWorkItem?.cancel()
         zoomPersistWorkItem = nil
         client.setDirectVideoSampleHandler(nil)
-        client.onH264SampleBuffer = nil
+        client.onFrameImageUpdate = nil
         client.onCrispPatch = nil
+        client.onCursorUpdate = nil
+        client.onRequiresDisplayLayerFlush = nil
+        client.onVisualRipple = nil
+        client.onCanvasPinch = nil
+        client.onCanvasPan = nil
+        client.cancelCanvasInput = nil
     }
 
     func syncPreferences(_ prefs: UserPreferences) {
         touchController?.syncPreferences(prefs)
+        prefersDirectTouchMode = (prefs.touchInputMode == .direct)
+        syncDirectTouchCursorVisibility()
+    }
+
+    private func syncDirectTouchCursorVisibility() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.isHidden = !lastCursorState.visible || hideCursorForDirectTouch
+        CATransaction.commit()
     }
 
     func updateVideoDimensions(_ dims: CGSize) {
@@ -1315,6 +1624,9 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         let scale = window?.screen.scale ?? 3.0
+        zoomController.screenScale = scale
+        contentLayer.contentsScale = scale
+        videoLayer.contentsScale = scale
         crispTileLayer.contentsScale = scale
         zoomedCrispLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
@@ -1332,10 +1644,8 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     func restorePreferredZoomIfNeeded() {
-        guard client.connectionState.isConnected else {
-            restoredZoomHostID = nil
-            return
-        }
+        // The same canvas survives automatic reconnects. Keep its live pan and zoom.
+        guard client.connectionState.isConnected else { return }
         guard bounds.width > 0, bounds.height > 0, let host = client.activeHost else { return }
         guard restoredZoomHostID != host.id else { return }
         restoredZoomHostID = host.id
@@ -1346,24 +1656,16 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     // MARK: - Zero-Black-Flash Video, Retina Crisp Tile & Zero-COW Micro-Dirty Patch Layers
 
-    private func enqueueVideoSampleBufferFallback(_ sampleBuffer: CMSampleBuffer, header: BinaryFrameHeader) {
-        let ok = videoEnqueueBridge.enqueueDirect(
-            sampleBuffer,
-            header: header,
-            onFirstValidKeyframe: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.onVideoFrameReadyForPiP?()
-                }
-            },
-            onDecodeFailure: { [weak self] encoding in
-                Task { @MainActor [weak self] in
-                    self?.handleVideoDecodeFailure(encoding: encoding)
-                }
-            }
+    private func contentFrame(for normalizedRect: CGRect) -> CGRect? {
+        let cw = contentLayer.bounds.width
+        let ch = contentLayer.bounds.height
+        guard cw > 0, ch > 0 else { return nil }
+        return CGRect(
+            x: normalizedRect.origin.x * cw,
+            y: normalizedRect.origin.y * ch,
+            width: normalizedRect.size.width * cw,
+            height: normalizedRect.size.height * ch
         )
-        if ok {
-            client.confirmVideoFrameDisplayed(frameId: header.frameId)
-        }
     }
 
     private func handleVideoDecodeFailure(encoding: BinaryFrameEncoding) {
@@ -1382,32 +1684,32 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func appendCrispPatch(_ patch: CrispPatch) {
-        let cw = contentLayer.bounds.width
-        let ch = contentLayer.bounds.height
-        guard cw > 0, ch > 0 else { return }
+        guard let patchFrame = contentFrame(for: patch.normalizedRect) else { return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+
+        // A blinking caret can replace the same pixels indefinitely.
+        activeCrispPatches.removeAll { existing in
+            guard patch.normalizedRect.contains(existing.normalizedRect) else { return false }
+            existing.layer.removeFromSuperlayer()
+            return true
+        }
 
         let patchLayer = CALayer()
         patchLayer.contents = patch.image
         patchLayer.contentsScale = window?.screen.scale ?? 3.0
         patchLayer.contentsGravity = .resize
-        patchLayer.magnificationFilter = .nearest
-        patchLayer.minificationFilter = .trilinear
-        patchLayer.frame = CGRect(
-            x: patch.normalizedRect.origin.x * cw,
-            y: patch.normalizedRect.origin.y * ch,
-            width: patch.normalizedRect.size.width * cw,
-            height: patch.normalizedRect.size.height * ch
-        )
+        // A patch can include unchanged glyphs. Sample them just like the tile underneath.
+        patchLayer.magnificationFilter = crispTileLayer.magnificationFilter
+        patchLayer.minificationFilter = crispTileLayer.minificationFilter
+        patchLayer.frame = patchFrame
 
         crispPatchContainerLayer.isHidden = false
         crispPatchContainerLayer.addSublayer(patchLayer)
         activeCrispPatches.append((patchLayer, patch.normalizedRect))
 
-        let sublayerCount = crispPatchContainerLayer.sublayers?.count ?? activeCrispPatches.count
-        if sublayerCount >= 56 {
+        if activeCrispPatches.count >= 56 {
             let now = CACurrentMediaTime()
             if (now - lastPatchOverflowRefreshTime) >= 0.5, client.connectionState.isConnected {
                 lastPatchOverflowRefreshTime = now
@@ -1437,18 +1739,11 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     private func layoutCrispPatches() {
         guard !activeCrispPatches.isEmpty else { return }
-        let cw = contentLayer.bounds.width
-        let ch = contentLayer.bounds.height
-        guard cw > 0, ch > 0 else { return }
         let scale = window?.screen.scale ?? 3.0
         for entry in activeCrispPatches {
+            guard let frame = contentFrame(for: entry.normalizedRect) else { return }
             entry.layer.contentsScale = scale
-            entry.layer.frame = CGRect(
-                x: entry.normalizedRect.origin.x * cw,
-                y: entry.normalizedRect.origin.y * ch,
-                width: entry.normalizedRect.size.width * cw,
-                height: entry.normalizedRect.size.height * ch
-            )
+            entry.layer.frame = frame
         }
     }
 
@@ -1458,13 +1753,14 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         let hasValidVideoFrame = videoEnqueueBridge.hasValidFrame
         if let crisp = client.latestCrispTile {
-            if lastRenderedCrispTileFrameId != crisp.frameId {
-                lastRenderedCrispTileFrameId = crisp.frameId
+            if lastRenderedCrispImage !== crisp.image {
+                lastRenderedCrispImage = crisp.image
                 clearCrispPatches()
             }
             if crisp.isPartialViewport {
                 if zoomScale > 1.08 {
                     zoomedCrispLayer.contents = crisp.image
+                    zoomedCrispPixelWidth = crisp.image.width
                     zoomedCrispLayer.isHidden = false
                     zoomedCrispNormalizedRect = crisp.normalizedRect
                     layoutZoomedCrispFrame()
@@ -1473,15 +1769,16 @@ private final class RemoteCanvasSurfaceView: UIView {
                 }
             } else {
                 crispTileLayer.contents = crisp.image
+                crispTilePixelWidth = crisp.image.width
                 crispTileLayer.isHidden = false
                 layoutCrispTileFrame(normalizedRect: crisp.normalizedRect)
-                if zoomScale <= 1.08 {
-                    clearZoomedCrispLayer()
-                }
+                clearZoomedCrispLayer()
             }
+            updateCrispMinificationFilters()
         } else if hasValidVideoFrame || !client.isUsingH264Stream {
             // Only hide crisp PNG tiles & micro-dirty patches once videoLayer is healthy & rendering, preventing black flashes!
-            lastRenderedCrispTileFrameId = nil
+            lastRenderedCrispImage = nil
+            crispTilePixelWidth = 0
             clearCrispPatches()
             clearZoomedCrispLayer()
             crispTileLayer.contents = nil
@@ -1493,33 +1790,38 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     private func clearZoomedCrispLayer() {
         zoomedCrispNormalizedRect = nil
+        zoomedCrispPixelWidth = 0
         zoomedCrispLayer.contents = nil
         zoomedCrispLayer.isHidden = true
     }
 
-    private func layoutZoomedCrispFrame() {
-        guard let normalizedRect = zoomedCrispNormalizedRect else { return }
-        let cw = contentLayer.bounds.width
-        let ch = contentLayer.bounds.height
-        guard cw > 0, ch > 0 else { return }
-        zoomedCrispLayer.frame = CGRect(
-            x: normalizedRect.origin.x * cw,
-            y: normalizedRect.origin.y * ch,
-            width: normalizedRect.size.width * cw,
-            height: normalizedRect.size.height * ch
+    private func updateCrispMinificationFilters() {
+        let scale = window?.screen.scale ?? 3.0
+        let crispFilter = RemoteCanvasZoomController.preferredMinificationFilter(
+            imagePixelWidth: crispTilePixelWidth,
+            layerPointWidth: crispTileLayer.bounds.width * zoomScale,
+            screenScale: scale
         )
+        crispTileLayer.minificationFilter = crispFilter
+        zoomedCrispLayer.minificationFilter = RemoteCanvasZoomController.preferredMinificationFilter(
+            imagePixelWidth: zoomedCrispPixelWidth,
+            layerPointWidth: zoomedCrispLayer.bounds.width * zoomScale,
+            screenScale: scale
+        )
+        for entry in activeCrispPatches {
+            entry.layer.minificationFilter = crispFilter
+        }
+    }
+
+    private func layoutZoomedCrispFrame() {
+        guard let normalizedRect = zoomedCrispNormalizedRect,
+              let frame = contentFrame(for: normalizedRect) else { return }
+        zoomedCrispLayer.frame = frame
     }
 
     private func layoutCrispTileFrame(normalizedRect: CGRect) {
-        let cw = contentLayer.bounds.width
-        let ch = contentLayer.bounds.height
-        guard cw > 0, ch > 0 else { return }
-        crispTileLayer.frame = CGRect(
-            x: normalizedRect.origin.x * cw,
-            y: normalizedRect.origin.y * ch,
-            width: normalizedRect.size.width * cw,
-            height: normalizedRect.size.height * ch
-        )
+        guard let frame = contentFrame(for: normalizedRect) else { return }
+        crispTileLayer.frame = frame
     }
 
     // MARK: - 120Hz Decoupled Native macOS Cursor Rendering
@@ -1543,7 +1845,7 @@ private final class RemoteCanvasSurfaceView: UIView {
             applyCursorShape(state.shape)
         }
 
-        cursorLayer.isHidden = !state.visible
+        cursorLayer.isHidden = !state.visible || hideCursorForDirectTouch
         let cw = contentLayer.bounds.width
         let ch = contentLayer.bounds.height
         let pos = CGPoint(x: CGFloat(state.x) * cw, y: CGFloat(state.y) * ch)
@@ -1554,20 +1856,14 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         CATransaction.commit()
 
-        if allowEdgeFollow && hasPanOverflow && state.isLocalOverride {
+        if allowEdgeFollow && hasPanOverflow && state.isLocalOverride
+            && !touchController.isDispatchingDirectTouch {
             keepCursorVisibleInViewport(normalizedCursor: CGPoint(x: state.x, y: state.y))
         }
     }
 
     private var hasPanOverflow: Bool {
-        let base = fittedBaseRect()
-        let scaledW = base.width * zoomScale
-        let scaledH = base.height * zoomScale
-        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
-        let naturalBottom = (bounds.height + scaledH) * 0.5
-        return (scaledW > bounds.width + 1.0)
-            || (scaledH > visibleHeight + 1.0)
-            || (naturalBottom > visibleHeight + 1.0)
+        canvasGeometry().hasPanOverflow
     }
 
     func setKeyboardOcclusionHeight(_ rawHeight: CGFloat) {
@@ -1595,21 +1891,18 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func nudgePanToRevealCursorAboveKeyboard(animated: Bool) {
-        let base = fittedBaseRect()
-        let scaledH = base.height * zoomScale
-        guard scaledH > 0 else { return }
+        let geom = canvasGeometry()
+        guard geom.scaledSize.height > 0 else { return }
 
-        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
-        let bottomPadding: CGFloat = min(64, max(visibleHeight * 0.35, 24))
-        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
-        let cursorScreenY = originY + CGFloat(lastCursorState.y) * scaledH
+        let bottomPadding: CGFloat = min(64, max(geom.visibleHeight * 0.35, 24))
+        let cursorScreenY = geom.viewPoint(forNormalized: CGPoint(x: lastCursorState.x, y: lastCursorState.y)).y
 
         var nextPan = panOffset
-        if cursorScreenY > visibleHeight - bottomPadding {
-            nextPan.y += (visibleHeight - bottomPadding) - cursorScreenY
+        if cursorScreenY > geom.visibleHeight - bottomPadding {
+            nextPan.y += (geom.visibleHeight - bottomPadding) - cursorScreenY
         }
 
-        let clamped = clampedPan(nextPan, forScale: zoomScale)
+        let clamped = geom.clampedPan(nextPan)
         if abs(clamped.x - panOffset.x) > 0.25 || abs(clamped.y - panOffset.y) > 0.25 {
             panOffset = clamped
             layoutContentLayer(animated: animated)
@@ -1664,44 +1957,15 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     /// Returns the exact Aspect Fit rect (`zoomScale == 1.0` matches the Adaptive Virtual Display 1:1 with zero black bars).
     private func fittedBaseRect() -> CGRect {
-        let vw = bounds.width
-        let vh = bounds.height
-        guard vw > 0, vh > 0, videoDimensions.width > 0, videoDimensions.height > 0 else {
-            return bounds
-        }
-        let videoAspect = videoDimensions.width / videoDimensions.height
-        let viewAspect = vw / vh
-        let fitW: CGFloat
-        let fitH: CGFloat
-        if videoAspect > viewAspect {
-            fitW = vw
-            fitH = vw / videoAspect
-        } else {
-            fitH = vh
-            fitW = vh * videoAspect
-        }
-        return CGRect(
-            x: (vw - fitW) * 0.5,
-            y: (vh - fitH) * 0.5,
-            width: fitW,
-            height: fitH
+        CanvasGeometry.aspectFitRect(
+            videoDimensions: videoDimensions,
+            in: bounds.size,
+            screenScale: window?.screen.scale ?? 3.0
         )
     }
 
     private func clampedPan(_ proposed: CGPoint, forScale scale: CGFloat) -> CGPoint {
-        let base = fittedBaseRect()
-        let scaledW = base.width * scale
-        let scaledH = base.height * scale
-        let maxX = max(0, (scaledW - bounds.width) * 0.5)
-        let naturalBottom = (bounds.height + scaledH) * 0.5
-        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
-        let maxUpwardShift = max(0, naturalBottom - visibleHeight)
-        let maxYPositive = max(0, (scaledH - bounds.height) * 0.5)
-        let minYNegative = -max(maxYPositive, maxUpwardShift)
-        return CGPoint(
-            x: min(max(proposed.x, -maxX), maxX),
-            y: min(max(proposed.y, minYNegative), maxYPositive)
-        )
+        canvasGeometry(scale: scale).clampedPan(proposed)
     }
 
     private func layoutContentLayer(animated: Bool) {
@@ -1709,10 +1973,16 @@ private final class RemoteCanvasSurfaceView: UIView {
         guard base.width > 0, base.height > 0 else { return }
 
         panOffset = clampedPan(panOffset, forScale: zoomScale)
-        let scaledW = base.width * zoomScale
-        let scaledH = base.height * zoomScale
-        let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
-        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
+        let scale = window?.screen.scale ?? 3.0
+        let geom = CanvasGeometry(
+            boundsSize: bounds.size,
+            baseSize: base.size,
+            zoomScale: zoomScale,
+            panOffset: panOffset,
+            keyboardOcclusionHeight: keyboardOcclusionHeight
+        )
+        let originX = RemoteCanvasZoomController.snapToPixelGrid(geom.origin.x, screenScale: scale)
+        let originY = RemoteCanvasZoomController.snapToPixelGrid(geom.origin.y, screenScale: scale)
 
         let applyLayout = {
             self.contentLayer.bounds = CGRect(origin: .zero, size: base.size)
@@ -1729,6 +1999,7 @@ private final class RemoteCanvasSurfaceView: UIView {
             }
             self.layoutZoomedCrispFrame()
             self.layoutCrispPatches()
+            self.updateCrispMinificationFilters()
             self.updateCursorLayer(self.lastCursorState, allowEdgeFollow: false)
         }
 
@@ -1747,17 +2018,25 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         zoomController.zoomScale = zoomScale
         zoomController.isZoomed = zoomScale > 1.05
+        touchController?.updateCanvasZoomed(zoomScale > 1.05)
+    }
+
+    private func applyPan(dx: Double, dy: Double) {
+        guard zoomScale > 1.05 else { return }
+        let proposed = CGPoint(x: panOffset.x + CGFloat(dx), y: panOffset.y + CGFloat(dy))
+        let clamped = clampedPan(proposed, forScale: zoomScale)
+        if abs(clamped.x - panOffset.x) > 0.25 || abs(clamped.y - panOffset.y) > 0.25 {
+            panOffset = clamped
+            layoutContentLayer(animated: false)
+            scheduleViewportReport(immediate: false)
+        }
     }
 
     private func setZoom(scale: CGFloat, pan: CGPoint, animated: Bool, persist: Bool = true) {
-        let wasZoomed = zoomScale > 1.08
         zoomScale = min(max(scale, 1.0), 4.0)
         panOffset = clampedPan(pan, forScale: zoomScale)
         if zoomScale <= 1.08 {
             clearZoomedCrispLayer()
-            if wasZoomed {
-                client.requestCrisp(viewport: .full)
-            }
         }
         layoutContentLayer(animated: animated)
         scheduleViewportReport(immediate: true)
@@ -1784,7 +2063,6 @@ private final class RemoteCanvasSurfaceView: UIView {
         panOffset = clampedPan(newPan, forScale: newScale)
         if oldScale > 1.08 && newScale <= 1.08 {
             clearZoomedCrispLayer()
-            client.requestCrisp(viewport: .full)
         }
         layoutContentLayer(animated: animated)
         scheduleViewportReport(immediate: false)
@@ -1802,39 +2080,31 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func keepCursorVisibleInViewport(normalizedCursor: CGPoint) {
-        let base = fittedBaseRect()
-        let scaledW = base.width * zoomScale
-        let scaledH = base.height * zoomScale
-        let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
-        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
-
-        let visibleHeight = max(bounds.height - keyboardOcclusionHeight, 120)
-        let naturalBottom = (bounds.height + scaledH) * 0.5
-        let cursorInViewX = originX + normalizedCursor.x * scaledW
-        let cursorInViewY = originY + normalizedCursor.y * scaledH
+        let geom = canvasGeometry()
+        let cursorInView = geom.viewPoint(forNormalized: normalizedCursor)
         let marginX = min(max(bounds.width * 0.12, 36), 92)
-        let topMarginY = min(max(visibleHeight * 0.12, 24), 84)
+        let topMarginY = min(max(geom.visibleHeight * 0.12, 24), 84)
         let bottomMarginY: CGFloat = keyboardOcclusionHeight > 1.0
-            ? min(64, max(visibleHeight * 0.35, 24))
+            ? min(64, max(geom.visibleHeight * 0.35, 24))
             : topMarginY
 
         var nextPan = panOffset
-        if scaledW > bounds.width + 1.0 {
-            if cursorInViewX < marginX {
-                nextPan.x += (marginX - cursorInViewX)
-            } else if cursorInViewX > bounds.width - marginX {
-                nextPan.x -= (cursorInViewX - (bounds.width - marginX))
+        if geom.scaledSize.width > bounds.width + 1.0 {
+            if cursorInView.x < marginX {
+                nextPan.x += (marginX - cursorInView.x)
+            } else if cursorInView.x > bounds.width - marginX {
+                nextPan.x -= (cursorInView.x - (bounds.width - marginX))
             }
         }
-        if scaledH > visibleHeight + 1.0 || naturalBottom > visibleHeight + 1.0 {
-            if cursorInViewY < topMarginY {
-                nextPan.y += (topMarginY - cursorInViewY)
-            } else if cursorInViewY > visibleHeight - bottomMarginY {
-                nextPan.y -= (cursorInViewY - (visibleHeight - bottomMarginY))
+        if geom.scaledSize.height > geom.visibleHeight + 1.0 || geom.naturalBottom > geom.visibleHeight + 1.0 {
+            if cursorInView.y < topMarginY {
+                nextPan.y += (topMarginY - cursorInView.y)
+            } else if cursorInView.y > geom.visibleHeight - bottomMarginY {
+                nextPan.y -= (cursorInView.y - (geom.visibleHeight - bottomMarginY))
             }
         }
 
-        let clamped = clampedPan(nextPan, forScale: zoomScale)
+        let clamped = geom.clampedPan(nextPan)
         if abs(clamped.x - panOffset.x) > 0.25 || abs(clamped.y - panOffset.y) > 0.25 {
             panOffset = clamped
             layoutContentLayer(animated: false)
@@ -1843,33 +2113,7 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     private func currentVisibleViewportRect() -> ViewportRect {
-        let base = fittedBaseRect()
-        let scaledW = base.width * zoomScale
-        let scaledH = base.height * zoomScale
-        guard scaledW > 0, scaledH > 0 else { return .full }
-
-        let visibleHeight = zoomScale > 1.08
-            ? max(bounds.height - keyboardOcclusionHeight, 120)
-            : bounds.height
-        let originX = (bounds.width - scaledW) * 0.5 + panOffset.x
-        let originY = (bounds.height - scaledH) * 0.5 + panOffset.y
-
-        let visLeft = max(0.0, Double((0 - originX) / scaledW))
-        let visTop = max(0.0, Double((0 - originY) / scaledH))
-        let visRight = min(1.0, Double((bounds.width - originX) / scaledW))
-        let visBottom = min(1.0, Double((visibleHeight - originY) / scaledH))
-
-        let dpr = Double(window?.screen.scale ?? 3.0)
-        return ViewportRect(
-            x: visLeft,
-            y: visTop,
-            w: max(0.05, visRight - visLeft),
-            h: max(0.05, visBottom - visTop),
-            cssW: Double(bounds.width),
-            cssH: Double(visibleHeight),
-            dpr: dpr,
-            zoom: Double(zoomScale)
-        ).clamped()
+        canvasGeometry().visibleViewportRect(screenScale: CGFloat(window?.screen.scale ?? 3.0))
     }
 
     private func scheduleViewportReport(immediate: Bool) {
@@ -1879,6 +2123,9 @@ private final class RemoteCanvasSurfaceView: UIView {
            abs(prev.y - rect.y) < 0.004,
            abs(prev.w - rect.w) < 0.004,
            abs(prev.h - rect.h) < 0.004,
+           abs((prev.cssW ?? 0) - (rect.cssW ?? 0)) < 1.0,
+           abs((prev.cssH ?? 0) - (rect.cssH ?? 0)) < 1.0,
+           abs((prev.dpr ?? 0) - (rect.dpr ?? 0)) < 0.05,
            !immediate {
             return
         }
@@ -1889,7 +2136,6 @@ private final class RemoteCanvasSurfaceView: UIView {
             lastViewportSentTime = now
             lastReportedViewport = rect
             client.sendViewport(rect)
-            scheduleZoomedRetinaCrispIfNeeded()
             return
         }
 
@@ -1899,26 +2145,9 @@ private final class RemoteCanvasSurfaceView: UIView {
             self.lastViewportSentTime = CACurrentMediaTime()
             self.lastReportedViewport = latest
             self.client.sendViewport(latest)
-            self.scheduleZoomedRetinaCrispIfNeeded()
         }
         viewportThrottleWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: item)
-    }
-
-    /// Automatically requests a native 1:1 Retina cropped viewport PNG (`~40–100 KB`) 180ms after pinch/pan settles at `zoomScale > 1.15`.
-    private func scheduleZoomedRetinaCrispIfNeeded() {
-        zoomCrispWorkItem?.cancel()
-        zoomCrispWorkItem = nil
-        guard zoomScale > 1.15, client.connectionState.isConnected else { return }
-
-        let item = DispatchWorkItem { [weak self] in
-            guard let self, self.zoomScale > 1.15, self.client.connectionState.isConnected else { return }
-            let latest = self.currentVisibleViewportRect()
-            self.client.sendViewport(latest)
-            self.client.requestCrisp(viewport: latest)
-        }
-        zoomCrispWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
     }
 
     // MARK: - Direct Multi-Touch (Unified Mac Trackpad) + Non-Locked Indirect Pointer Fallback
@@ -2036,64 +2265,64 @@ enum HardwareKeyMapper {
         if uiKey.modifierFlags.contains(.alternate) { mods.append("opt") }
         if uiKey.modifierFlags.contains(.shift) { mods.append("shift") }
 
-        switch uiKey.keyCode {
-        case .keyboardEscape: return MappedKey(key: "Escape", code: "Escape", modifiers: mods)
-        case .keyboardTab: return MappedKey(key: "Tab", code: "Tab", modifiers: mods)
-        case .keyboardReturnOrEnter, .keypadEnter: return MappedKey(key: "Enter", code: "Enter", modifiers: mods)
-        case .keyboardDeleteOrBackspace: return MappedKey(key: "Backspace", code: "Backspace", modifiers: mods)
-        case .keyboardDeleteForward: return MappedKey(key: "Delete", code: "Delete", modifiers: mods)
-        case .keyboardSpacebar: return MappedKey(key: " ", code: "Space", modifiers: mods)
-        case .keyboardUpArrow: return MappedKey(key: "ArrowUp", code: "ArrowUp", modifiers: mods)
-        case .keyboardDownArrow: return MappedKey(key: "ArrowDown", code: "ArrowDown", modifiers: mods)
-        case .keyboardLeftArrow: return MappedKey(key: "ArrowLeft", code: "ArrowLeft", modifiers: mods)
-        case .keyboardRightArrow: return MappedKey(key: "ArrowRight", code: "ArrowRight", modifiers: mods)
-        case .keyboardHome: return MappedKey(key: "Home", code: "Home", modifiers: mods)
-        case .keyboardEnd: return MappedKey(key: "End", code: "End", modifiers: mods)
-        case .keyboardPageUp: return MappedKey(key: "PageUp", code: "PageUp", modifiers: mods)
-        case .keyboardPageDown: return MappedKey(key: "PageDown", code: "PageDown", modifiers: mods)
-        case .keyboardF1: return MappedKey(key: "F1", code: "F1", modifiers: mods)
-        case .keyboardF2: return MappedKey(key: "F2", code: "F2", modifiers: mods)
-        case .keyboardF3: return MappedKey(key: "F3", code: "F3", modifiers: mods)
-        case .keyboardF4: return MappedKey(key: "F4", code: "F4", modifiers: mods)
-        case .keyboardF5: return MappedKey(key: "F5", code: "F5", modifiers: mods)
-        case .keyboardF6: return MappedKey(key: "F6", code: "F6", modifiers: mods)
-        case .keyboardF7: return MappedKey(key: "F7", code: "F7", modifiers: mods)
-        case .keyboardF8: return MappedKey(key: "F8", code: "F8", modifiers: mods)
-        case .keyboardF9: return MappedKey(key: "F9", code: "F9", modifiers: mods)
-        case .keyboardF10: return MappedKey(key: "F10", code: "F10", modifiers: mods)
-        case .keyboardF11: return MappedKey(key: "F11", code: "F11", modifiers: mods)
-        case .keyboardF12: return MappedKey(key: "F12", code: "F12", modifiers: mods)
-        case .keyboardHyphen: return MappedKey(key: "-", code: "Minus", modifiers: mods)
-        case .keyboardEqualSign: return MappedKey(key: "=", code: "Equal", modifiers: mods)
-        case .keyboardOpenBracket: return MappedKey(key: "[", code: "BracketLeft", modifiers: mods)
-        case .keyboardCloseBracket: return MappedKey(key: "]", code: "BracketRight", modifiers: mods)
-        case .keyboardBackslash: return MappedKey(key: "\\", code: "Backslash", modifiers: mods)
-        case .keyboardSemicolon: return MappedKey(key: ";", code: "Semicolon", modifiers: mods)
-        case .keyboardQuote: return MappedKey(key: "'", code: "Quote", modifiers: mods)
-        case .keyboardGraveAccentAndTilde: return MappedKey(key: "`", code: "Backquote", modifiers: mods)
-        case .keyboardComma: return MappedKey(key: ",", code: "Comma", modifiers: mods)
-        case .keyboardPeriod: return MappedKey(key: ".", code: "Period", modifiers: mods)
-        case .keyboardSlash: return MappedKey(key: "/", code: "Slash", modifiers: mods)
-        default:
-            break
+        guard let code = protocolCode(for: uiKey.keyCode),
+              let key = ANSIKeyMap.keyForCode(code) else {
+            return nil
+        }
+        return MappedKey(key: key, code: code, modifiers: mods)
+    }
+
+    private static func protocolCode(for usage: UIKeyboardHIDUsage) -> String? {
+        switch usage {
+        case .keyboardEscape: return "Escape"
+        case .keyboardTab: return "Tab"
+        case .keyboardReturnOrEnter, .keypadEnter: return "Enter"
+        case .keyboardDeleteOrBackspace: return "Backspace"
+        case .keyboardDeleteForward: return "Delete"
+        case .keyboardSpacebar: return "Space"
+        case .keyboardUpArrow: return "ArrowUp"
+        case .keyboardDownArrow: return "ArrowDown"
+        case .keyboardLeftArrow: return "ArrowLeft"
+        case .keyboardRightArrow: return "ArrowRight"
+        case .keyboardHome: return "Home"
+        case .keyboardEnd: return "End"
+        case .keyboardPageUp: return "PageUp"
+        case .keyboardPageDown: return "PageDown"
+        case .keyboardF1: return "F1"
+        case .keyboardF2: return "F2"
+        case .keyboardF3: return "F3"
+        case .keyboardF4: return "F4"
+        case .keyboardF5: return "F5"
+        case .keyboardF6: return "F6"
+        case .keyboardF7: return "F7"
+        case .keyboardF8: return "F8"
+        case .keyboardF9: return "F9"
+        case .keyboardF10: return "F10"
+        case .keyboardF11: return "F11"
+        case .keyboardF12: return "F12"
+        case .keyboardHyphen: return "Minus"
+        case .keyboardEqualSign: return "Equal"
+        case .keyboardOpenBracket: return "BracketLeft"
+        case .keyboardCloseBracket: return "BracketRight"
+        case .keyboardBackslash: return "Backslash"
+        case .keyboardSemicolon: return "Semicolon"
+        case .keyboardQuote: return "Quote"
+        case .keyboardGraveAccentAndTilde: return "Backquote"
+        case .keyboardComma: return "Comma"
+        case .keyboardPeriod: return "Period"
+        case .keyboardSlash: return "Slash"
+        case .keyboard0: return "Digit0"
+        default: break
         }
 
-        let raw = uiKey.keyCode.rawValue
+        let raw = usage.rawValue
         if raw >= UIKeyboardHIDUsage.keyboardA.rawValue && raw <= UIKeyboardHIDUsage.keyboardZ.rawValue {
-            let index = Int(raw - UIKeyboardHIDUsage.keyboardA.rawValue)
-            let scalar = UnicodeScalar(65 + index)!
-            let upper = String(scalar)
-            return MappedKey(key: upper.lowercased(), code: "Key\(upper)", modifiers: mods)
+            let scalar = UnicodeScalar(65 + Int(raw - UIKeyboardHIDUsage.keyboardA.rawValue))!
+            return "Key\(String(scalar))"
         }
-
         if raw >= UIKeyboardHIDUsage.keyboard1.rawValue && raw <= UIKeyboardHIDUsage.keyboard9.rawValue {
-            let digit = Int(raw - UIKeyboardHIDUsage.keyboard1.rawValue) + 1
-            return MappedKey(key: "\(digit)", code: "Digit\(digit)", modifiers: mods)
+            return "Digit\(Int(raw - UIKeyboardHIDUsage.keyboard1.rawValue) + 1)"
         }
-        if uiKey.keyCode == .keyboard0 {
-            return MappedKey(key: "0", code: "Digit0", modifiers: mods)
-        }
-
         return nil
     }
 }

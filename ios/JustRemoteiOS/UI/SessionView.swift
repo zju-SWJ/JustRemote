@@ -1,65 +1,202 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum MacInputFocusPolicy {
+    static let manualDismissCooldownSeconds: CFTimeInterval = 1.2
+
+    struct Context {
+        var isConnected: Bool = true
+        var preferenceEnabled: Bool = true
+        var isHoverActive: Bool = false
+        var isScreenLocked: Bool = false
+        var isObserveOnly: Bool = false
+        var isPiPActive: Bool = false
+        var hasModalPresented: Bool = false
+        var isKeyboardActive: Bool = false
+        var hasBiometricPassword: Bool = false
+        var dismissedForCurrentSecureCycle: Bool = false
+        var lastManualDismissAt: CFAbsoluteTime? = nil
+        var now: CFAbsoluteTime = 100
+        var cooldownSeconds: CFTimeInterval = manualDismissCooldownSeconds
+    }
+
+    static func shouldAutoShowKeyboard(focus: MacInputFocusState, context: Context) -> Bool {
+        guard focus.sequence > 0,
+              focus.trigger == "click",
+              context.preferenceEnabled,
+              !context.isHoverActive,
+              !context.isScreenLocked,
+              !context.isObserveOnly,
+              !context.isPiPActive,
+              !context.hasModalPresented,
+              !context.isKeyboardActive,
+              focus.editable,
+              (!focus.secure || !context.hasBiometricPassword) else {
+            return false
+        }
+        if let dismissedAt = context.lastManualDismissAt, (context.now - dismissedAt) < context.cooldownSeconds {
+            return false
+        }
+        return true
+    }
+
+    static func shouldShowSecurePasswordPill(focus: MacInputFocusState, context: Context) -> Bool {
+        context.isConnected
+            && focus.secure
+            && !context.isScreenLocked
+            && context.hasBiometricPassword
+            && !context.isObserveOnly
+            && !context.isPiPActive
+            && !context.isKeyboardActive
+            && !context.dismissedForCurrentSecureCycle
+    }
+}
+
 struct SessionView: View {
     @ObservedObject var client: RemoteClient
     @ObservedObject var hostStore: HostStore
 
     @StateObject private var zoomController = RemoteCanvasZoomController()
     @StateObject private var voiceDictation = VoiceDictationEngine()
+    @StateObject private var phoneMicStreamer = PhoneMicStreamer()
     @State private var hardwarePartiallyOpen = false
     @State private var isNativeKeyboardActive = false
     @State private var keyboardHeight: CGFloat = 0
+    @State private var composerBarHeight: CGFloat = 48
+    @State private var safeAreaInsets: EdgeInsets = EdgeInsets()
     @State private var canvasTouchSignal: Int = 0
     @State private var showingControlSheet = false
+    @State private var showingConnectionStatusSheet = false
     @State private var showingDirectFileImporter = false
     @State private var showingDirectBiometricSetup = false
     @State private var didApplyDebugLaunchFlags = false
+    @State private var didApplyPersistedViewModeForConnection = false
     @State private var virtualDisplayResizeTask: Task<Void, Never>?
     @State private var lastSyncedViewportAspect: Double?
     @State private var voiceErrorMessage: String?
     @State private var voiceErrorClearTask: Task<Void, Never>?
     @State private var isCommittingVoice: Bool = false
-    @AppStorage("com.sunwujie.justremote.ios.unifiedPill.edge.v1")
-    private var pillEdgeRaw: String = PillEdgeAnchor.trailing.rawValue
+    @State private var voiceBarAwaitingReturn: Bool = false
+    @State private var voiceReturnAutoHideTask: Task<Void, Never>?
+    @State private var lastManualKeyboardDismissAt: CFAbsoluteTime?
+    @State private var securePasswordPillDismissed: Bool = false
+    @State private var wantsPhoneMicActive: Bool = false
+    @AppStorage("com.sunwujie.justremote.ios.unifiedPill.slot.v2")
+    private var pillSlotRaw: String = PillSnapSlot.centerTrailing.rawValue
 
     private var lang: AppLanguage { hostStore.preferences.language }
+
+    private var isPillDockedAtTop: Bool {
+        (PillSnapSlot(rawValue: pillSlotRaw) ?? .centerTrailing).edgeAnchor == .top
+    }
+
+    private var hasBiometricPasswordForActiveHost: Bool {
+        client.hasBiometricPasswordForActiveHost
+    }
+
+    private var hasModalPresented: Bool {
+        showingControlSheet
+            || showingConnectionStatusSheet
+            || showingDirectFileImporter
+            || showingDirectBiometricSetup
+            || client.receivedMacFileURL != nil
+    }
+
+    private var shouldShowRemoteCursor: Bool {
+        isHoverActive || hostStore.preferences.touchInputMode != .direct
+    }
+
+    private func focusPolicyContext(now: CFAbsoluteTime = 0) -> MacInputFocusPolicy.Context {
+        MacInputFocusPolicy.Context(
+            isConnected: client.connectionState.isConnected,
+            preferenceEnabled: hostStore.preferences.autoShowKeyboardOnTextFocus,
+            isHoverActive: isHoverActive,
+            isScreenLocked: client.isMacScreenLocked,
+            isObserveOnly: client.isObserveOnly,
+            isPiPActive: client.isPiPActive,
+            hasModalPresented: hasModalPresented,
+            isKeyboardActive: isNativeKeyboardActive,
+            hasBiometricPassword: hasBiometricPasswordForActiveHost,
+            dismissedForCurrentSecureCycle: securePasswordPillDismissed,
+            lastManualDismissAt: lastManualKeyboardDismissAt,
+            now: now
+        )
+    }
+
+    private var shouldShowSecurePasswordPill: Bool {
+        MacInputFocusPolicy.shouldShowSecurePasswordPill(
+            focus: client.macInputFocus,
+            context: focusPolicyContext()
+        )
+    }
+
+    private var isVoiceBarVisible: Bool {
+        voiceDictation.isListening || voiceBarAwaitingReturn
+    }
+
+    /// Combined bottom occlusion (iOS system keyboard + 42pt Mac accessory bar + floating `KeyboardDraftComposerBar`)
+    /// so `RemoteCanvasContainer` pans lower Mac input boxes cleanly above the draft composer.
+    private var totalKeyboardOcclusionHeight: CGFloat {
+        guard isNativeKeyboardActive else { return 0 }
+        let barAllowance: CGFloat = max(composerBarHeight, 48) + 6
+        return keyboardHeight + barAllowance
+    }
+
+    /// Computes bottom padding for `KeyboardDraftComposerBar` inside the safe-area-respecting `SessionView`
+    /// container so `keyboardHeight` (measured from screen bottom) never double-counts `bottomSafeArea`,
+    /// leaving a crisp `4pt` breathing gap above the keyboard accessory bar.
+    static func composerBottomPadding(keyboardHeight: CGFloat, bottomSafeArea: CGFloat) -> CGFloat {
+        guard keyboardHeight > 10 else { return 8 }
+        return max(0, keyboardHeight - max(0, bottomSafeArea)) + 4
+    }
+
+    /// Preserves user-enabled Phone Mic intent across brief auto-reconnects and seamless WS->QUIC upgrades,
+    /// without fighting explicit off, Observe-Only mode, or built-in voice dictation.
+    static func shouldAutoRestorePhoneMic(
+        wantsPhoneMicActive: Bool,
+        isConnected: Bool,
+        isObserveOnly: Bool,
+        isMicDriverInstalled: Bool,
+        isPhoneMicEnabled: Bool,
+        isStreaming: Bool,
+        isVoiceDictationListening: Bool
+    ) -> Bool {
+        wantsPhoneMicActive
+            && isConnected
+            && !isObserveOnly
+            && isMicDriverInstalled
+            && !isVoiceDictationListening
+            && (!isPhoneMicEnabled || !isStreaming)
+    }
 
     /// Strictly physical form-factor driven: iPhone Duo horizontal tabletop half-fold (`UIHingeInteraction`) or automated Simulator flag only.
     private var isHoverActive: Bool {
         client.launchMockHover || hardwarePartiallyOpen
     }
 
+    private var canAutoApplyPersistedViewMode: Bool {
+        client.connectionState.isConnected
+            && client.hasCompletedInitialDisplaySync
+            && !client.isAdaptingDisplay
+            && !client.isObserveOnly
+            && !client.isMacScreenLocked
+            && !client.isPiPActive
+            && client.hello?.capabilities?.features.contains("windowFocusMode") == true
+    }
+
     var body: some View {
         ZStack {
             // Native iOS 27.1+ iPhone Duo tabletop/laptop hinge observer (horizontal crease ONLY, zero-touch passthrough)
-            HingePostureObserver { isTabletopHover, _ in
-                if hardwarePartiallyOpen != isTabletopHover {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                        hardwarePartiallyOpen = isTabletopHover
-                        if isTabletopHover {
-                            isNativeKeyboardActive = false
-                        }
+            HingePostureObserver { isTabletopHover in
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    hardwarePartiallyOpen = isTabletopHover
+                    if isTabletopHover {
+                        isNativeKeyboardActive = false
                     }
-                    HapticFeedback.selection()
                 }
+                HapticFeedback.selection()
             }
             .ignoresSafeArea(.all)
-            .allowsHitTesting(false)
-
-            // Hidden zero-interference native iOS keyboard host (Apple IME, WeChat/Sogou streaming Voice ASR + 42pt Mac accessory bar)
-            NativeKeyboardInputView(
-                client: client,
-                isActive: $isNativeKeyboardActive,
-                hasBiometricPassword: {
-                    _ = hostStore.biometricPasswordRevision
-                    return client.hasBiometricPasswordForActiveHost
-                }(),
-                suppressAccessoryBar: isHoverActive,
-                resetShadowSignal: canvasTouchSignal,
-                language: lang
-            )
-            .frame(width: 1, height: 1)
             .allowsHitTesting(false)
 
             // Main layout: SINGLE persistent RemoteCanvasContainer (never torn down across iPhone Duo fold/unfold!)
@@ -73,10 +210,8 @@ struct SessionView: View {
                             hostStore: hostStore,
                             zoomController: zoomController,
                             isHoverMode: isHoverActive,
-                            keyboardOcclusionHeight: isHoverActive ? 0 : keyboardHeight,
-                            allowHardwareKeyboardFocus: !isNativeKeyboardActive
-                                && !showingControlSheet
-                                && !showingDirectBiometricSetup,
+                            keyboardOcclusionHeight: isHoverActive ? 0 : totalKeyboardOcclusionHeight,
+                            allowHardwareKeyboardFocus: !isNativeKeyboardActive && !hasModalPresented,
                             onCanvasInteraction: {
                                 canvasTouchSignal &+= 1
                             },
@@ -84,7 +219,7 @@ struct SessionView: View {
                                 if isHoverActive {
                                     hostStore.preferences.hoverKeyboardCollapsed.toggle()
                                 } else {
-                                    isNativeKeyboardActive.toggle()
+                                    toggleNativeKeyboard()
                                 }
                             }
                         )
@@ -111,13 +246,14 @@ struct SessionView: View {
                             .allowsHitTesting(
                                 client.privacyOverrideAlert
                                 || client.pendingMacFileOffer != nil
-                                || voiceDictation.isListening
+                                || shouldShowSecurePasswordPill
+                                || isVoiceBarVisible
                                 || zoomController.isZoomed
                                 || client.isObserveOnly
                             )
                     }
                     .frame(width: geo.size.width, height: topHeight)
-                    .animation(.easeOut(duration: 0.22), value: client.isAdaptingDisplay)
+                    .animation(client.isAdaptingDisplay ? nil : .easeOut(duration: 0.22), value: client.isAdaptingDisplay)
                     .animation(.easeOut(duration: 0.2), value: client.isMacScreenLocked)
 
                     if isHoverActive {
@@ -127,31 +263,8 @@ struct SessionView: View {
                             hostStore: hostStore,
                             isVoiceListening: voiceDictation.isListening,
                             isSystemKeyboardActive: isNativeKeyboardActive,
-                            onToggleNativeKeyboard: {
-                                if isNativeKeyboardActive {
-                                    isNativeKeyboardActive = false
-                                } else {
-                                    if voiceDictation.isListening {
-                                        voiceDictation.cancel()
-                                    }
-                                    isNativeKeyboardActive = true
-                                }
-                            },
-                            onToggleVoiceDictation: {
-                                toggleVoiceDictation()
-                            },
-                            onPasteFromPhone: {
-                                handleCapsuleAction(.paste)
-                            },
-                            onSendFile: {
-                                handleCapsuleAction(.sendFile)
-                            },
-                            onMissionControl: {
-                                handleCapsuleAction(.missionControl)
-                            },
-                            onOpenControlSheet: {
-                                showingControlSheet = true
-                            }
+                            bottomSafeAreaInset: safeAreaInsets.bottom,
+                            onExecuteAction: handleCapsuleAction
                         )
                         .frame(width: geo.size.width, height: geo.size.height - topHeight)
                     }
@@ -166,7 +279,8 @@ struct SessionView: View {
                     hostStore: hostStore,
                     isNativeKeyboardActive: $isNativeKeyboardActive,
                     canvasTouchSignal: canvasTouchSignal,
-                    keyboardHeight: keyboardHeight,
+                    keyboardHeight: totalKeyboardOcclusionHeight,
+                    topSafeArea: safeAreaInsets.top,
                     isVoiceListening: voiceDictation.isListening,
                     onExecuteAction: { action in
                         handleCapsuleAction(action)
@@ -180,6 +294,47 @@ struct SessionView: View {
                     .transition(.opacity)
             }
         }
+        .onGeometryChange(for: EdgeInsets.self) { proxy in
+            proxy.safeAreaInsets
+        } action: { newInsets in
+            if abs(safeAreaInsets.top - newInsets.top) > 0.5
+                || abs(safeAreaInsets.bottom - newInsets.bottom) > 0.5
+                || abs(safeAreaInsets.leading - newInsets.leading) > 0.5
+                || abs(safeAreaInsets.trailing - newInsets.trailing) > 0.5 {
+                safeAreaInsets = newInsets
+            }
+        }
+        .overlay(alignment: .bottom) {
+            // Local Draft Composer Bar docked above the iOS keyboard + 42pt Mac Accessory Bar:
+            // subtracts `safeAreaInsets.bottom` so `keyboardHeight` (from physical screen bottom) never
+            // double-counts the Home Indicator safe area, while preserving horizontal safe area in landscape.
+            if isNativeKeyboardActive {
+                KeyboardDraftComposerBar(
+                    client: client,
+                    isActive: $isNativeKeyboardActive,
+                    hasBiometricPassword: hasBiometricPasswordForActiveHost,
+                    suppressAccessoryBar: false,
+                    language: lang,
+                    onManualDismiss: {
+                        lastManualKeyboardDismissAt = CFAbsoluteTimeGetCurrent()
+                    }
+                )
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { newHeight in
+                    if newHeight > 10 {
+                        composerBarHeight = newHeight
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, Self.composerBottomPadding(
+                    keyboardHeight: keyboardHeight,
+                    bottomSafeArea: safeAreaInsets.bottom
+                ))
+                .animation(.snappy(duration: 0.22), value: keyboardHeight)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+        }
         .background(Color.black)
         .ignoresSafeArea(.keyboard)
         .statusBarHidden(true)
@@ -187,37 +342,121 @@ struct SessionView: View {
         .onAppear {
             applyOptionalVerificationFlags()
             let remoteClient = client
+            voiceDictation.onAudioSessionWillActivate = { [weak remoteClient] in
+                remoteClient?.suspendAudioForDictation()
+            }
             voiceDictation.onAudioSessionNeedsRestore = { [weak remoteClient] in
                 remoteClient?.restoreAudioAfterDictation()
             }
+            phoneMicStreamer.onAudioSessionWillActivate = { [weak remoteClient] in
+                remoteClient?.suspendAudioForDictation()
+            }
+            phoneMicStreamer.onAudioSessionNeedsRestore = { [weak remoteClient] in
+                remoteClient?.restoreAudioAfterDictation()
+            }
+            phoneMicStreamer.onInterrupted = { [weak remoteClient] in
+                wantsPhoneMicActive = false
+                remoteClient?.setPhoneMicEnabled(false)
+            }
+            phoneMicStreamer.onDiagnostic = { [weak remoteClient] message in
+                remoteClient?.logDiagnostic("mic", message)
+            }
             scheduleAdaptiveVirtualDisplaySync(immediate: true)
+            applyPersistedViewModeIfNeeded()
         }
         .onChange(of: client.connectionState.isConnected) { _, isConnected in
             if isConnected {
                 scheduleAdaptiveVirtualDisplaySync(immediate: true)
-            } else if voiceDictation.isListening {
-                voiceDictation.cancel()
+                applyPersistedViewModeIfNeeded()
+                client.setCursorVisible(shouldShowRemoteCursor)
+                restorePhoneMicIfNeeded()
+            } else {
+                didApplyPersistedViewModeForConnection = false
+                securePasswordPillDismissed = false
+                lastManualKeyboardDismissAt = nil
+                isNativeKeyboardActive = false
+                dismissVoiceReturnPrompt()
+                if !client.isMaintainingConnection {
+                    wantsPhoneMicActive = false
+                }
+                stopPhoneMic(notifyMac: false)
+                if voiceDictation.isListening {
+                    voiceDictation.cancel()
+                }
             }
         }
+        .onChange(of: client.helloEpoch) { _, _ in
+            guard client.connectionState.isConnected else { return }
+            didApplyPersistedViewModeForConnection = false
+            applyPersistedViewModeIfNeeded()
+            client.setCursorVisible(shouldShowRemoteCursor)
+            restorePhoneMicIfNeeded()
+        }
+        .onChange(of: client.isPhoneMicEnabled) { _, enabled in
+            if !enabled && !client.isPhoneMicEnabled && phoneMicStreamer.isStreaming {
+                phoneMicStreamer.stop(restoreAudioSession: true)
+            }
+        }
+        .onChange(of: client.macInputFocus) { _, focus in
+            if !focus.secure {
+                securePasswordPillDismissed = false
+            }
+            if MacInputFocusPolicy.shouldAutoShowKeyboard(
+                focus: focus,
+                context: focusPolicyContext(now: CFAbsoluteTimeGetCurrent())
+            ) {
+                dismissVoiceReturnPrompt()
+                if voiceDictation.isListening {
+                    voiceDictation.cancel()
+                }
+                isNativeKeyboardActive = true
+            }
+        }
+        .onChange(of: canAutoApplyPersistedViewMode) { _, ready in
+            if ready {
+                applyPersistedViewModeIfNeeded()
+            }
+        }
+        .onChange(of: canvasTouchSignal) { _, _ in
+            dismissVoiceReturnPrompt()
+        }
         .onChange(of: client.isObserveOnly) { _, observing in
-            if observing && voiceDictation.isListening {
-                voiceDictation.cancel()
+            if observing {
+                isNativeKeyboardActive = false
+                dismissVoiceReturnPrompt()
+                wantsPhoneMicActive = false
+                stopPhoneMic(notifyMac: true)
+                if voiceDictation.isListening {
+                    voiceDictation.cancel()
+                }
             }
         }
         .onChange(of: isNativeKeyboardActive) { _, active in
-            if active { client.cancelAllTouchInput() }
+            client.logDiagnostic("keyboard", active ? "open" : "close")
+            if active {
+                client.cancelAllTouchInput()
+                dismissVoiceReturnPrompt()
+            } else {
+                scheduleAdaptiveVirtualDisplaySync(immediate: false)
+            }
             if active && voiceDictation.isListening {
                 voiceDictation.cancel()
             }
         }
-        .onChange(of: showingControlSheet) { _, showing in
-            if showing { dismissActiveInputsForModal() }
+        .onChange(of: keyboardHeight) { _, height in
+            if height < 10 && !isNativeKeyboardActive {
+                scheduleAdaptiveVirtualDisplaySync(immediate: false)
+            }
         }
-        .onChange(of: showingDirectFileImporter) { _, showing in
-            if showing { dismissActiveInputsForModal() }
+        .onChange(of: client.isPiPActive) { _, active in
+            if !active {
+                scheduleAdaptiveVirtualDisplaySync(immediate: false)
+            }
         }
-        .onChange(of: showingDirectBiometricSetup) { _, showing in
-            if showing { dismissActiveInputsForModal() }
+        .onChange(of: hasModalPresented) { _, showing in
+            if showing {
+                dismissActiveInputsForModal(cancelVoice: showingDirectBiometricSetup)
+            }
         }
         .onChange(of: zoomController.viewportSize) { _, _ in
             scheduleAdaptiveVirtualDisplaySync(immediate: false)
@@ -225,37 +464,52 @@ struct SessionView: View {
         .onChange(of: isHoverActive) { _, _ in
             client.cancelAllTouchInput()
             scheduleAdaptiveVirtualDisplaySync(immediate: false)
+            client.setCursorVisible(shouldShowRemoteCursor)
+        }
+        .onChange(of: hostStore.preferences.touchInputMode) { _, _ in
+            client.setCursorVisible(shouldShowRemoteCursor)
+        }
+        .onChange(of: hostStore.preferences.displayScaleFactor) { _, _ in
+            scheduleAdaptiveVirtualDisplaySync(immediate: false)
         }
         .onDisappear {
             virtualDisplayResizeTask?.cancel()
             voiceErrorClearTask?.cancel()
+            dismissVoiceReturnPrompt()
+            didApplyPersistedViewModeForConnection = false
+            securePasswordPillDismissed = false
+            lastManualKeyboardDismissAt = nil
+            wantsPhoneMicActive = false
+            stopPhoneMic(notifyMac: true)
             if voiceDictation.isListening {
                 voiceDictation.cancel()
             }
             isNativeKeyboardActive = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            dismissVoiceReturnPrompt()
             if voiceDictation.isListening {
                 voiceDictation.cancel()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            phoneMicStreamer.resumeIfPausedForInterruption()
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
             guard let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
-            let windowHeight: CGFloat = UIApplication.shared.connectedScenes
+            let window = UIApplication.shared.connectedScenes
                 .compactMap { $0 as? UIWindowScene }
                 .first(where: { $0.activationState == .foregroundActive })?
-                .keyWindow?.bounds.height ?? endFrame.maxY
-            let visibleHeight = max(0, windowHeight - endFrame.minY)
+                .keyWindow
+                ?? UIApplication.shared.connectedScenes
+                    .compactMap { ($0 as? UIWindowScene)?.keyWindow }
+                    .first
+            guard let window else { return }
+            let localEnd = window.convert(endFrame, from: nil)
+            let visibleHeight = max(0, window.bounds.maxY - localEnd.minY)
             let nextHeight: CGFloat = visibleHeight > 40 ? visibleHeight : 0
-
-            if nextHeight < 10 {
-                keyboardHeight = 0
-            } else if isNativeKeyboardActive && keyboardHeight > 0 && nextHeight > 60 && abs(nextHeight - keyboardHeight) < 60 {
-                // Latch stable keyboard height plateau while typing so IME candidate-bar expand/collapse never jitters the Mac canvas.
-                return
-            } else {
-                keyboardHeight = nextHeight
-            }
+            keyboardHeight = nextHeight < 10 ? 0 : nextHeight
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
             keyboardHeight = 0
@@ -263,8 +517,20 @@ struct SessionView: View {
         .sheet(isPresented: $showingControlSheet) {
             ControlCenterSheet(
                 client: client,
-                hostStore: hostStore
+                hostStore: hostStore,
+                zoomController: zoomController
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showingConnectionStatusSheet) {
+            NavigationStack {
+                ConnectionStatusView(
+                    client: client,
+                    language: lang,
+                    showCloseButton: true
+                )
+            }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -278,23 +544,12 @@ struct SessionView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingDirectBiometricSetup) {
-            if let hostID = client.activeHost?.id {
-                BiometricPasswordSetupSheet(
-                    language: lang,
-                    biometricKind: KeychainStore.currentBiometricKind(),
-                    hasExistingPassword: client.hasBiometricPasswordForActiveHost,
-                    onSave: { password in
-                        try hostStore.saveBiometricPassword(password, for: hostID)
-                    },
-                    onRemove: {
-                        hostStore.deleteBiometricPassword(for: hostID)
-                    }
-                )
-                .presentationDetents([.medium])
-                .presentationDragIndicator(.visible)
-            }
-        }
+        .biometricPasswordSheet(
+            isPresented: $showingDirectBiometricSetup,
+            hostID: client.activeHost?.id,
+            hostStore: hostStore,
+            language: lang
+        )
         .sheet(
             isPresented: Binding(
                 get: { client.receivedMacFileURL != nil },
@@ -306,7 +561,7 @@ struct SessionView: View {
             )
         ) {
             if let fileURL = client.receivedMacFileURL {
-                MacFileShareSheet(fileURL: fileURL) {
+                ActivityShareSheet(items: [fileURL]) {
                     client.clearReceivedMacFile()
                 }
                 .ignoresSafeArea()
@@ -330,141 +585,92 @@ struct SessionView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
+            // Compact one-tap biometric password fill pill when Mac focuses a secure password field
+            if shouldShowSecurePasswordPill {
+                securePasswordFillBanner
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
             // Missing Mac permission warning badge (only shown if needed)
             if let perms = client.permissions, !perms.allGranted {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .foregroundStyle(.orange)
-                    Text(perms.accessibility
-                         ? L10n.tr("请在 Mac 授权屏幕录制", "Allow Screen Recording on Mac", language: lang)
-                         : L10n.tr("请在 Mac 授权辅助功能", "Allow Accessibility on Mac", language: lang))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .adaptiveGlass(in: Capsule())
+                GlassStatusPill(
+                    systemImage: "exclamationmark.shield.fill",
+                    iconColor: .orange,
+                    text: perms.accessibility
+                        ? L10n.tr("请在 Mac 授权屏幕录制", "Allow Screen Recording on Mac", language: lang)
+                        : L10n.tr("请在 Mac 授权辅助功能", "Allow Accessibility on Mac", language: lang),
+                    font: .caption.weight(.medium)
+                )
                 .allowsHitTesting(false)
             }
 
             Spacer()
 
             // Center-bottom Live Voice Bar (ZERO screen shrink!), gesture badge, toast, file progress, observe-only, or zoom reset
-            if voiceDictation.isListening {
+            if isVoiceBarVisible {
                 liveVoiceBar
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let voiceErr = voiceErrorMessage {
-                HStack(spacing: 7) {
-                    Image(systemName: "mic.slash.fill")
-                        .foregroundStyle(.orange)
-                        .font(.caption.weight(.semibold))
-                    Text(voiceErr)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .adaptiveGlass(in: Capsule())
-                .allowsHitTesting(false)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                GlassStatusPill(systemImage: "mic.slash.fill", iconColor: .orange, text: voiceErr)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let badge = client.activeGestureBadge {
-                HStack(spacing: 6) {
-                    Image(systemName: "hand.point.up.left.fill")
-                        .font(.caption.weight(.semibold))
-                    Text(badge)
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .adaptiveGlass(in: Capsule())
+                GlassStatusPill(
+                    systemImage: "hand.point.up.left.fill",
+                    iconColor: .primary,
+                    text: badge,
+                    font: .subheadline.weight(.semibold)
+                )
                 .allowsHitTesting(false)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let toast = client.lastToast {
-                HStack(spacing: 7) {
-                    Image(systemName: toastIcon(for: toast.kind))
-                        .foregroundStyle(toastColor(for: toast.kind))
-                        .font(.caption.weight(.semibold))
-                    Text(toast.message)
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .adaptiveGlass(in: Capsule())
-                .allowsHitTesting(false)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                GlassStatusPill(systemImage: toast.kind.systemImage, iconColor: toast.kind.tintColor, text: toast.message)
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let progress = client.incomingFileProgress {
-                HStack(spacing: 8) {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.circular)
-                        .controlSize(.mini)
-                    Text(L10n.tr("正在获取文件…", "Fetching File…", language: lang))
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .adaptiveGlass(in: Capsule())
-                .allowsHitTesting(false)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                GlassStatusPill(progress: progress, text: L10n.tr("正在获取文件…", "Fetching File…", language: lang))
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if let progress = client.fileTransferProgress {
-                HStack(spacing: 8) {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.circular)
-                        .controlSize(.mini)
-                    Text(L10n.tr("正在发送文件…", "Sending File…", language: lang))
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .adaptiveGlass(in: Capsule())
-                .allowsHitTesting(false)
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                GlassStatusPill(progress: progress, text: L10n.tr("正在发送文件…", "Sending File…", language: lang))
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if client.isObserveOnly {
-                Button {
+                GlassStatusPill(
+                    systemImage: "lock.fill",
+                    iconColor: .primary,
+                    text: L10n.tr("已锁定输入 · 轻点恢复", "Input Locked · Tap to Resume", language: lang)
+                ) {
                     HapticFeedback.selection()
                     client.isObserveOnly = false
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.fill")
-                            .font(.caption.weight(.semibold))
-                        Text(L10n.tr("已锁定输入 · 轻点恢复", "Input Locked · Tap to Resume", language: lang))
-                            .font(.footnote.weight(.medium))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .adaptiveGlass(in: Capsule(), interactive: true)
                 }
-                .buttonStyle(.plain)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             } else if zoomController.isZoomed {
-                Button {
+                GlassStatusPill(
+                    trailingSystemImage: "arrow.counterclockwise",
+                    text: String(format: "%.1f×", zoomController.zoomScale),
+                    font: .caption.weight(.semibold),
+                    monospacedDigits: true
+                ) {
                     HapticFeedback.selection()
                     zoomController.resetZoom()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(verbatim: String(format: "%.1f×", zoomController.zoomScale))
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 10.5, weight: .bold))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .adaptiveGlass(in: Capsule(), interactive: true)
                 }
-                .buttonStyle(.plain)
                 .accessibilityLabel(L10n.tr("重置缩放", "Reset Zoom", language: lang))
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.horizontal, 12)
-        .padding(.top, (!isHoverActive && pillEdgeRaw == PillEdgeAnchor.top.rawValue) ? 62 : 10)
-        .padding(.bottom, isHoverActive ? 12 : max(keyboardHeight + 12, 18))
+        .padding(.leading, max(safeAreaInsets.leading, 12))
+        .padding(.trailing, max(safeAreaInsets.trailing, 12))
+        .padding(.top, max(safeAreaInsets.top, 10) + ((!isHoverActive && isPillDockedAtTop) ? 52 : 0))
+        .padding(
+            .bottom,
+            isHoverActive
+                ? 12
+                : (totalKeyboardOcclusionHeight > 0
+                    ? totalKeyboardOcclusionHeight + 12
+                    : max(safeAreaInsets.bottom + 8, 18))
+        )
         .animation(.spring(response: 0.28, dampingFraction: 0.86), value: client.privacyOverrideAlert)
         .animation(.easeOut(duration: 0.18), value: client.activeGestureBadge)
         .animation(.easeOut(duration: 0.2), value: client.lastToast)
@@ -472,36 +678,40 @@ struct SessionView: View {
         .animation(.easeOut(duration: 0.2), value: client.fileTransferProgress != nil)
         .animation(.easeOut(duration: 0.2), value: client.incomingFileProgress != nil)
         .animation(.snappy(duration: 0.24), value: client.pendingMacFileOffer?.id)
+        .animation(.snappy(duration: 0.24), value: shouldShowSecurePasswordPill)
         .animation(.easeOut(duration: 0.2), value: zoomController.isZoomed)
-        .animation(.snappy(duration: 0.22), value: voiceDictation.isListening)
+        .animation(.snappy(duration: 0.22), value: isVoiceBarVisible)
         .animation(.easeOut(duration: 0.2), value: voiceErrorMessage)
     }
 
     // MARK: - Floating Zero-Shrink Live Voice-to-Text Bar
 
     private var liveVoiceBar: some View {
+        let isAwaitingReturn = !voiceDictation.isListening && voiceBarAwaitingReturn
         let trimmed = voiceDictation.liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-        let levelScale = 1.0 + CGFloat(min(max(voiceDictation.audioLevel, 0), 1)) * 0.75
 
-        return HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(Color.red.opacity(0.24))
-                    .frame(width: 14, height: 14)
-                    .scaleEffect(levelScale)
-                    .animation(.easeOut(duration: 0.1), value: voiceDictation.audioLevel)
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 8, height: 8)
+        return InputComposerShell(expandsToFillWidth: false) {
+            if isAwaitingReturn {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .frame(width: 24, height: 24)
+            } else {
+                StatusPulseDot(color: .red, level: voiceDictation.audioLevel, frameSize: 24)
             }
-            .frame(width: 20, height: 20)
-
-            if trimmed.isEmpty {
+        } content: {
+            if isAwaitingReturn {
+                Text(L10n.tr("已填入", "Inserted", language: lang))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 260, minHeight: 32, alignment: .leading)
+            } else if trimmed.isEmpty {
                 Text(L10n.tr("正在聆听…", "Listening…", language: lang))
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .frame(maxWidth: 260, alignment: .leading)
+                    .frame(maxWidth: 260, minHeight: 32, alignment: .leading)
             } else {
                 ViewThatFits(in: .vertical) {
                     Text(trimmed)
@@ -509,7 +719,7 @@ struct SessionView: View {
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 260, alignment: .leading)
+                        .frame(maxWidth: 260, minHeight: 32, alignment: .leading)
 
                     ScrollViewReader { proxy in
                         ScrollView(.vertical, showsIndicators: false) {
@@ -535,65 +745,60 @@ struct SessionView: View {
                     }
                     .frame(maxWidth: 260, alignment: .leading)
                 }
-                .frame(maxHeight: 46)
+                .frame(minHeight: 32, maxHeight: 46)
             }
-
-            Button {
+        } actions: {
+            FloatingCircleIconButton.dismiss(
+                accessibilityLabel: isAwaitingReturn
+                    ? L10n.tr("关闭", "Dismiss", language: lang)
+                    : L10n.tr("取消语音输入", "Cancel Voice Input", language: lang)
+            ) {
                 HapticFeedback.selection()
-                voiceDictation.cancel()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 20))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 30)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isCommittingVoice)
-            .layoutPriority(1)
-            .accessibilityLabel(L10n.tr("取消语音输入", "Cancel Voice Input", language: lang))
-
-            Button {
-                commitVoiceDictation(submit: false)
-            } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "text.insert")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text(L10n.tr("填入", "Insert", language: lang))
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
-                        .fixedSize()
+                if isAwaitingReturn {
+                    dismissVoiceReturnPrompt()
+                } else {
+                    voiceDictation.cancel()
                 }
-                .foregroundStyle(trimmed.isEmpty ? Color.secondary.opacity(0.45) : Color.primary)
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .background(Color.primary.opacity(trimmed.isEmpty ? 0.05 : 0.10), in: Capsule())
             }
-            .buttonStyle(.plain)
-            .disabled(trimmed.isEmpty || isCommittingVoice)
-            .layoutPriority(1)
-            .accessibilityLabel(L10n.tr("填入语音文字", "Insert Voice Text", language: lang))
+            .disabled(!isAwaitingReturn && isCommittingVoice)
 
-            Button {
-                commitVoiceDictation(submit: true)
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 24))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(trimmed.isEmpty ? Color.secondary.opacity(0.45) : Color.accentColor)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Rectangle())
+            if isAwaitingReturn {
+                FloatingCircleIconButton.secondary(
+                    systemImage: "return",
+                    foreground: .primary.opacity(0.75),
+                    accessibilityLabel: L10n.tr("发送回车", "Send Return", language: lang)
+                ) {
+                    sendVoiceReturnAndDismiss()
+                }
+            } else if !trimmed.isEmpty {
+                FloatingCircleIconButton.secondary(
+                    systemImage: "arrow.up",
+                    accessibilityLabel: L10n.tr("填入文字", "Insert Text", language: lang)
+                ) {
+                    commitVoiceDictation(submit: false)
+                }
+                .disabled(isCommittingVoice)
+
+                FloatingCircleIconButton.primary(
+                    systemImage: "return",
+                    accessibilityLabel: L10n.tr("填入并发送", "Insert & Send", language: lang)
+                ) {
+                    commitVoiceDictation(submit: true)
+                }
+                .disabled(isCommittingVoice)
+            } else {
+                FloatingCircleIconButton.secondary(
+                    systemImage: "arrow.up",
+                    foreground: .secondary,
+                    accessibilityLabel: L10n.tr("填入文字", "Insert Text", language: lang)
+                ) {
+                    commitVoiceDictation(submit: false)
+                }
+                .disabled(true)
             }
-            .buttonStyle(.plain)
-            .disabled(trimmed.isEmpty || isCommittingVoice)
-            .layoutPriority(1)
-            .accessibilityLabel(L10n.tr("发送并回车", "Send & Return", language: lang))
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 8)
-        .adaptiveGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous), interactive: true)
+        .animation(.easeInOut(duration: 0.16), value: isAwaitingReturn)
+        .animation(.easeInOut(duration: 0.16), value: trimmed.isEmpty)
     }
 
     private func handleCapsuleAction(_ action: CapsuleActionID) {
@@ -601,16 +806,12 @@ struct SessionView: View {
         case .voice:
             toggleVoiceDictation()
 
+        case .phoneMic:
+            setPhoneMic(enabled: !(phoneMicStreamer.isStreaming || client.isPhoneMicEnabled))
+
         case .keyboard:
             HapticFeedback.light()
-            if isNativeKeyboardActive {
-                isNativeKeyboardActive = false
-            } else {
-                if voiceDictation.isListening {
-                    voiceDictation.cancel()
-                }
-                isNativeKeyboardActive = true
-            }
+            toggleNativeKeyboard()
 
         case .paste:
             HapticFeedback.light()
@@ -636,12 +837,16 @@ struct SessionView: View {
             } else if pb.hasURLs, let urlString = pb.url?.absoluteString, !urlString.isEmpty {
                 client.pasteClipboardToMac(urlString)
             } else {
-                showVoiceError(L10n.tr("剪贴板为空", "Clipboard is empty", language: lang))
+                client.showToast(.info, L10n.tr("剪贴板为空", "Clipboard is empty", language: lang))
             }
 
         case .audio:
             HapticFeedback.selection()
             client.toggleAudioMute()
+
+        case .connectionStatus:
+            HapticFeedback.light()
+            showingConnectionStatusSheet = true
 
         case .settings:
             HapticFeedback.light()
@@ -649,19 +854,12 @@ struct SessionView: View {
 
         case .disconnect:
             HapticFeedback.medium()
+            wantsPhoneMicActive = false
             client.disconnect()
 
         case .lockInput:
             HapticFeedback.selection()
             client.isObserveOnly.toggle()
-
-        case .privacy:
-            HapticFeedback.selection()
-            client.setPrivacyMode(enabled: !client.privacyModeEnabled)
-
-        case .pip:
-            HapticFeedback.light()
-            zoomController.togglePictureInPicture()
 
         case .sendFile:
             HapticFeedback.light()
@@ -669,7 +867,6 @@ struct SessionView: View {
 
         case .unlockMac:
             HapticFeedback.light()
-            _ = hostStore.biometricPasswordRevision
             if client.hasBiometricPasswordForActiveHost {
                 Task { @MainActor in
                     await client.sendBiometricPassword(submit: false)
@@ -682,61 +879,213 @@ struct SessionView: View {
             HapticFeedback.light()
             client.sendAction(.missionControl)
 
+        case .launchpad:
+            HapticFeedback.light()
+            client.sendAction(.launchpad)
+
         case .showDesktop:
             HapticFeedback.light()
             client.sendAction(.showDesktop)
+
+        case .touchMode:
+            HapticFeedback.selection()
+            client.cancelAllTouchInput()
+            let next: TouchInputMode = (hostStore.preferences.touchInputMode == .direct) ? .trackpad : .direct
+            hostStore.preferences.touchInputMode = next
+            client.showGestureBadge(next.modeBadgeText(in: lang))
+
+        case .windowFocusMode:
+            guard !client.isObserveOnly else { return }
+            HapticFeedback.selection()
+            let next: ViewDisplayMode = (client.viewDisplayMode == .windowFocus) ? .fullDesktop : .windowFocus
+            hostStore.preferences.viewDisplayMode = next
+            didApplyPersistedViewModeForConnection = true
+            let size = zoomController.recommendedVirtualDisplayLogicalSize(
+                scaleFactor: hostStore.preferences.displayScaleFactor
+            )
+            client.setViewDisplayMode(next, width: size.width, height: size.height)
+            client.showGestureBadge(next.modeBadgeText(in: lang))
 
         case .shortcut(let shortcutID):
             guard let item = hostStore.preferences.resolveCapsuleShortcut(id: shortcutID) else { return }
             HapticFeedback.light()
             switch item.kind {
-            case .hostAction(let hostAction):
-                client.sendAction(hostAction)
             case .shortcut(let key, let code, let modifiers):
                 client.sendKeyCombo(key: key, code: code, modifiers: modifiers)
-            case .promptComposer:
-                isNativeKeyboardActive = true
             }
         }
     }
 
-    private func dismissActiveInputsForModal() {
+    private func toggleNativeKeyboard() {
+        if isNativeKeyboardActive {
+            lastManualKeyboardDismissAt = CFAbsoluteTimeGetCurrent()
+            isNativeKeyboardActive = false
+            return
+        }
+        guard !client.isObserveOnly else { return }
+        if voiceDictation.isListening {
+            voiceDictation.cancel()
+        }
+        isNativeKeyboardActive = true
+    }
+
+    private func dismissActiveInputsForModal(cancelVoice: Bool = true) {
         client.cancelAllTouchInput()
+        dismissVoiceReturnPrompt()
         if isNativeKeyboardActive {
             isNativeKeyboardActive = false
         }
+        if cancelVoice && voiceDictation.isListening {
+            voiceDictation.cancel()
+        }
+    }
+
+    private func restorePhoneMicIfNeeded() {
+        guard Self.shouldAutoRestorePhoneMic(
+            wantsPhoneMicActive: wantsPhoneMicActive,
+            isConnected: client.connectionState.isConnected,
+            isObserveOnly: client.isObserveOnly,
+            isMicDriverInstalled: client.isMicDriverInstalled,
+            isPhoneMicEnabled: client.isPhoneMicEnabled,
+            isStreaming: phoneMicStreamer.isStreaming,
+            isVoiceDictationListening: voiceDictation.isListening
+        ) else { return }
+        setPhoneMic(enabled: true, showToast: false)
+    }
+
+    private func setPhoneMic(enabled: Bool, showToast: Bool = true) {
+        if !enabled {
+            wantsPhoneMicActive = false
+            let wasActive = phoneMicStreamer.isStreaming || client.isPhoneMicEnabled
+            stopPhoneMic(notifyMac: true)
+            if showToast && wasActive {
+                client.showToast(.info, L10n.tr("手机麦克风已关闭", "Phone Mic Off", language: lang))
+            }
+            return
+        }
+        guard client.connectionState.isConnected, !client.isObserveOnly else { return }
+        guard client.isMicDriverInstalled else {
+            _ = client.setPhoneMicEnabled(true)
+            return
+        }
+        // Mutual exclusion with built-in voice-to-text dictation
+        dismissVoiceReturnPrompt()
         if voiceDictation.isListening {
             voiceDictation.cancel()
+        }
+        wantsPhoneMicActive = true
+        let remoteClient = client
+        let language = lang
+        phoneMicStreamer.start(
+            language: language,
+            onPacket: { [weak remoteClient] packet in
+                remoteClient?.sendMicAudioFrame(packet)
+            },
+            onError: { message in
+                wantsPhoneMicActive = false
+                if showToast {
+                    showVoiceError(message)
+                }
+            },
+            onStarted: {
+                if remoteClient.setPhoneMicEnabled(true) {
+                    if !remoteClient.isAudioMuted {
+                        Task { @MainActor in
+                            remoteClient.resumeAudioAfterPhoneMicStart()
+                        }
+                    }
+                    if showToast {
+                        remoteClient.showToast(.info, L10n.tr("手机麦克风已开启", "Phone Mic On", language: language))
+                    }
+                } else {
+                    wantsPhoneMicActive = false
+                    phoneMicStreamer.stop(restoreAudioSession: true)
+                }
+            }
+        )
+    }
+
+    private func stopPhoneMic(notifyMac: Bool, restoreAudioSession: Bool = true) {
+        // Always stop unconditionally so a pending mic-permission request is cancelled cleanly too.
+        phoneMicStreamer.stop(restoreAudioSession: restoreAudioSession)
+        if notifyMac && client.isPhoneMicEnabled {
+            client.setPhoneMicEnabled(false)
         }
     }
 
     private func toggleVoiceDictation() {
         if voiceDictation.isListening {
-            commitVoiceDictation(submit: false)
+            commitVoiceDictation()
             return
         }
         guard client.connectionState.isConnected, !client.isObserveOnly, !isCommittingVoice else { return }
+        // Mutual exclusion: starting voice-to-text dictation cleanly stops live Phone Mic streaming.
+        wantsPhoneMicActive = false
+        let suspendedPhoneMic = phoneMicStreamer.isStreaming || client.isPhoneMicEnabled
+        if suspendedPhoneMic {
+            stopPhoneMic(notifyMac: true, restoreAudioSession: false)
+        }
+        dismissVoiceReturnPrompt()
         isNativeKeyboardActive = false
         voiceErrorMessage = nil
         HapticFeedback.light()
+        client.logDiagnostic("voice", "start")
+        let remoteClient = client
         voiceDictation.start(language: lang) { message in
+            if suspendedPhoneMic {
+                remoteClient.restoreAudioAfterDictation()
+            }
             showVoiceError(message)
         }
     }
 
-    private func commitVoiceDictation(submit: Bool) {
+    private func commitVoiceDictation(submit: Bool = false) {
         guard !isCommittingVoice else { return }
         isCommittingVoice = true
         Task { @MainActor in
             defer { isCommittingVoice = false }
             let text = await voiceDictation.finishAndCommit()
             if !text.isEmpty {
-                HapticFeedback.trigger(.success)
+                client.logDiagnostic("voice", "commit len=\(text.count) submit=\(submit)")
+                HapticFeedback.trigger(.light)
                 client.sendText(text, submit: submit)
+                if submit {
+                    dismissVoiceReturnPrompt()
+                } else if client.connectionState.isConnected && !client.isObserveOnly && !isNativeKeyboardActive {
+                    showVoiceReturnPrompt()
+                }
             } else {
+                client.logDiagnostic("voice", "commit empty")
                 HapticFeedback.selection()
+                dismissVoiceReturnPrompt()
             }
         }
+    }
+
+    private func showVoiceReturnPrompt() {
+        voiceReturnAutoHideTask?.cancel()
+        voiceBarAwaitingReturn = true
+        voiceReturnAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4.0))
+            guard !Task.isCancelled else { return }
+            voiceBarAwaitingReturn = false
+        }
+    }
+
+    private func dismissVoiceReturnPrompt() {
+        voiceReturnAutoHideTask?.cancel()
+        voiceReturnAutoHideTask = nil
+        if voiceBarAwaitingReturn {
+            voiceBarAwaitingReturn = false
+        }
+    }
+
+    private func sendVoiceReturnAndDismiss() {
+        dismissVoiceReturnPrompt()
+        guard client.connectionState.isConnected, !client.isObserveOnly else { return }
+        client.logDiagnostic("voice", "sendReturn")
+        HapticFeedback.light()
+        client.sendKeyCombo(key: "Enter", code: "Enter", modifiers: [])
     }
 
     private func showVoiceError(_ message: String) {
@@ -747,6 +1096,40 @@ struct SessionView: View {
             guard !Task.isCancelled else { return }
             voiceErrorMessage = nil
         }
+    }
+
+    private var securePasswordFillBanner: some View {
+        let bioKind = KeychainStore.currentBiometricKind()
+
+        return HStack(spacing: 8) {
+            Button {
+                HapticFeedback.light()
+                Task { @MainActor in
+                    await client.sendBiometricPassword(submit: false)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: bioKind.systemImage)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(L10n.tr("填入密码", "Fill Password", language: lang))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            FloatingCircleIconButton.dismiss(
+                accessibilityLabel: L10n.tr("关闭", "Dismiss", language: lang)
+            ) {
+                HapticFeedback.selection()
+                securePasswordPillDismissed = true
+            }
+        }
+        .floatingCapsuleBannerChrome()
     }
 
     private func macFileOfferBanner(_ offer: ClipboardFileOfferMessage) -> some View {
@@ -770,38 +1153,24 @@ struct SessionView: View {
             }
             .frame(maxWidth: 170, alignment: .leading)
 
-            Button {
-                dismissActiveInputsForModal()
-                client.fetchPendingMacFile()
-            } label: {
-                Text(L10n.tr("获取", "Get", language: lang))
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
-            .layoutPriority(1)
+            HStack(spacing: 4) {
+                FloatingCircleIconButton.primary(
+                    systemImage: "arrow.down",
+                    accessibilityLabel: L10n.tr("获取文件", "Get File", language: lang)
+                ) {
+                    dismissActiveInputsForModal(cancelVoice: false)
+                    client.fetchPendingMacFile()
+                }
 
-            Button {
-                HapticFeedback.selection()
-                client.dismissMacFileOffer()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                FloatingCircleIconButton.dismiss(
+                    accessibilityLabel: L10n.tr("忽略文件", "Dismiss File Offer", language: lang)
+                ) {
+                    HapticFeedback.selection()
+                    client.dismissMacFileOffer()
+                }
             }
-            .buttonStyle(.plain)
-            .layoutPriority(1)
-            .accessibilityLabel(L10n.tr("忽略文件", "Dismiss File Offer", language: lang))
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 8)
-        .adaptiveGlass(in: Capsule(), interactive: true)
-        .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+        .floatingCapsuleBannerChrome()
     }
 
     // MARK: - Responsive Mac Local-Override Privacy Alert Banner (1-Row Wide / 2-Row Portrait — Zero Truncation!)
@@ -809,12 +1178,10 @@ struct SessionView: View {
     private var privacyOverrideBanner: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {
-                privacyOverrideHeader
+                privacyOverrideHeader(singleLine: true)
                 privacyOverrideActions
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .adaptiveGlass(in: Capsule(), interactive: true)
+            .floatingCapsuleBannerChrome()
             .overlay(
                 Capsule()
                     .stroke(Color.orange.opacity(0.45), lineWidth: 1.0)
@@ -822,7 +1189,7 @@ struct SessionView: View {
 
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    privacyOverrideHeader
+                    privacyOverrideHeader(singleLine: false)
                     Spacer(minLength: 4)
                     privacyOverrideDismissButton
                 }
@@ -841,7 +1208,7 @@ struct SessionView: View {
         }
     }
 
-    private var privacyOverrideHeader: some View {
+    private func privacyOverrideHeader(singleLine: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "lock.open.trianglebadge.exclamationmark.fill")
                 .font(.system(size: 16, weight: .semibold))
@@ -850,12 +1217,13 @@ struct SessionView: View {
             Text(L10n.tr("Mac 端已手动解除隐私模式", "Privacy unlocked on Mac", language: lang))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.primary)
-                .fixedSize(horizontal: true, vertical: false)
+                .lineLimit(singleLine ? 1 : 2)
+                .fixedSize(horizontal: singleLine, vertical: false)
         }
     }
 
     private var privacyOverrideActions: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             privacyOverrideRelockButton
             privacyOverrideDisconnectButton
             privacyOverrideDismissButton
@@ -863,44 +1231,45 @@ struct SessionView: View {
     }
 
     private var privacyOverrideRelockButton: some View {
-        Button(L10n.tr("重新锁定", "Relock", language: lang)) {
+        FloatingCircleIconButton(
+            systemImage: "lock.fill",
+            glyphSize: 13,
+            weight: .semibold,
+            foreground: .white,
+            background: .orange,
+            accessibilityLabel: L10n.tr("重新锁定", "Relock", language: lang)
+        ) {
             HapticFeedback.light()
             client.setPrivacyMode(enabled: true)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(.orange)
-        .controlSize(.mini)
     }
 
     private var privacyOverrideDisconnectButton: some View {
-        Button(L10n.tr("断开", "Disconnect", language: lang)) {
+        FloatingCircleIconButton(
+            systemImage: "power",
+            glyphSize: 13,
+            weight: .semibold,
+            foreground: .white,
+            background: .red,
+            accessibilityLabel: L10n.tr("断开连接", "Disconnect", language: lang)
+        ) {
             HapticFeedback.medium()
             client.disconnect()
         }
-        .buttonStyle(.bordered)
-        .tint(.red)
-        .controlSize(.mini)
     }
 
     private var privacyOverrideDismissButton: some View {
-        Button {
+        FloatingCircleIconButton.dismiss(
+            accessibilityLabel: L10n.tr("忽略提醒", "Dismiss Alert", language: lang)
+        ) {
             HapticFeedback.selection()
             client.dismissPrivacyOverrideAlert()
-        } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(L10n.tr("忽略提醒", "Dismiss Alert", language: lang))
     }
 
     // MARK: - Single-Layer Material Connecting Overlay, Mac Lock Card & Frosted Display Adaptation Veil
 
     private var macScreenLockedOverlay: some View {
-        let _ = hostStore.biometricPasswordRevision
         let hasBioPassword = client.hasBiometricPasswordForActiveHost
         let bioKind = KeychainStore.currentBiometricKind()
 
@@ -913,7 +1282,7 @@ struct SessionView: View {
                 .font(.headline)
                 .foregroundStyle(.primary)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 if hasBioPassword {
                     Button {
                         HapticFeedback.light()
@@ -921,20 +1290,26 @@ struct SessionView: View {
                             await client.sendBiometricPassword(submit: true)
                         }
                     } label: {
-                        Label(bioKind.unlockTitle(in: lang), systemImage: bioKind.systemImage)
+                        Image(systemName: bioKind.systemImage)
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 44, height: 32)
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonBorderShape(.capsule)
+                    .accessibilityLabel(bioKind.unlockTitle(in: lang))
                     .disabled(client.isObserveOnly)
                 } else {
                     Button {
                         HapticFeedback.light()
                         showingDirectBiometricSetup = true
                     } label: {
-                        Label(L10n.tr("设置生物解锁", "Set Up Biometric Unlock", language: lang), systemImage: bioKind.systemImage)
+                        Label(bioKind.setupUnlockTitle(in: lang), systemImage: bioKind.systemImage)
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .frame(height: 32)
                     }
                     .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonBorderShape(.capsule)
                     .disabled(client.activeHost == nil)
                 }
 
@@ -942,10 +1317,13 @@ struct SessionView: View {
                     HapticFeedback.light()
                     isNativeKeyboardActive = true
                 } label: {
-                    Label(L10n.tr("键盘输入", "Keyboard", language: lang), systemImage: "keyboard")
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 44, height: 32)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonBorderShape(.capsule)
+                .accessibilityLabel(L10n.tr("键盘", "Keyboard", language: lang))
                 .disabled(client.isObserveOnly)
             }
         }
@@ -991,32 +1369,19 @@ struct SessionView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Button(L10n.tr("取消", "Cancel", language: lang)) {
+                Button {
                     client.disconnect()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonBorderShape(.circle)
+                .accessibilityLabel(L10n.tr("取消", "Cancel", language: lang))
             }
             .padding(.horizontal, 28)
             .padding(.vertical, 22)
-        }
-    }
-
-    private func toastIcon(for kind: ClientToast.Kind) -> String {
-        switch kind {
-        case .info: return "info.circle.fill"
-        case .success: return "checkmark.circle.fill"
-        case .warning: return "exclamationmark.triangle.fill"
-        case .error: return "xmark.octagon.fill"
-        }
-    }
-
-    private func toastColor(for kind: ClientToast.Kind) -> Color {
-        switch kind {
-        case .info: return .blue
-        case .success: return .green
-        case .warning: return .orange
-        case .error: return .red
         }
     }
 
@@ -1030,7 +1395,7 @@ struct SessionView: View {
         let nextAspect = Double(size.width / size.height)
         virtualDisplayResizeTask?.cancel()
         if immediate {
-            let target = zoomController.recommendedVirtualDisplayLogicalSize()
+            let target = zoomController.recommendedVirtualDisplayLogicalSize(scaleFactor: hostStore.preferences.displayScaleFactor)
             lastSyncedViewportAspect = nextAspect
             client.setVirtualDisplay(enabled: true, width: target.width, height: target.height, scale: 2.0)
             return
@@ -1046,13 +1411,29 @@ struct SessionView: View {
         virtualDisplayResizeTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled, !client.isPiPActive, !isNativeKeyboardActive, keyboardHeight < 10 else { return }
-            let target = zoomController.recommendedVirtualDisplayLogicalSize()
+            let target = zoomController.recommendedVirtualDisplayLogicalSize(scaleFactor: hostStore.preferences.displayScaleFactor)
             let liveSize = zoomController.viewportSize
             if liveSize.width > 50, liveSize.height > 50 {
                 lastSyncedViewportAspect = Double(liveSize.width / liveSize.height)
             }
             client.setVirtualDisplay(enabled: true, width: target.width, height: target.height, scale: 2.0)
         }
+    }
+
+    /// Auto-applies persisted `.windowFocus` at most once per connection after initial virtual-display
+    /// adaptation settles, skipping observe-only, PiP, locked-Mac, or legacy hosts without `"windowFocusMode"`.
+    private func applyPersistedViewModeIfNeeded() {
+        guard !didApplyPersistedViewModeForConnection,
+              canAutoApplyPersistedViewMode,
+              hostStore.preferences.viewDisplayMode == .windowFocus else {
+            return
+        }
+        didApplyPersistedViewModeForConnection = true
+        guard client.viewDisplayMode != .windowFocus else { return }
+        let size = zoomController.recommendedVirtualDisplayLogicalSize(
+            scaleFactor: hostStore.preferences.displayScaleFactor
+        )
+        client.setViewDisplayMode(.windowFocus, width: size.width, height: size.height)
     }
 
     private func applyOptionalVerificationFlags() {
@@ -1063,21 +1444,4 @@ struct SessionView: View {
             showingControlSheet = true
         }
     }
-}
-
-// MARK: - Native iOS Share / Save Sheet for Files Fetched from Mac
-
-private struct MacFileShareSheet: UIViewControllerRepresentable {
-    let fileURL: URL
-    let onComplete: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            onComplete()
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

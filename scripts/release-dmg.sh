@@ -32,6 +32,9 @@ with an /Applications drag-install symlink, signs the .dmg with Developer ID,
 and optionally submits to Apple notarytool + staples + validates.
 
 Environment variables:
+  APP_VERSION             Override CFBundleShortVersionString (default: 1.0.0; --version also sets this)
+  APP_BUILD               Override CFBundleVersion (default: 11)
+  APP_BUNDLE_ID           Override CFBundleIdentifier (default: com.sunwujie.JustRemote)
   CODESIGN_IDENTITY       Override signing identity (auto-detects Developer ID Application)
   NOTARY_PROFILE          Keychain profile name for `xcrun notarytool submit`
   SPARKLE_FEED_URL        Override SUFeedURL (default: GitHub Releases latest appcast.xml)
@@ -51,7 +54,11 @@ log() {
 }
 
 if [[ "$SKIP_BUNDLE" -eq 0 ]]; then
-  "$ROOT_DIR/scripts/bundle-app.sh"
+  if [[ -n "$VERSION_OVERRIDE" ]]; then
+    APP_VERSION="$VERSION_OVERRIDE" "$ROOT_DIR/scripts/bundle-app.sh"
+  else
+    "$ROOT_DIR/scripts/bundle-app.sh"
+  fi
 fi
 
 if [[ ! -d "$APP_DIR" ]]; then
