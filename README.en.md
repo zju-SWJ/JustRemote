@@ -14,10 +14,10 @@ Both apps follow the system language by default. Choose English or Simplified Ch
 
 | Device | Installation |
 | --- | --- |
-| Mac | When a build is available, download the `.dmg` from [GitHub Releases](https://github.com/zju-SWJ/JustRemote/releases), open it and drag JustRemote to Applications. |
-| iPhone or iPad | We plan to distribute the first beta through [TestFlight](https://testflight.apple.com/). Once you receive a JustRemote invitation, follow the link to install the beta. |
+| Mac | Download the `.dmg` from [GitHub Releases](https://github.com/zju-SWJ/JustRemote/releases), open it and drag JustRemote to Applications. |
+| iPhone or iPad | Install the public beta via [TestFlight](https://testflight.apple.com/join/TJf921QA). |
 
-If there’s no Mac download yet or you don’t have a beta invitation, you can wait for testing to open or [build from source](#build-from-source).
+You can also [build from source](#build-from-source) if you prefer to compile or customize either app.
 
 ### Connect for the first time
 
@@ -52,7 +52,7 @@ Expand the Edge Capsule and tap an app to bring it to the front—including apps
 
 **System audio and virtual microphone.** In addition to streaming Mac audio to your mobile device, you can install the bundled CoreAudio virtual microphone driver (`JustRemoteMic.driver`) on your Mac to use your iPhone or iPad as a Mac audio input.
 
-**Half-folded iPhone Duo.** On iOS 27.1 or later, fold the device like a laptop to show the Mac above the hinge and a Touch Bar, five-row keyboard and trackpad below. Press `fn` for `F1–F12` or hide the keyboard for a larger trackpad. Folding the device like a book keeps the remote view full screen.
+**Half-folded iPhone Duo.** On iOS 27.1 or later, fold the device like a laptop to show the Mac above the hinge and a customizable Touch Bar (under **Settings → Touch Bar**), five-row keyboard and trackpad below. Press `fn` for `F1–F12` or hide the keyboard for a larger trackpad. Folding the device like a book keeps the remote view full screen.
 
 ## Transfer files
 

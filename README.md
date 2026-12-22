@@ -16,10 +16,10 @@ JustRemote（轻远控）让你用 iPhone 或 iPad 操作 Mac。Mac 端常驻菜
 
 | 设备 | 安装方式 |
 | --- | --- |
-| Mac | 安装包发布后，从 [GitHub Releases](https://github.com/zju-SWJ/JustRemote/releases) 下载 `.dmg`，打开后把轻远控拖进「应用程序」 |
-| iPhone 或 iPad | 首轮测试计划通过 [TestFlight](https://testflight.apple.com/) 分发。收到轻远控的测试邀请后，用邀请链接安装测试版 |
+| Mac | 从 [GitHub Releases](https://github.com/zju-SWJ/JustRemote/releases) 下载 `.dmg`，打开后把轻远控拖进「应用程序」 |
+| iPhone 或 iPad | 通过 [TestFlight](https://testflight.apple.com/join/TJf921QA) 安装公开测试版 |
 
-如果发布页还没有安装包，或你还没有测试邀请，可以等测试开放，也可以[自行编译](#从源码构建)。
+如需自行修改或编译，也可参考下方[从源码构建](#从源码构建)。
 
 ### 第一次连接
 
@@ -54,7 +54,7 @@ JustRemote（轻远控）让你用 iPhone 或 iPad 操作 Mac。Mac 端常驻菜
 
 **系统音频与虚拟麦克风**。除将 Mac 声音转发到移动端外，还可在 Mac 端一键安装内置的 CoreAudio 虚拟麦克风驱动（`JustRemoteMic.driver`），将 iPhone 或 iPad 的麦克风直接作为 Mac 的输入设备使用。
 
-**iPhone Duo 半折模式**需要 iOS 27.1 或更新系统。像笔记本电脑一样上下折叠时，上半屏显示 Mac，下半屏提供 Touch Bar、五行键盘和多指触控板。按 `fn` 切换到 `F1–F12`，收起键盘可扩大触控区域。像翻书一样左右折叠时，远程画面保持全屏。
+**iPhone Duo 半折模式**需要 iOS 27.1 或更新系统。像笔记本电脑一样上下折叠时，上半屏显示 Mac，下半屏提供可自定义的 Touch Bar（在「设置 → Touch Bar」中调整按钮与组合键）、五行键盘和多指触控板。按 `fn` 切换到 `F1–F12`，收起键盘可扩大触控区域。像翻书一样左右折叠时，远程画面保持全屏。
 
 ## 在 Mac 和移动设备之间传文件
 
