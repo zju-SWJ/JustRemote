@@ -5278,31 +5278,50 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(obj["trigger"] as? String, "poll")
 
         // 2) Table-driven classification: secure fields, Chromium residual guard, SecurityAgent/PID corroboration,
-        //    read-only/disabled filters, click bounding-box hit-testing, and zero I-beam fallback (all 20 scenarios)
+        //    read-only/disabled filters, strict AXWebArea/AXGroup/AXEditable checks, click bounding-box + hit-test
+        //    corroboration, and zero I-beam fallback
         let secureState = InputFocusState(editable: true, secure: true)
         let editableState = InputFocusState(editable: true, secure: false)
         let bottomInput = AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: CGRect(x: 100, y: 600, width: 800, height: 80))
+        let largeEditor = AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: CGRect(x: 0, y: 40, width: 1440, height: 860))
         let framelessInput = AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: nil)
         let secureBox = AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: true, frame: CGRect(x: 100, y: 400, width: 300, height: 32))
+        let compactHitField = AXFocusedElementSnapshot(role: "AXTextField", isEnabled: true, isEditable: true, isValueSettable: true, frame: CGRect(x: 200, y: 500, width: 300, height: 36))
+        let terminalSecureEnv = SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.apple.Terminal", frontmostAppPID: 1234, topmostVisibleWindowBundleID: "com.apple.Terminal", consoleSecureInputPIDs: [1234])
         let cases: [(AXFocusedElementSnapshot?, SecureInputEnvironmentSnapshot, InputFocusTrigger, CGPoint?, AXFocusedElementSnapshot?, InputFocusState, String)] = [
             (AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: true), .inactive, .click, nil, nil, secureState, "secure subrole"),
             (AXFocusedElementSnapshot(role: "AXSecureTextField", subrole: nil, isEnabled: true), .inactive, .poll, nil, nil, secureState, "secure role"),
             (AXFocusedElementSnapshot(role: "AXTextField", subrole: "AXSecureTextField", isEnabled: false), .inactive, .click, nil, nil, .none, "disabled secure"),
             (AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.google.Chrome", frontmostAppPID: 4200, topmostVisibleWindowBundleID: "com.google.Chrome", consoleSecureInputPIDs: [9999]), .poll, nil, nil, .none, "Chromium residual secure input"),
             (nil, SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.apple.Terminal", frontmostAppPID: 1234, topmostVisibleWindowBundleID: "com.apple.SecurityAgent", consoleSecureInputPIDs: []), .poll, nil, nil, secureState, "SecurityAgent"),
-            (nil, SecureInputEnvironmentSnapshot(isSecureEventInputEnabled: true, frontmostAppBundleID: "com.apple.Terminal", frontmostAppPID: 1234, topmostVisibleWindowBundleID: "com.apple.Terminal", consoleSecureInputPIDs: [1234]), .poll, nil, nil, secureState, "matching consoleSecureInputPID"),
+            (nil, terminalSecureEnv, .poll, nil, nil, secureState, "matching consoleSecureInputPID on poll"),
+            (nil, terminalSecureEnv, .click, CGPoint(x: 400, y: 200), nil, .none, "matching consoleSecureInputPID on click with nil AX must not pop keyboard anywhere"),
             (AXFocusedElementSnapshot(role: "AXTextField", isEnabled: true, isValueSettable: true), .inactive, .click, nil, nil, editableState, "settable text field"),
             (AXFocusedElementSnapshot(role: "AXTextField", isEnabled: true, isEditable: false, isValueSettable: false), .inactive, .click, nil, nil, .none, "read-only text field"),
+            (AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: false, isValueSettable: true), .inactive, .click, nil, nil, .none, "explicit AXEditable=false overrides isValueSettable"),
             (AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: false, isEditable: true, isValueSettable: true), .inactive, .click, nil, nil, .none, "disabled text area"),
-            (AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: true), .inactive, .click, nil, nil, editableState, "editable web area"),
-            (AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isValueSettable: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, editableState, "editable AXGroup"),
+            (AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: true, isValueSettable: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, .none, "AXWebArea document root must never classify as editable"),
+            (AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isValueSettable: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, .none, "AXGroup without explicit AXEditable=true must not classify as editable"),
+            (AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isEditable: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, editableState, "explicitly editable contenteditable AXGroup"),
+            (AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, hasEditableAncestor: true, hasSelectedTextRange: true), .inactive, .click, nil, nil, editableState, "AXEditableAncestor contenteditable AXGroup"),
             (AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: false, isValueSettable: false, hasSelectedTextRange: true), .inactive, .click, nil, nil, .none, "non-editable web area"),
             (bottomInput, .inactive, .click, CGPoint(x: 400, y: 200), nil, .none, "click outside bottom input"),
             (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), nil, editableState, "click inside bottom input"),
-            (bottomInput, .inactive, .click, CGPoint(x: 92, y: 640), nil, editableState, "click within 12pt edge tolerance"),
+            (bottomInput, .inactive, .click, CGPoint(x: 93, y: 640), nil, editableState, "click within 8pt edge tolerance"),
+            (bottomInput, .inactive, .click, CGPoint(x: 88, y: 640), nil, .none, "click 12pt outside edge must not trigger"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true), editableState, "compact focused input tolerates opaque AXWebArea hit"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), .none, "compact focused input vetoes explicit AXButton hit"),
+            (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), nil, .none, "nil hit inside large focused frame must not trigger"),
+            (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), .none, "button hit inside large focused frame must not trigger"),
+            (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true), .none, "non-editable static text hit inside large focused frame must not trigger"),
+            (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true, isEditable: true), .none, "AXWebArea hit inside large focused frame must not trigger"),
+            (largeEditor, .inactive, .click, CGPoint(x: 400, y: 640), bottomInput, editableState, "editable hit corroborated inside focused frame"),
             (framelessInput, .inactive, .click, CGPoint(x: 400, y: 200), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true), .none, "frameless non-editable hit-test"),
             (framelessInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true), editableState, "frameless editable hit-test"),
             (nil, .inactive, .click, CGPoint(x: 400, y: 200), nil, .none, "no I-beam fallback on nil AX"),
+            (nil, .inactive, .click, CGPoint(x: 300, y: 518), compactHitField, editableState, "nil focused AX allows standard text field hit containing click"),
+            (nil, .inactive, .click, CGPoint(x: 300, y: 200), compactHitField, .none, "nil focused AX rejects standard text field hit outside click"),
+            (nil, .inactive, .click, CGPoint(x: 300, y: 518), AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isEditable: true, hasSelectedTextRange: true, frame: CGRect(x: 0, y: 0, width: 1000, height: 800)), .none, "nil focused AX never falls back to AXGroup container"),
             (secureBox, .inactive, .click, CGPoint(x: 500, y: 100), nil, .none, "click outside secure box"),
             (secureBox, .inactive, .poll, nil, nil, secureState, "poll secure box")
         ]
@@ -5313,6 +5332,14 @@ final class JustRemoteCoreTests: XCTestCase {
                 label
             )
         }
+        XCTAssertTrue(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXStaticText")))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXStaticText", isEditable: false)))
+        XCTAssertTrue(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXGroup")))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXGroup", isEditable: false)))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXButton")))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXWebArea")))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXLink")))
+        XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXScrollArea")))
 
         // 3) Deduplicator: poll emits strictly on changes; click re-emits when editable == true
         var dedupe = InputFocusDeduplicator()

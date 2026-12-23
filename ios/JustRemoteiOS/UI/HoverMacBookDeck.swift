@@ -1323,7 +1323,7 @@ final class ForceTouchTrackpadSurface: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelInput()
+        touchController.handleTouchesCancelled(touches, allActiveTouches: event?.touches(for: self) ?? [])
     }
 
     func cancelInput() {

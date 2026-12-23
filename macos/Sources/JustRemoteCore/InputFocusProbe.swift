@@ -25,6 +25,7 @@ public struct AXFocusedElementSnapshot: Sendable, Equatable {
     public let subrole: String?
     public let isEnabled: Bool?
     public let isEditable: Bool?
+    public let hasEditableAncestor: Bool
     public let isValueSettable: Bool
     public let hasSelectedTextRange: Bool
     /// Element's on-screen global CoreGraphics frame (`kAXPositionAttribute` + `kAXSizeAttribute`), if available.
@@ -35,6 +36,7 @@ public struct AXFocusedElementSnapshot: Sendable, Equatable {
         subrole: String? = nil,
         isEnabled: Bool? = nil,
         isEditable: Bool? = nil,
+        hasEditableAncestor: Bool = false,
         isValueSettable: Bool = false,
         hasSelectedTextRange: Bool = false,
         frame: CGRect? = nil
@@ -43,6 +45,7 @@ public struct AXFocusedElementSnapshot: Sendable, Equatable {
         self.subrole = subrole
         self.isEnabled = isEnabled
         self.isEditable = isEditable
+        self.hasEditableAncestor = hasEditableAncestor
         self.isValueSettable = isValueSettable
         self.hasSelectedTextRange = hasSelectedTextRange
         self.frame = frame
@@ -136,33 +139,92 @@ public final class InputFocusProbe: @unchecked Sendable {
         "AXSearchField"
     ]
 
+    /// Non-standard container roles that may represent `contenteditable` inputs (never `AXWebArea`,
+    /// which is the full-window document root in Electron/Chromium/WebKit apps).
     public static let richTextEditableRoles: Set<String> = [
-        "AXWebArea",
         "AXGroup"
     ]
 
+    /// Explicit non-text interactive or structural chrome roles that must never climb to an
+    /// enclosing editable container during hit-testing.
+    public static let nonEditableInteractiveRoles: Set<String> = [
+        "AXButton",
+        "AXLink",
+        "AXImage",
+        "AXMenuItem",
+        "AXMenuButton",
+        "AXPopUpButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXTab",
+        "AXTabGroup",
+        "AXToolbar",
+        "AXScrollBar",
+        "AXSlider",
+        "AXDisclosureTriangle",
+        "AXHeading",
+        "AXList",
+        "AXOutline",
+        "AXTable",
+        "AXRow",
+        "AXColumn",
+        "AXCell",
+        "AXScrollArea",
+        "AXSplitGroup",
+        "AXSplitter",
+        "AXWindow",
+        "AXApplication",
+        "AXMenuBar",
+        "AXMenu",
+        "AXSheet",
+        "AXWebArea",
+        "AXUnknown"
+    ]
+
+    /// Opaque top-level container roles that Chromium/Electron may return from
+    /// `AXUIElementCopyElementAtPosition` when full manual accessibility is not enabled.
+    private static let opaqueHitContainerRoles: Set<String> = [
+        "AXWindow",
+        "AXApplication",
+        "AXWebArea"
+    ]
+
+    /// Tight border tolerance around a focused text control's bounding box for click containment.
+    public static let clickFrameTolerance: CGFloat = 8
+
     /// Classifies a single `AXFocusedElementSnapshot` into `(editable, secure)`.
     private static func classifyAXElement(_ el: AXFocusedElementSnapshot) -> InputFocusState {
-        if el.isEnabled == false {
+        if el.isEnabled == false || el.isEditable == false {
             return .none
         }
         if el.subrole == "AXSecureTextField" || el.role == "AXSecureTextField" {
             return InputFocusState(editable: true, secure: true)
         }
         if let role = el.role, standardEditableRoles.contains(role) {
-            let writable = el.isValueSettable || (el.isEditable == true)
+            let writable = (el.isEditable == true) || el.isValueSettable
             return InputFocusState(editable: writable, secure: false)
         }
         if let role = el.role, richTextEditableRoles.contains(role) {
-            let writable = (el.isEditable == true) || (el.hasSelectedTextRange && el.isValueSettable)
+            let writable = (el.isEditable == true || el.hasEditableAncestor)
+                && (el.isValueSettable || el.hasSelectedTextRange)
             return InputFocusState(editable: writable, secure: false)
         }
         return .none
     }
 
-    /// Pure focus classification combining AX element metadata, click hit-testing against the focused element's
-    /// bounding box (to prevent stale bottom-input focus in Electron/WeChat from popping the keyboard on blank/message
-    /// taps), and verified secure-input ownership. Never uses I-beam cursor shape as an editability fallback.
+    private static func frameContainsClick(_ frame: CGRect, _ clickPoint: CGPoint) -> Bool {
+        guard frame.width > 0, frame.height > 0 else { return false }
+        return frame.insetBy(dx: -clickFrameTolerance, dy: -clickFrameTolerance).contains(clickPoint)
+    }
+
+    private static func isOversizedContainerFrame(_ frame: CGRect) -> Bool {
+        frame.width > 600 && frame.height > 400
+    }
+
+    /// Pure focus classification combining strict AX element metadata, click bounding-box containment,
+    /// and click-point hit-testing (to prevent stale focus or full-window Electron/WebView containers
+    /// from popping the keyboard on blank/message/button taps), plus verified secure-input ownership.
+    /// Never uses I-beam cursor shape as an editability fallback.
     public static func evaluate(
         element: AXFocusedElementSnapshot?,
         environment: SecureInputEnvironmentSnapshot,
@@ -187,13 +249,37 @@ public final class InputFocusProbe: @unchecked Sendable {
             if classified.editable {
                 if trigger == .click, let clickPoint {
                     if let frame = el.frame, frame.width > 0, frame.height > 0 {
-                        guard frame.insetBy(dx: -12, dy: -12).contains(clickPoint) else {
+                        guard frameContainsClick(frame, clickPoint) else {
+                            return .none
+                        }
+                        if let hit = elementAtClickPoint {
+                            if classifyAXElement(hit).editable {
+                                if let hitFrame = hit.frame, hitFrame.width > 0, hitFrame.height > 0 {
+                                    guard frameContainsClick(hitFrame, clickPoint) else {
+                                        return .none
+                                    }
+                                }
+                            } else {
+                                // For oversized frames (e.g. full-pane editors/containers), ANY non-editable hit vetoes.
+                                // For compact inputs (chat box, URL bar, search field), allow opaque top-level containers
+                                // (`AXWindow`/`AXApplication`/`AXWebArea`) returned when Chromium manual AX is off,
+                                // while still vetoing explicit chrome/buttons/non-editable elements.
+                                let isOpaqueContainer = hit.role.map({ opaqueHitContainerRoles.contains($0) }) ?? false
+                                if isOversizedContainerFrame(frame) || !isOpaqueContainer {
+                                    return .none
+                                }
+                            }
+                        } else if isOversizedContainerFrame(frame) {
                             return .none
                         }
                     } else if let hit = elementAtClickPoint {
-                        let hitClassified = classifyAXElement(hit)
-                        guard hitClassified.editable else {
+                        guard classifyAXElement(hit).editable else {
                             return .none
+                        }
+                        if let hitFrame = hit.frame, hitFrame.width > 0, hitFrame.height > 0 {
+                            guard frameContainsClick(hitFrame, clickPoint) else {
+                                return .none
+                            }
                         }
                     } else {
                         return .none
@@ -212,16 +298,23 @@ public final class InputFocusProbe: @unchecked Sendable {
         }
 
         // 2) No focused AX element returned (e.g. SecurityAgent modal or Terminal sudo):
-        // Corroborated secure environment still triggers password banner.
-        if corroboratedSecureEnv {
+        // Poll always surfaces the password fill pill; click only allows explicit SecurityAgent modals.
+        if corroboratedSecureEnv && (trigger == .poll || matchesSecurityBundle) {
             return InputFocusState(editable: true, secure: true)
         }
 
-        // 3) Click hit-test fallback ONLY when AX returned an explicitly editable control at `clickPoint`
-        // (never I-beam cursor heuristic, which false-triggers on read-only chat messages/web text/PDFs).
+        // 3) Click hit-test fallback ONLY when AX returned an explicitly editable standard input control
+        // whose bounding box strictly contains `clickPoint` (never AXWebArea/AXGroup containers, never I-beam).
         if trigger == .click, let hit = elementAtClickPoint {
             let hitClassified = classifyAXElement(hit)
-            if hitClassified.editable {
+            if hitClassified.editable,
+               let role = hit.role,
+               (standardEditableRoles.contains(role) || hitClassified.secure) {
+                if let clickPoint {
+                    guard let hitFrame = hit.frame, frameContainsClick(hitFrame, clickPoint) else {
+                        return .none
+                    }
+                }
                 return hitClassified
             }
         }
@@ -236,16 +329,19 @@ public final class InputFocusProbe: @unchecked Sendable {
 
     private let isMock: Bool
     private let probeOverride: (@Sendable (InputFocusTrigger, CGPoint?) -> InputFocusState)?
+    private let onDiagnostic: (@Sendable (String) -> Void)?
     private let queue = DispatchQueue(label: "com.sunwujie.justremote.input-focus-probe", qos: .userInitiated)
     private let stateLock = OSAllocatedUnfairLock(initialState: ControlState())
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     public init(
         isMock: Bool = false,
-        probeOverride: (@Sendable (InputFocusTrigger, CGPoint?) -> InputFocusState)? = nil
+        probeOverride: (@Sendable (InputFocusTrigger, CGPoint?) -> InputFocusState)? = nil,
+        onDiagnostic: (@Sendable (String) -> Void)? = nil
     ) {
         self.isMock = isMock
         self.probeOverride = probeOverride
+        self.onDiagnostic = onDiagnostic
     }
 
     public func reset() {
@@ -255,9 +351,9 @@ public final class InputFocusProbe: @unchecked Sendable {
         }
     }
 
-    /// Schedules a debounced click probe (default 50 ms so AppKit/WebKit/Electron finishes committing focus).
+    /// Schedules a debounced click probe (default 90 ms so AppKit/WebKit/Electron finishes committing focus).
     public func scheduleClickProbe(
-        delayMs: Int = 50,
+        delayMs: Int = 90,
         clickPoint: CGPoint?,
         shouldContinue: @escaping @Sendable () -> Bool,
         onEmit: @escaping @Sendable (InputFocusMessage) -> Void
@@ -308,17 +404,28 @@ public final class InputFocusProbe: @unchecked Sendable {
 
         let axTrusted = AXIsProcessTrusted()
         let axElement = axTrusted ? readFocusedAXElementSnapshot() : nil
-        // Only perform hit-test AX lookup on click when focused element is missing OR has no valid bounding box.
-        let needsClickHitTest = axTrusted && trigger == .click && clickPoint != nil && (axElement == nil || axElement?.frame == nil)
+        // Always hit-test `clickPoint` on `.click` so non-editable buttons, links, messages,
+        // blank areas, or overlays inside/over a large focused element's bounding box never false-trigger.
+        let needsClickHitTest = axTrusted && trigger == .click && clickPoint != nil
         let elementAtClick = needsClickHitTest ? clickPoint.flatMap { readEditableElementAtPosition($0) } : nil
         let env = readSecureInputEnvironment()
-        return Self.evaluate(
+        let result = Self.evaluate(
             element: axElement,
             environment: env,
             trigger: trigger,
             clickPoint: clickPoint,
             elementAtClickPoint: elementAtClick
         )
+        if trigger == .click && (result.editable || (axElement.map { Self.classifyAXElement($0).editable } == true)), let onDiagnostic {
+            let fRole = axElement?.role ?? "nil"
+            let fEdit = axElement?.isEditable.map { $0 ? "1" : "0" } ?? (axElement?.hasEditableAncestor == true ? "a" : "-")
+            let fSize = axElement?.frame.map { "\(Int($0.width.rounded()))x\(Int($0.height.rounded()))" } ?? "-"
+            let hRole = elementAtClick?.role ?? "nil"
+            let hEdit = elementAtClick?.isEditable.map { $0 ? "1" : "0" } ?? (elementAtClick?.hasEditableAncestor == true ? "a" : "-")
+            let hSize = elementAtClick?.frame.map { "\(Int($0.width.rounded()))x\(Int($0.height.rounded()))" } ?? "-"
+            onDiagnostic("click editable=\(result.editable ? 1 : 0) secure=\(result.secure ? 1 : 0) f=\(fRole)(e:\(fEdit),\(fSize)) h=\(hRole)(e:\(hEdit),\(hSize))")
+        }
+        return result
     }
 
     private func readFocusedAXElementSnapshot() -> AXFocusedElementSnapshot? {
@@ -338,8 +445,19 @@ public final class InputFocusProbe: @unchecked Sendable {
         return readAXElementSnapshot(element)
     }
 
-    /// Hit-tests `clickPoint` via `AXUIElementCopyElementAtPosition`, walking up to 2 ancestor levels if the
-    /// clicked leaf is nested text inside an editable container (e.g. `AXStaticText` inside `AXTextArea`).
+    /// Returns `true` only when a hit-tested leaf element represents inline text content that may sit
+    /// inside an editable text box (never buttons, links, images, web areas, or explicit non-editable chrome).
+    public static func canClimbFromHitLeaf(_ leaf: AXFocusedElementSnapshot) -> Bool {
+        guard leaf.isEditable != false, let role = leaf.role else {
+            return false
+        }
+        return role == "AXStaticText" || role == "AXGroup"
+    }
+
+    /// Hit-tests `clickPoint` via `AXUIElementCopyElementAtPosition`, walking up at most 3 ancestor levels
+    /// only when the clicked leaf is inline text content (`AXStaticText` or inline `AXGroup` with
+    /// `isEditable != false`). Never climbs out of explicit buttons, links, images, web areas, or
+    /// intermediate nodes marked `isEditable == false`.
     private func readEditableElementAtPosition(_ point: CGPoint) -> AXFocusedElementSnapshot? {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, 0.08)
@@ -350,24 +468,35 @@ public final class InputFocusProbe: @unchecked Sendable {
             return nil
         }
 
-        var current: AXUIElement? = leaf
-        var firstSnapshot: AXFocusedElementSnapshot?
+        let firstSnapshot = readAXElementSnapshot(leaf)
+        if Self.classifyAXElement(firstSnapshot).editable {
+            return firstSnapshot
+        }
+
+        guard Self.canClimbFromHitLeaf(firstSnapshot) else {
+            return firstSnapshot
+        }
+
+        var current: AXUIElement = leaf
         for _ in 0..<3 {
-            guard let el = current else { break }
-            let snap = readAXElementSnapshot(el)
-            if firstSnapshot == nil {
-                firstSnapshot = snap
-            }
-            if Self.classifyAXElement(snap).editable {
-                return snap
-            }
             var parentRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
                   let parentRef,
                   CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
                 break
             }
-            current = unsafeDowncast(parentRef, to: AXUIElement.self)
+            let parent = unsafeDowncast(parentRef, to: AXUIElement.self)
+            let snap = readAXElementSnapshot(parent)
+            if Self.classifyAXElement(snap).editable {
+                return snap
+            }
+            if snap.isEditable == false {
+                break
+            }
+            if let role = snap.role, Self.nonEditableInteractiveRoles.contains(role) {
+                break
+            }
+            current = parent
         }
         return firstSnapshot
     }
@@ -378,7 +507,25 @@ public final class InputFocusProbe: @unchecked Sendable {
         let role = MacOSWindowing.copyAXString(element, kAXRoleAttribute as CFString)
         let subrole = MacOSWindowing.copyAXString(element, kAXSubroleAttribute as CFString)
         let isEnabled = MacOSWindowing.copyAXBool(element, kAXEnabledAttribute as CFString)
-        let isEditable = MacOSWindowing.copyAXBool(element, "AXEditable" as CFString)
+        let isEditable = MacOSWindowing.copyAXBool(element, "AXIsEditable" as CFString)
+            ?? MacOSWindowing.copyAXBool(element, "AXEditable" as CFString)
+
+        var editableAncestorRef: CFTypeRef?
+        let hasEditableAncestor: Bool = {
+            guard AXUIElementCopyAttributeValue(
+                element,
+                "AXEditableAncestor" as CFString,
+                &editableAncestorRef
+            ) == .success,
+                  let ref = editableAncestorRef,
+                  CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+                return false
+            }
+            let ancestor = unsafeDowncast(ref, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(ancestor, 0.08)
+            let ancestorRole = MacOSWindowing.copyAXString(ancestor, kAXRoleAttribute as CFString)
+            return ancestorRole != nil && ancestorRole != "AXWebArea"
+        }()
 
         var settable = DarwinBoolean(false)
         let isValueSettable = (AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success)
@@ -396,6 +543,7 @@ public final class InputFocusProbe: @unchecked Sendable {
             subrole: subrole,
             isEnabled: isEnabled,
             isEditable: isEditable,
+            hasEditableAncestor: hasEditableAncestor,
             isValueSettable: isValueSettable,
             hasSelectedTextRange: hasSelectedTextRange,
             frame: MacOSWindowing.readAXFrame(element)

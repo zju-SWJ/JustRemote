@@ -1076,7 +1076,7 @@ final class MacTouchSurfaceController: NSObject {
         super.init()
 
         holdRecognizer.addTarget(self, action: #selector(handleHoldDrag(_:)))
-        holdRecognizer.minimumPressDuration = 0.25
+        holdRecognizer.minimumPressDuration = 0.36
         holdRecognizer.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         holdRecognizer.cancelsTouchesInView = false
         holdRecognizer.delaysTouchesEnded = false
@@ -1108,7 +1108,7 @@ final class MacTouchSurfaceController: NSObject {
         engine.applyPreferences(prefs)
         let effectiveMode: TouchInputMode = allowsDirectTouch ? prefs.touchInputMode : .trackpad
         engine.touchInputMode = effectiveMode
-        holdRecognizer.minimumPressDuration = (effectiveMode == .direct) ? 0.38 : 0.25
+        holdRecognizer.minimumPressDuration = (effectiveMode == .direct) ? 0.38 : 0.36
     }
 
     func syncCursor(_ state: CursorState) {
@@ -1119,6 +1119,7 @@ final class MacTouchSurfaceController: NSObject {
     func handleTouchesBegan(_ touches: Set<UITouch>, allActiveTouches: Set<UITouch>) {
         guard !touches.isEmpty else { return }
         syncPreferences(client.hostStore.preferences)
+        engine.isCanvasZoomed = client.isCanvasZoomed
         HapticFeedback.prepare()
         syncCursor(client.cursorState)
         onActiveTouchCentroid?(centroid(of: allActiveTouches))
@@ -1139,8 +1140,8 @@ final class MacTouchSurfaceController: NSObject {
         updateDisplayLink()
     }
 
-    func handleTouchesCancelled(_ touches: Set<UITouch>) {
-        onActiveTouchCentroid?(nil)
+    func handleTouchesCancelled(_ touches: Set<UITouch>, allActiveTouches: Set<UITouch> = []) {
+        onActiveTouchCentroid?(centroid(of: allActiveTouches))
         dispatch(engine.touchesCancelled(makeSamples(from: touches)))
         updateDisplayLink()
     }
@@ -1573,6 +1574,10 @@ private final class RemoteCanvasSurfaceView: UIView {
             applyPinch(scaleDelta: scaleDelta, center: anchor)
         }
 
+        client.onCanvasPinchEnded = { [weak self] in
+            self?.snapMicroZoomBackToRestIfNeeded()
+        }
+
         client.onCanvasPan = { [weak self] dx, dy in
             self?.applyPan(dx: dx, dy: dy)
         }
@@ -1593,6 +1598,8 @@ private final class RemoteCanvasSurfaceView: UIView {
         client.onRequiresDisplayLayerFlush = nil
         client.onVisualRipple = nil
         client.onCanvasPinch = nil
+        client.onCanvasPinchEnded = nil
+        client.isCanvasZoomed = false
         client.onCanvasPan = nil
         client.cancelCanvasInput = nil
     }
@@ -2018,6 +2025,7 @@ private final class RemoteCanvasSurfaceView: UIView {
 
         zoomController.zoomScale = zoomScale
         zoomController.isZoomed = zoomScale > 1.05
+        client.isCanvasZoomed = zoomScale > 1.05
         touchController?.updateCanvasZoomed(zoomScale > 1.05)
     }
 
@@ -2240,7 +2248,12 @@ private final class RemoteCanvasSurfaceView: UIView {
         }
 
         guard !directTouches.isEmpty else { return }
-        touchController.handleTouchesCancelled(directTouches)
+        touchController.handleTouchesCancelled(directTouches, allActiveTouches: event?.touches(for: self) ?? [])
+    }
+
+    private func snapMicroZoomBackToRestIfNeeded() {
+        guard zoomScale > 1.0, zoomScale < 1.06 else { return }
+        setZoom(scale: 1.0, pan: .zero, animated: true)
     }
 
     func stopMomentumDisplayLink() {

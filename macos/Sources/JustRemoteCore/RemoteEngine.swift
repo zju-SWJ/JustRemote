@@ -1187,7 +1187,7 @@ public final class RemoteEngine: ObservableObject {
 
     public let isMockMode: Bool
     public let authStore: AuthStore
-    public let diagnosticLog = DiagnosticLog(maxEntries: 120)
+    public let diagnosticLog: DiagnosticLog
 
     // MARK: - Modular Components
 
@@ -1351,7 +1351,14 @@ public final class RemoteEngine: ObservableObject {
         self.lockScreenAction = lockScreenAction
         let persistedAutoLock = mockMode ? false : UserDefaults.standard.bool(forKey: Self.autoLockOnDisconnectDefaultsKey)
         self.isAutoLockOnDisconnectEnabled = persistedAutoLock
-        self.inputFocusProbe = inputFocusProbe ?? InputFocusProbe(isMock: mockMode)
+        let diagLog = DiagnosticLog(maxEntries: 120)
+        self.diagnosticLog = diagLog
+        self.inputFocusProbe = inputFocusProbe ?? InputFocusProbe(
+            isMock: mockMode,
+            onDiagnostic: { [weak diagLog] detail in
+                diagLog?.record("inputFocus", detail)
+            }
+        )
         let resolvedMicBridge = virtualMicBridge ?? VirtualMicBridge()
         self.virtualMicBridge = resolvedMicBridge
         let initialMicInstalled = resolvedMicBridge.isDriverInstalled
@@ -2566,7 +2573,7 @@ public final class RemoteEngine: ObservableObject {
         let clickPoint = InputInjector.mapNormalizedToGlobal(nx: x, ny: y, bounds: bounds)
         let cb = makeInputFocusProbeCallbacks(for: session, mockMode: mockMode)
         inputFocusProbe.scheduleClickProbe(
-            delayMs: 50,
+            delayMs: 90,
             clickPoint: clickPoint,
             shouldContinue: cb.shouldContinue,
             onEmit: cb.onEmit

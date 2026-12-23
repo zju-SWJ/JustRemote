@@ -1723,6 +1723,105 @@ final class JustRemoteiOSTests: XCTestCase {
             TouchSample(id: 20, location: CGPoint(x: 100, y: 200), timestamp: 3.09),
             TouchSample(id: 21, location: CGPoint(x: 245, y: 200), timestamp: 3.09)
         ])
+
+        // Holistic anti-false-pinch & multi-touch regressions:
+        // 1) Staggered 2-finger right-click tap with wide finger spacing (> 32pt) must still emit .rightClick
+        _ = engine.touchesBegan([
+            TouchSample(id: 30, location: CGPoint(x: 80, y: 200), timestamp: 4.00),
+            TouchSample(id: 31, location: CGPoint(x: 190, y: 200), timestamp: 4.01)
+        ])
+        XCTAssertTrue(engine.touchesEnded([TouchSample(id: 30, location: CGPoint(x: 82, y: 201), timestamp: 4.08)]).isEmpty)
+        let staggeredRightClick = engine.touchesEnded([TouchSample(id: 31, location: CGPoint(x: 191, y: 202), timestamp: 4.10)])
+        XCTAssertTrue(staggeredRightClick.contains(.rightClick(nx: engine.cursor.x, ny: engine.cursor.y)))
+
+        // 2) Parallel 2-finger drag with slight splay / uneven finger speed must NOT trigger pinch-zoom
+        engine.isCanvasZoomed = false
+        _ = engine.touchesBegan([
+            TouchSample(id: 40, location: CGPoint(x: 100, y: 200), timestamp: 5.00),
+            TouchSample(id: 41, location: CGPoint(x: 170, y: 200), timestamp: 5.00)
+        ])
+        let parallelMove = engine.touchesMoved([
+            TouchSample(id: 40, location: CGPoint(x: 100, y: 172), timestamp: 5.03),
+            TouchSample(id: 41, location: CGPoint(x: 182, y: 180), timestamp: 5.03)
+        ])
+        XCTAssertFalse(parallelMove.contains { if case .canvasPinch = $0 { return true }; return false })
+        XCTAssertTrue(parallelMove.contains { if case .scroll(_, _, _, _, .began, _) = $0 { return true }; return false })
+        // Lifting 1 finger early while the other wiggles must NOT jump into pinch or cancel scroll
+        _ = engine.touchesEnded([TouchSample(id: 40, location: CGPoint(x: 100, y: 172), timestamp: 5.05)])
+        let afterEarlyLift = engine.touchesMoved([TouchSample(id: 41, location: CGPoint(x: 183, y: 178), timestamp: 5.06)])
+        XCTAssertFalse(afterEarlyLift.contains { if case .canvasPinch = $0 { return true }; return false })
+        _ = engine.touchesEnded([TouchSample(id: 41, location: CGPoint(x: 183, y: 178), timestamp: 5.07)])
+
+        // 3) Small 14pt splay during staggered 3-finger landing must NOT zoom-in before finger 3 arrives
+        _ = engine.touchesBegan([TouchSample(id: 50, location: CGPoint(x: 100, y: 200), timestamp: 6.00)])
+        _ = engine.touchesBegan([TouchSample(id: 51, location: CGPoint(x: 160, y: 200), timestamp: 6.01)])
+        let preThirdFingerSlide = engine.touchesMoved([
+            TouchSample(id: 50, location: CGPoint(x: 93, y: 202), timestamp: 6.02),
+            TouchSample(id: 51, location: CGPoint(x: 167, y: 202), timestamp: 6.02)
+        ])
+        XCTAssertFalse(preThirdFingerSlide.contains { if case .canvasPinch = $0 { return true }; return false })
+        _ = engine.touchesBegan([TouchSample(id: 52, location: CGPoint(x: 220, y: 202), timestamp: 6.03)])
+        _ = engine.touchesEnded([
+            TouchSample(id: 50, location: CGPoint(x: 93, y: 202), timestamp: 6.10),
+            TouchSample(id: 51, location: CGPoint(x: 167, y: 202), timestamp: 6.10),
+            TouchSample(id: 52, location: CGPoint(x: 220, y: 202), timestamp: 6.10)
+        ])
+
+        // 4) Deliberate symmetric zoom-in from 1.0x (>= 26pt & >= 16%) STILL zooms in cleanly
+        _ = engine.touchesBegan([
+            TouchSample(id: 60, location: CGPoint(x: 120, y: 200), timestamp: 7.00),
+            TouchSample(id: 61, location: CGPoint(x: 220, y: 200), timestamp: 7.00)
+        ])
+        let deliberateZoomIn = engine.touchesMoved([
+            TouchSample(id: 60, location: CGPoint(x: 104, y: 200), timestamp: 7.04),
+            TouchSample(id: 61, location: CGPoint(x: 236, y: 200), timestamp: 7.04)
+        ])
+        XCTAssertTrue(deliberateZoomIn.contains {
+            if case .canvasPinch(let scaleDelta, _) = $0 { return scaleDelta > 1.0 }
+            return false
+        })
+        let zoomEnd = engine.touchesEnded([
+            TouchSample(id: 60, location: CGPoint(x: 104, y: 200), timestamp: 7.08),
+            TouchSample(id: 61, location: CGPoint(x: 236, y: 200), timestamp: 7.08)
+        ])
+        XCTAssertTrue(zoomEnd.contains(.canvasPinchEnded))
+
+        // 5) Mature 1-finger move/drag ignores stray palm graze (including UIKit touchesCancelled of the palm!)
+        _ = engine.touchesBegan([TouchSample(id: 70, location: CGPoint(x: 100, y: 100), timestamp: 8.00)])
+        _ = engine.touchesMoved([TouchSample(id: 70, location: CGPoint(x: 140, y: 100), timestamp: 8.18)])
+        let palmGraze = engine.touchesBegan([TouchSample(id: 71, location: CGPoint(x: 320, y: 280), timestamp: 8.20)])
+        XCTAssertTrue(palmGraze.isEmpty)
+        let palmCancelled = engine.touchesCancelled([TouchSample(id: 71, location: CGPoint(x: 320, y: 280), timestamp: 8.21)])
+        XCTAssertTrue(palmCancelled.isEmpty, "Cancelling an ignored palm touch must not abort active 1-finger gesture")
+        let continueMove = engine.touchesMoved([TouchSample(id: 70, location: CGPoint(x: 170, y: 100), timestamp: 8.22)])
+        XCTAssertFalse(continueMove.contains { if case .canvasPinch = $0 { return true }; return false })
+        XCTAssertTrue(continueMove.contains { if case .mouseMove = $0 { return true }; return false })
+        _ = engine.touchesEnded([TouchSample(id: 70, location: CGPoint(x: 170, y: 100), timestamp: 8.25)])
+
+        // 6) Fast 3-finger flick with an initial accelerating frame does NOT trap in threeFingerDragging
+        engine.threeFingerDragEnabled = true
+        _ = engine.touchesBegan([
+            TouchSample(id: 80, location: CGPoint(x: 100, y: 200), timestamp: 9.00),
+            TouchSample(id: 81, location: CGPoint(x: 140, y: 200), timestamp: 9.00),
+            TouchSample(id: 82, location: CGPoint(x: 180, y: 200), timestamp: 9.00)
+        ])
+        let earlyAccel = engine.touchesMoved([
+            TouchSample(id: 80, location: CGPoint(x: 100, y: 188), timestamp: 9.035),
+            TouchSample(id: 81, location: CGPoint(x: 140, y: 188), timestamp: 9.035),
+            TouchSample(id: 82, location: CGPoint(x: 180, y: 188), timestamp: 9.035)
+        ])
+        XCTAssertFalse(earlyAccel.contains { if case .mouseDown = $0 { return true }; return false })
+        let fastSwipe = engine.touchesMoved([
+            TouchSample(id: 80, location: CGPoint(x: 100, y: 140), timestamp: 9.08),
+            TouchSample(id: 81, location: CGPoint(x: 140, y: 140), timestamp: 9.08),
+            TouchSample(id: 82, location: CGPoint(x: 180, y: 140), timestamp: 9.08)
+        ])
+        XCTAssertTrue(fastSwipe.contains(.hostAction(.missionControl)))
+        _ = engine.touchesEnded([
+            TouchSample(id: 80, location: CGPoint(x: 100, y: 140), timestamp: 9.10),
+            TouchSample(id: 81, location: CGPoint(x: 140, y: 140), timestamp: 9.10),
+            TouchSample(id: 82, location: CGPoint(x: 180, y: 140), timestamp: 9.10)
+        ])
     }
 
     func testThreeFingerDragAndFastMacSwipes() {

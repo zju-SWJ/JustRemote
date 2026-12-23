@@ -90,6 +90,7 @@ public enum GestureAction: Equatable, Sendable {
     )
     case hostAction(HostAction)
     case canvasPinch(scaleDelta: Double, center: CGPoint)
+    case canvasPinchEnded
     case canvasPan(dx: Double, dy: Double)
     case toggleKeyboard
     case haptic(HapticStyle)
@@ -234,6 +235,20 @@ public final class MacGestureEngine {
             ))
         }
 
+        let now = incoming.first?.timestamp ?? 0
+
+        // Committed 1-finger drag/long-press or mature 1-finger move/scroll: ignore stray palm/edge grazes
+        // so an accidental 2nd touch never aborts a drag or hijacks into pinch-zoom.
+        if mode == .singleFingerDragging || mode == .directLongPressed {
+            return actions
+        }
+        if (mode == .singleFingerMoving || mode == .directScrolling),
+           touches.count == 1,
+           incoming.count == 1,
+           ((now - gestureStartTime) > 0.14 || maxTouchMovement > 24.0) {
+            return actions
+        }
+
         let wasEmpty = touches.isEmpty
         for sample in incoming {
             touches[sample.id] = TrackedTouch(
@@ -248,7 +263,6 @@ public final class MacGestureEngine {
 
         let count = touches.count
         peakTouchCount = max(peakTouchCount, count)
-        let now = incoming.first?.timestamp ?? 0
 
         if case .heldDrag = mode {
             // Keep anchor drag active while user adds/lifts a second dragging finger.
@@ -267,6 +281,7 @@ public final class MacGestureEngine {
         case 1:
             gestureStartCentroid = centroid
             lastCentroid = centroid
+            maxTouchMovement = 0
             // Check if this touch immediately follows a tap (for double-tap-and-hold drag).
             if (now - lastTapTime) <= 0.28,
                distance(centroid, lastTapLocation) <= 28.0 {
@@ -275,9 +290,7 @@ public final class MacGestureEngine {
             mode = .singleFingerPending
 
         case 2:
-            if mode == .singleFingerDragging {
-                actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-            } else if mode == .directScrolling {
+            if mode == .directScrolling {
                 actions.append(.scroll(
                     nx: cursor.x, ny: cursor.y, dx: 0, dy: 0,
                     phase: .cancelled, momentumPhase: .none
@@ -288,6 +301,13 @@ public final class MacGestureEngine {
             gestureStartTime = now
             gestureStartCentroid = centroid
             lastCentroid = centroid
+            maxTouchMovement = 0
+            for key in touches.keys {
+                if var t = touches[key] {
+                    t.startLocation = t.currentLocation
+                    touches[key] = t
+                }
+            }
             gestureStartSpan = currentTwoFingerSpan()
             lastSpan = gestureStartSpan
             mode = .twoFingerPending
@@ -343,8 +363,10 @@ public final class MacGestureEngine {
 
         var maxDt: TimeInterval = 0
         var latestTime: TimeInterval = gestureStartTime
+        var matchedTracked = false
         for sample in incoming {
             guard var existing = touches[sample.id] else { continue }
+            matchedTracked = true
             let dt = max(sample.timestamp - existing.lastTime, 0.001)
             maxDt = max(maxDt, dt)
             latestTime = max(latestTime, sample.timestamp)
@@ -354,6 +376,7 @@ public final class MacGestureEngine {
             touches[sample.id] = existing
             maxTouchMovement = max(maxTouchMovement, distance(sample.location, existing.startLocation))
         }
+        guard matchedTracked else { return [] }
 
         let dt = max(maxDt, 1.0 / 120.0)
         let centroid = currentCentroid()
@@ -430,12 +453,11 @@ public final class MacGestureEngine {
             break
 
         case .heldDrag(let anchor):
-            // Drive the drag with the secondary finger when present (thumb-hold + index-slide), or the anchor itself.
-            let driver: TrackedTouch? = incoming
-                .compactMap { touches[$0.id] }
-                .first(where: { $0.id != anchor })
-                ?? touches.values.first(where: { $0.id != anchor })
-                ?? touches[anchor]
+            // Drive the drag strictly from touches that moved in THIS event (prefer secondary finger over anchor)
+            // so a stationary finger's stale `previousLocation` can never cause phantom pointer jumps.
+            let incomingTracked = incoming.compactMap { touches[$0.id] }
+            let driver: TrackedTouch? = incomingTracked.first(where: { $0.id != anchor })
+                ?? incomingTracked.first(where: { $0.id == anchor })
             if let driver {
                 let d = CGPoint(
                     x: driver.currentLocation.x - driver.previousLocation.x,
@@ -447,12 +469,46 @@ public final class MacGestureEngine {
             }
 
         case .twoFingerPending:
-            let span = currentTwoFingerSpan()
-            let spanTotalDelta = abs(span - gestureStartSpan)
-            if spanTotalDelta > 10.0 && spanTotalDelta > totalDist * 0.85 {
+            guard touches.count == 2 else { break }
+            let pair = Array(touches.values)
+            let v0 = CGPoint(
+                x: pair[0].currentLocation.x - pair[0].startLocation.x,
+                y: pair[0].currentLocation.y - pair[0].startLocation.y
+            )
+            let v1 = CGPoint(
+                x: pair[1].currentLocation.x - pair[1].startLocation.x,
+                y: pair[1].currentLocation.y - pair[1].startLocation.y
+            )
+            let d0 = Double(hypot(v0.x, v0.y))
+            let d1 = Double(hypot(v1.x, v1.y))
+            let span = distance(pair[0].currentLocation, pair[1].currentLocation)
+            let spanDelta = span - gestureStartSpan
+            let absSpanDelta = abs(spanDelta)
+            let spanRatioDelta = gestureStartSpan > 1.0 ? (absSpanDelta / gestureStartSpan) : 0.0
+            let parallelDot: Double? = (d0 > 6.0 && d1 > 6.0)
+                ? Double(v0.x * v1.x + v0.y * v1.y) / (d0 * d1)
+                : nil
+            let isParallelMotion = (parallelDot ?? 0.0) > 0.55
+            let isOpposingMotion = (parallelDot ?? 0.0) < -0.25
+            let isZoomingInFromRest = !isCanvasZoomed && spanDelta > 0
+            let minPinchPt: Double = isZoomingInFromRest ? 26.0 : 18.0
+            let minPinchRatio: Double = isZoomingInFromRest ? 0.16 : 0.12
+            let radialAlignmentOK: Bool = {
+                if min(d0, d1) >= 6.0 { return true }
+                let maxMove = max(d0, d1)
+                return maxMove > 1.0 && (absSpanDelta / maxMove) >= 0.70
+            }()
+
+            if absSpanDelta >= minPinchPt
+                && spanRatioDelta >= minPinchRatio
+                && absSpanDelta >= totalDist * 1.15
+                && !isParallelMotion
+                && radialAlignmentOK {
                 mode = .twoFingerPinching
                 handlePinch(currentSpan: span, center: centroid, actions: &actions)
-            } else if totalDist > 10.0 && spanTotalDelta < totalDist * 0.65 {
+            } else if totalDist >= 10.0
+                && absSpanDelta < max(16.0, totalDist * 0.60)
+                && !isOpposingMotion {
                 if touchInputMode == .direct && isCanvasZoomed {
                     // When zoomed in during Direct Touch, 2-finger drag pans the zoomed canvas cleanly.
                     mode = .twoFingerPanning
@@ -475,38 +531,13 @@ public final class MacGestureEngine {
             lastSpan = span
 
         case .twoFingerPanning:
-            let span = currentTwoFingerSpan()
-            let spanTotalDelta = abs(span - gestureStartSpan)
-            let elapsed = latestTime - gestureStartTime
-            if elapsed <= 0.18 && spanTotalDelta > 22.0 && spanTotalDelta > totalDist * 0.90 {
-                mode = .twoFingerPinching
-                handlePinch(currentSpan: span, center: centroid, actions: &actions)
-                lastSpan = span
-                break
-            }
-            lastSpan = span
+            guard touches.count == 2 else { break }
             if abs(delta.x) > 0.01 || abs(delta.y) > 0.01 {
                 actions.append(.canvasPan(dx: Double(delta.x), dy: Double(delta.y)))
             }
 
         case .twoFingerScrolling:
-            let span = currentTwoFingerSpan()
-            let spanTotalDelta = abs(span - gestureStartSpan)
-            let elapsed = latestTime - gestureStartTime
-            if elapsed <= 0.18 && spanTotalDelta > 22.0 && spanTotalDelta > totalDist * 0.90 {
-                // Early escalation: user was actually pinching with one anchored finger.
-                actions.append(.scroll(
-                    nx: cursor.x, ny: cursor.y,
-                    dx: 0, dy: 0,
-                    phase: .cancelled, momentumPhase: .none
-                ))
-                scrollVelocity = .zero
-                mode = .twoFingerPinching
-                handlePinch(currentSpan: span, center: centroid, actions: &actions)
-                lastSpan = span
-                break
-            }
-            lastSpan = span
+            guard touches.count == 2 else { break }
             let (sdx, sdy) = computeScrollDelta(delta, direct: touchInputMode == .direct)
             if abs(sdx) > 0.01 || abs(sdy) > 0.01 {
                 lastScrollTime = latestTime
@@ -519,11 +550,13 @@ public final class MacGestureEngine {
             }
 
         case .twoFingerPinching:
+            guard touches.count == 2 else { break }
             let span = currentTwoFingerSpan()
             handlePinch(currentSpan: span, center: centroid, actions: &actions)
             lastSpan = span
 
         case .threeFingerPending:
+            guard touches.count == 3 else { break }
             let elapsed = max(latestTime - gestureStartTime, 0.008)
             let speed = totalDist / elapsed
 
@@ -537,7 +570,7 @@ public final class MacGestureEngine {
                 if totalDist >= 36.0 && speed >= 520.0 && elapsed <= 0.22 {
                     fireThreeFingerSwipe(dx: totalDisplacement.x, dy: totalDisplacement.y, actions: &actions)
                     mode = .threeFingerSwiped
-                } else if totalDist >= 10.0 && (elapsed >= 0.075 || speed < 420.0) {
+                } else if totalDist >= 12.0 && elapsed >= 0.085 && speed < 420.0 {
                     // Steady controlled 3-finger glide -> macOS Three-Finger Drag!
                     mode = .threeFingerDragging
                     if touchInputMode == .direct {
@@ -556,6 +589,7 @@ public final class MacGestureEngine {
             movePointer(delta: delta, dt: dt, actions: &actions)
 
         case .fourFingerPending:
+            guard touches.count >= 4 else { break }
             let radius = currentMeanRadius(around: centroid)
             let radiusDelta = radius - gestureStartRadius
             let radiusRatio = gestureStartRadius > 1.0 ? (radius / gestureStartRadius) : 1.0
@@ -601,9 +635,13 @@ public final class MacGestureEngine {
             lastFullThreeFingerCentroid = finalCentroid
         }
 
+        var removedAny = false
         for sample in ended {
-            touches.removeValue(forKey: sample.id)
+            if touches.removeValue(forKey: sample.id) != nil {
+                removedAny = true
+            }
         }
+        guard removedAny else { return actions }
 
         if case .heldDrag(let anchor) = mode {
             if touches[anchor] == nil || touches.isEmpty {
@@ -665,9 +703,9 @@ public final class MacGestureEngine {
             consecutiveTapCount = 0
 
         case .twoFingerPending:
-            if peakTouchCount == 2 && elapsed <= 0.30 && totalDist <= 16.0 {
+            if peakTouchCount == 2 && elapsed <= 0.30 && maxTouchMovement <= 14.0 {
                 if touchInputMode == .direct {
-                    let target = resolveDirectPoint(finalCentroid)
+                    let target = resolveDirectPoint(gestureStartCentroid)
                     cursor = target
                     actions.append(.mouseMove(nx: target.x, ny: target.y))
                 }
@@ -709,7 +747,10 @@ public final class MacGestureEngine {
             actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
             actions.append(.haptic(.soft))
 
-        case .idle, .singleFingerMoving, .directLongPressed, .twoFingerPanning, .twoFingerPinching, .threeFingerSwiped, .fourFingerPending, .fourFingerTriggered:
+        case .twoFingerPinching:
+            actions.append(.canvasPinchEnded)
+
+        case .idle, .singleFingerMoving, .directLongPressed, .twoFingerPanning, .threeFingerSwiped, .fourFingerPending, .fourFingerTriggered:
             break
         }
 
@@ -718,6 +759,11 @@ public final class MacGestureEngine {
     }
 
     public func touchesCancelled(_ cancelled: [TouchSample]) -> [GestureAction] {
+        // Ignore system cancellations of untracked touches (e.g. a rejected palm graze)
+        // while keeping `cancelled.isEmpty` (`cancelInput()`) as a full reset.
+        if !cancelled.isEmpty, !cancelled.contains(where: { touches[$0.id] != nil }) {
+            return []
+        }
         var actions: [GestureAction] = []
         if isDragging {
             actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
@@ -727,6 +773,8 @@ public final class MacGestureEngine {
                 dx: 0, dy: 0,
                 phase: .cancelled, momentumPhase: .none
             ))
+        } else if mode == .twoFingerPinching {
+            actions.append(.canvasPinchEnded)
         }
         touches.removeAll()
         momentumActive = false

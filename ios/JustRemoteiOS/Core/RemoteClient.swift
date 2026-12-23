@@ -233,6 +233,10 @@ public final class RemoteClient: ObservableObject {
     public var onVisualRipple: ((Double, Double, Bool) -> Void)?
     /// Local canvas pinch. A nil center uses the Mac cursor for indirect input.
     public var onCanvasPinch: ((Double, CGPoint?) -> Void)?
+    /// Signals that a local canvas pinch gesture ended (used to snap micro-zoom back to `1.0×`).
+    public var onCanvasPinchEnded: (() -> Void)?
+    /// Live canvas zoom state shared with both full-screen and half-fold touch controllers.
+    public var isCanvasZoomed: Bool = false
     /// Local canvas pan (used when 2-finger dragging a zoomed canvas in Direct Touch mode).
     public var onCanvasPan: ((Double, Double) -> Void)?
     var cancelTrackpadInput: (() -> Void)?
@@ -1427,6 +1431,8 @@ public final class RemoteClient: ObservableObject {
         switch action {
         case .canvasPinch(let scaleDelta, let center):
             onCanvasPinch?(scaleDelta, center)
+        case .canvasPinchEnded:
+            onCanvasPinchEnded?()
         case .canvasPan(let dx, let dy):
             onCanvasPan?(dx, dy)
         case _ where isObserveOnly:

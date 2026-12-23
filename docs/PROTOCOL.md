@@ -667,7 +667,7 @@ Pushed only when cursor shape, visibility, or Mac-side position changes (for cli
 - `x`, `y`: normalized `[0..1]` in active target space (client uses local pointer updates during active touch movement and syncs shape from Mac's `NSCursor.currentSystem`).
 
 #### 3c. `inputFocus` — Active Text / Password Field Focus Probe (`v1.5`)
-Pushed by the host when a remote left click lands on an input field (50 ms debounced) or when low-frequency polling (750 ms, active only while connected and unlocked) detects a focus/security-prompt transition:
+Pushed by the host when a remote left click lands on an input field (90 ms debounced) or when low-frequency polling (750 ms, active only while connected and unlocked) detects a focus/security-prompt transition:
 ```json
 {
   "type": "inputFocus",
@@ -676,7 +676,7 @@ Pushed by the host when a remote left click lands on an input field (50 ms debou
   "trigger": "click"
 }
 ```
-- `editable`: `true` when the focused macOS AX element is an enabled writable text/rich-text input (on `click`, also hit-tested against the focused element's bounding box with 12pt tolerance — or `AXUIElementCopyElementAtPosition` if no bounding box is reported — so stale input focus in Electron/WeChat never pops the keyboard on blank/message taps; never uses I-beam cursor heuristics).
+- `editable`: `true` when the focused macOS AX element is an enabled writable text/rich-text input (`AXTextField`, `AXTextArea`, `AXComboBox`, `AXSearchField`, `AXSecureTextField`, or an `AXGroup` with explicit `AXIsEditable == true` or non-`AXWebArea` `AXEditableAncestor`, excluding `AXWebArea` document roots and any element with `AXIsEditable == false`). On `click`, the pointer must land inside the focused element's bounding box (`8pt` tolerance) and pass live `AXUIElementCopyElementAtPosition` hit-testing (vetoing explicit chrome/buttons/non-editable controls and requiring positive editable hit on oversized or frameless elements, never using I-beam cursor heuristics) so stale focus or full-window Electron/WebView containers never pop the keyboard on non-input taps.
 - `secure`: `true` (with `editable: true`) when the focused element is `AXSecureTextField` or `IsSecureEventInputEnabled()` is corroborated by a system security prompt (`com.apple.SecurityAgent`, `com.apple.CoreServicesUIAgent`, `com.apple.UserNotificationCenter`) or the frontmost PID matching IORegistry `IOConsoleUsers[].kCGSSessionSecureInputPID`.
 - `trigger`: `"click"` (emitted on state change or whenever `editable == true`) | `"poll"` (emitted strictly on state change; never closes an already-open client keyboard).
 - Privacy guarantee: The host never reads or logs `kAXValueAttribute` contents; older clients safely ignore unknown message types (`protocolVersion` stays `1`).
