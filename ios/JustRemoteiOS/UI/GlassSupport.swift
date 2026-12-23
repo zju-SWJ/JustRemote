@@ -227,6 +227,36 @@ struct GlassStatusPill: View {
 
 // MARK: - Shared Native UIActivityViewController Share Sheet
 
+/// Shares a real UTF-8 `.txt` file URL for AirDrop / Save to Files / Mail (avoiding iOS `bplist00`
+/// `NSKeyedArchiver` serialization of raw `String`s) while still placing plain text on the pasteboard for Copy.
+final class PlainTextFileActivityItemSource: NSObject, UIActivityItemSource {
+    let fileURL: URL
+    let text: String
+
+    init(fileURL: URL, text: String) {
+        self.fileURL = fileURL
+        self.text = text
+    }
+
+    func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        fileURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        activityType == .copyToPasteboard ? text : fileURL
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        fileURL.lastPathComponent
+    }
+}
+
 struct ActivityShareSheet: UIViewControllerRepresentable {
     let items: [Any]
     var onComplete: (() -> Void)? = nil

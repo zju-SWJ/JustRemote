@@ -240,6 +240,13 @@ private struct SettingsSheetContent: View {
                                 .foregroundStyle(.primary)
                         }
                         .pickerStyle(.menu)
+
+                        NavigationLink {
+                            DiagnosticHistoryView(store: DiagnosticRecordStore.defaultStore(), language: lang)
+                        } label: {
+                            Label(L10n.tr("诊断记录", "Diagnostic Logs", language: lang), systemImage: "doc.text.magnifyingglass")
+                                .foregroundStyle(.primary)
+                        }
                     }
                 }
 
@@ -338,6 +345,7 @@ struct ConnectionStatusView: View {
     private struct ExportedDiagnosticsItem: Identifiable {
         let id = UUID()
         let report: String
+        let fileURL: URL?
     }
 
     @ObservedObject var client: RemoteClient
@@ -464,6 +472,17 @@ struct ConnectionStatusView: View {
                 LabeledContent(L10n.tr("补清耗时", "Crisp Patch", language: language), value: msText(client.stats?.crispMs))
             }
             .monospacedDigit()
+
+            if let store = client.diagnosticStore {
+                Section {
+                    NavigationLink {
+                        DiagnosticHistoryView(store: store, language: language)
+                    } label: {
+                        Label(L10n.tr("诊断记录", "Diagnostic Logs", language: language), systemImage: "doc.text.magnifyingglass")
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .navigationTitle(L10n.tr("连接状态", "Connection", language: language))
@@ -481,7 +500,9 @@ struct ConnectionStatusView: View {
         }
         .sheetCloseToolbar(isPresented: showCloseButton, language: language) { dismiss() }
         .sheet(item: $exportedDiagnostics) { item in
-            ActivityShareSheet(items: [item.report])
+            let shareItems: [Any] = item.fileURL.map { [PlainTextFileActivityItemSource(fileURL: $0, text: item.report)] }
+                ?? [item.report]
+            ActivityShareSheet(items: shareItems)
                 .ignoresSafeArea()
         }
     }
@@ -492,8 +513,103 @@ struct ConnectionStatusView: View {
         HapticFeedback.light()
         Task { @MainActor in
             defer { isExportingDiagnostics = false }
-            let report = await client.fetchDiagnosticReport()
-            exportedDiagnostics = ExportedDiagnosticsItem(report: report)
+            let result = await client.exportDiagnosticReportFile()
+            exportedDiagnostics = ExportedDiagnosticsItem(report: result.report, fileURL: result.fileURL)
+        }
+    }
+}
+
+// MARK: - Persisted Diagnostic Records List (`诊断记录`)
+
+struct DiagnosticHistoryView: View {
+    private struct ShareItem: Identifiable {
+        let id: String
+        let fileURL: URL
+        let text: String
+    }
+
+    let store: DiagnosticRecordStore
+    let language: AppLanguage
+
+    @State private var records: [DiagnosticRecord] = []
+    @State private var shareItem: ShareItem?
+
+    private static let dateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .medium
+        return fmt
+    }()
+
+    var body: some View {
+        Group {
+            if records.isEmpty {
+                ContentUnavailableView(
+                    L10n.tr("暂无诊断记录", "No Diagnostic Logs", language: language),
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text(L10n.tr("连接会话或导出诊断日志后会自动保留最近记录。", "Recent session diagnostic logs are saved here automatically.", language: language))
+                )
+            } else {
+                List {
+                    ForEach(records) { record in
+                        Button {
+                            HapticFeedback.light()
+                            guard let text = store.readContent(for: record) else {
+                                records = store.listRecords()
+                                return
+                            }
+                            shareItem = ShareItem(id: record.id, fileURL: record.fileURL, text: text)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(record.createdAt.map { Self.dateFormatter.string(from: $0) } ?? record.id)
+                                        .font(.body)
+                                        .foregroundStyle(.primary)
+                                    if !record.subtitle.isEmpty {
+                                        Text(verbatim: record.subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets {
+                            store.delete(id: records[idx].id)
+                        }
+                        records = store.listRecords()
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .navigationTitle(L10n.tr("诊断记录", "Diagnostic Logs", language: language))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !records.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.tr("清空", "Clear", language: language), role: .destructive) {
+                        HapticFeedback.light()
+                        store.deleteAll()
+                        records = []
+                    }
+                }
+            }
+        }
+        .onAppear {
+            records = store.listRecords()
+        }
+        .sheet(item: $shareItem) { item in
+            ActivityShareSheet(items: [PlainTextFileActivityItemSource(fileURL: item.fileURL, text: item.text)])
+                .ignoresSafeArea()
         }
     }
 }

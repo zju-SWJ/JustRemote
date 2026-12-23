@@ -703,33 +703,37 @@ final class RemoteCanvasViewController: UIViewController {
 
         mouse.handlerQueue = .main
         attachedMice.append(mouse)
+        client.diagnosticLog.recordMilestone(
+            "mouse",
+            "connected locked=\(view.window?.windowScene?.pointerLockState?.isLocked == true)"
+        )
 
         input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleHardwareMouseMove(deltaX: deltaX, deltaY: deltaY)
             }
         }
 
         input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleHardwareMouseButton(.left, pressed: pressed)
             }
         }
 
         input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleHardwareMouseButton(.right, pressed: pressed)
             }
         }
 
         input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleHardwareMouseButton(.middle, pressed: pressed)
             }
         }
 
         input.scroll.valueChangedHandler = { [weak self] _, xValue, yValue in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleHardwareMouseScroll(xValue: xValue, yValue: yValue)
             }
         }
@@ -752,15 +756,48 @@ final class RemoteCanvasViewController: UIViewController {
             client.sendMouseUp(nx: nx, ny: ny, button: button)
         }
         pressedMouseButtons.removeAll()
+        surfaceView.isHardwareMouseButtonDown = false
+    }
+
+    nonisolated static func shouldYieldHardwareMouseMove(
+        isPointerLocked: Bool,
+        hasPressedHardwareButtons: Bool,
+        hasActiveIndirectPointerTouch: Bool,
+        isIndirectHoverRecent: Bool,
+        isIndirectPointerTouchRecent: Bool
+    ) -> Bool {
+        guard !isPointerLocked else { return false }
+        if hasActiveIndirectPointerTouch { return true }
+        // While a GCMouse button is held (e.g. iPhone AssistiveTouch drag), GCMouse owns movement.
+        if hasPressedHardwareButtons { return false }
+        return isIndirectHoverRecent || isIndirectPointerTouchRecent
+    }
+
+    nonisolated static func shouldYieldHardwareMouseButtonDown(
+        button: RemoteMouseButton,
+        isPointerLocked: Bool,
+        isIndirectPointerTouchActiveOrRecent: Bool
+    ) -> Bool {
+        guard !isPointerLocked, button != .middle else { return false }
+        // Only yield when real indirect-pointer/buttonMask touches are handling clicks & drags.
+        // UIHoverGestureRecognizer alone (e.g. iPhone AssistiveTouch) must NEVER block GCMouse buttons.
+        return isIndirectPointerTouchActiveOrRecent
     }
 
     private func handleHardwareMouseMove(deltaX: Float, deltaY: Float) {
         guard client.connectionState.isConnected else { return }
         guard deltaX != 0 || deltaY != 0 else { return }
-        if !surfaceView.isPointerLockedActive && surfaceView.isIndirectPointerRecentlyActive {
+        if Self.shouldYieldHardwareMouseMove(
+            isPointerLocked: surfaceView.isPointerLockedActive,
+            hasPressedHardwareButtons: !pressedMouseButtons.isEmpty,
+            hasActiveIndirectPointerTouch: surfaceView.hasActiveIndirectPointerTouch,
+            isIndirectHoverRecent: surfaceView.isIndirectHoverRecentlyActive,
+            isIndirectPointerTouchRecent: surfaceView.isIndirectPointerTouchRecentlyActive
+        ) {
             return
         }
 
+        surfaceView.lastHardwareMouseMoveTime = CACurrentMediaTime()
         let sensitivity = client.hostStore.preferences.trackpadSensitivity
         let dims = surfaceView.currentVideoDimensions
         let logicalW = max(Double(dims.width) * 0.5, 960.0)
@@ -774,20 +811,28 @@ final class RemoteCanvasViewController: UIViewController {
 
     private func handleHardwareMouseButton(_ button: RemoteMouseButton, pressed: Bool) {
         guard client.connectionState.isConnected else { return }
-        // Avoid double-clicking when unlocked AssistiveTouch indirectPointer already handles left/right clicks.
-        if !surfaceView.isPointerLockedActive && surfaceView.isIndirectPointerRecentlyActive && button != .middle {
-            return
-        }
         let nx = client.cursorState.x
         let ny = client.cursorState.y
         if pressed {
+            guard !Self.shouldYieldHardwareMouseButtonDown(
+                button: button,
+                isPointerLocked: surfaceView.isPointerLockedActive,
+                isIndirectPointerTouchActiveOrRecent: surfaceView.isIndirectPointerTouchActiveOrRecent
+            ) else {
+                return
+            }
             guard !client.isObserveOnly else { return }
-            client.cancelAllTouchInput()
+            surfaceView.cancelInput()
+            client.cancelTrackpadInput?()
             onCanvasInteraction?()
             pressedMouseButtons.insert(button)
+            surfaceView.isHardwareMouseButtonDown = true
             client.sendMouseDown(nx: nx, ny: ny, button: button)
         } else {
-            pressedMouseButtons.remove(button)
+            // Always release a held hardware button even if indirect state changed mid-drag;
+            // ignore releases for buttons that were yielded to indirectPointer or observe-only.
+            guard pressedMouseButtons.remove(button) != nil else { return }
+            surfaceView.isHardwareMouseButtonDown = !pressedMouseButtons.isEmpty
             client.sendMouseUp(nx: nx, ny: ny, button: button)
         }
     }
@@ -795,7 +840,7 @@ final class RemoteCanvasViewController: UIViewController {
     private func handleHardwareMouseScroll(xValue: Float, yValue: Float) {
         guard client.connectionState.isConnected else { return }
         guard abs(xValue) > 0.001 || abs(yValue) > 0.001 else { return }
-        if !surfaceView.isPointerLockedActive && surfaceView.isIndirectPointerRecentlyActive {
+        if !surfaceView.isPointerLockedActive && surfaceView.isIndirectScrollRecentlyActive {
             return
         }
 
@@ -1290,7 +1335,9 @@ private final class RemoteCanvasSurfaceView: UIView {
     private var activeIndirectPointerTouch: UITouch?
     private var activeIndirectPointerButton: RemoteMouseButton = .left
     private var lastIndirectScrollTranslation: CGPoint = .zero
-    private var lastIndirectPointerEventTime: CFTimeInterval = 0
+    private var lastIndirectHoverTime: CFTimeInterval = 0
+    private var lastIndirectScrollTime: CFTimeInterval = 0
+    private var lastIndirectPointerTouchTime: CFTimeInterval = 0
 
     var isHoverMode: Bool = false {
         didSet {
@@ -1304,6 +1351,8 @@ private final class RemoteCanvasSurfaceView: UIView {
         !isHoverMode && prefersDirectTouchMode
     }
     var isPointerLockedActive: Bool = false
+    var isHardwareMouseButtonDown: Bool = false
+    var lastHardwareMouseMoveTime: CFTimeInterval = 0
     var onCanvasInteraction: (() -> Void)?
     var onToggleKeyboard: (() -> Void)?
     var onVideoFrameReadyForPiP: (() -> Void)?
@@ -1311,8 +1360,18 @@ private final class RemoteCanvasSurfaceView: UIView {
     /// Always non-hidden `AVSampleBufferDisplayLayer` backing native iOS Picture-in-Picture.
     var displayLayerForPiP: AVSampleBufferDisplayLayer { videoLayer }
     var currentVideoDimensions: CGSize { videoDimensions }
-    var isIndirectPointerRecentlyActive: Bool {
-        (CACurrentMediaTime() - lastIndirectPointerEventTime) < 1.0
+    var hasActiveIndirectPointerTouch: Bool { activeIndirectPointerTouch != nil }
+    var isIndirectHoverRecentlyActive: Bool {
+        (CACurrentMediaTime() - lastIndirectHoverTime) < 1.0
+    }
+    var isIndirectScrollRecentlyActive: Bool {
+        (CACurrentMediaTime() - lastIndirectScrollTime) < 1.0
+    }
+    var isIndirectPointerTouchRecentlyActive: Bool {
+        (CACurrentMediaTime() - lastIndirectPointerTouchTime) < 1.0
+    }
+    var isIndirectPointerTouchActiveOrRecent: Bool {
+        activeIndirectPointerTouch != nil || isIndirectPointerTouchRecentlyActive
     }
 
     init(client: RemoteClient, zoomController: RemoteCanvasZoomController) {
@@ -1459,6 +1518,7 @@ private final class RemoteCanvasSurfaceView: UIView {
         let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(handleIndirectScroll(_:)))
         scrollPan.allowedScrollTypesMask = .all
         scrollPan.allowedTouchTypes = []
+        scrollPan.cancelsTouchesInView = false
         addGestureRecognizer(scrollPan)
     }
 
@@ -1477,10 +1537,10 @@ private final class RemoteCanvasSurfaceView: UIView {
     }
 
     @objc private func handleIndirectHover(_ recognizer: UIHoverGestureRecognizer) {
-        guard !isPointerLockedActive, client.connectionState.isConnected else { return }
+        guard !isPointerLockedActive, !isHardwareMouseButtonDown, client.connectionState.isConnected else { return }
         guard recognizer.state == .began || recognizer.state == .changed else { return }
         guard let (nx, ny) = normalizedPoint(for: recognizer.location(in: self)) else { return }
-        lastIndirectPointerEventTime = CACurrentMediaTime()
+        lastIndirectHoverTime = CACurrentMediaTime()
         client.sendMouseMove(nx: nx, ny: ny)
     }
 
@@ -1489,14 +1549,14 @@ private final class RemoteCanvasSurfaceView: UIView {
         let translation = recognizer.translation(in: self)
         switch recognizer.state {
         case .began:
-            lastIndirectPointerEventTime = CACurrentMediaTime()
+            lastIndirectScrollTime = CACurrentMediaTime()
             lastIndirectScrollTranslation = .zero
         case .changed:
             let rawDX = translation.x - lastIndirectScrollTranslation.x
             let rawDY = translation.y - lastIndirectScrollTranslation.y
             lastIndirectScrollTranslation = translation
             guard abs(rawDX) > 0.01 || abs(rawDY) > 0.01 else { return }
-            lastIndirectPointerEventTime = CACurrentMediaTime()
+            lastIndirectScrollTime = CACurrentMediaTime()
 
             let sign: Double = client.hostStore.preferences.naturalScroll ? 1.0 : -1.0
             let gain: Double = 1.65
@@ -2160,15 +2220,26 @@ private final class RemoteCanvasSurfaceView: UIView {
 
     // MARK: - Direct Multi-Touch (Unified Mac Trackpad) + Non-Locked Indirect Pointer Fallback
 
+    private func isPointerButtonTouch(_ touch: UITouch, event: UIEvent?) -> Bool {
+        if touch === activeIndirectPointerTouch || touch.type == .indirectPointer {
+            return true
+        }
+        if let mask = event?.buttonMask, !mask.isEmpty {
+            return true
+        }
+        return false
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         client.cancelTrackpadInput?()
         onCanvasInteraction?()
 
         var directTouches = Set<UITouch>()
         for touch in touches {
-            if touch.type == .indirectPointer {
-                lastIndirectPointerEventTime = CACurrentMediaTime()
+            if isPointerButtonTouch(touch, event: event) {
+                lastIndirectPointerTouchTime = CACurrentMediaTime()
                 if !isPointerLockedActive,
+                   !isHardwareMouseButtonDown,
                    client.connectionState.isConnected,
                    activeIndirectPointerTouch == nil,
                    let (nx, ny) = normalizedPoint(for: touch.location(in: self)) {
@@ -2178,6 +2249,9 @@ private final class RemoteCanvasSurfaceView: UIView {
                     client.sendMouseMove(nx: nx, ny: ny)
                     client.sendMouseDown(nx: nx, ny: ny, button: button)
                 }
+            } else if isHardwareMouseButtonDown {
+                // Ignore AssistiveTouch-synthesized direct touches while a GCMouse button is held.
+                continue
             } else {
                 directTouches.insert(touch)
             }
@@ -2190,10 +2264,19 @@ private final class RemoteCanvasSurfaceView: UIView {
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         var directTouches = Set<UITouch>()
         for touch in touches {
-            if touch.type == .indirectPointer {
+            if isPointerButtonTouch(touch, event: event) {
+                lastIndirectPointerTouchTime = CACurrentMediaTime()
                 if touch === activeIndirectPointerTouch,
                    !isPointerLockedActive,
                    client.connectionState.isConnected,
+                   let (nx, ny) = normalizedPoint(for: touch.location(in: self)) {
+                    client.sendMouseMove(nx: nx, ny: ny)
+                }
+            } else if isHardwareMouseButtonDown {
+                // Fallback if iOS swallows GCMouse.mouseMovedHandler during an AssistiveTouch drag.
+                if !isPointerLockedActive,
+                   client.connectionState.isConnected,
+                   (CACurrentMediaTime() - lastHardwareMouseMoveTime) > 0.12,
                    let (nx, ny) = normalizedPoint(for: touch.location(in: self)) {
                     client.sendMouseMove(nx: nx, ny: ny)
                 }
@@ -2209,7 +2292,8 @@ private final class RemoteCanvasSurfaceView: UIView {
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         var directTouches = Set<UITouch>()
         for touch in touches {
-            if touch.type == .indirectPointer {
+            if isPointerButtonTouch(touch, event: event) {
+                lastIndirectPointerTouchTime = CACurrentMediaTime()
                 if touch === activeIndirectPointerTouch {
                     let loc = normalizedPoint(for: touch.location(in: self))
                     let nx = loc?.0 ?? client.cursorState.x
@@ -2220,6 +2304,8 @@ private final class RemoteCanvasSurfaceView: UIView {
                     }
                     activeIndirectPointerTouch = nil
                 }
+            } else if isHardwareMouseButtonDown {
+                continue
             } else {
                 directTouches.insert(touch)
             }
@@ -2232,7 +2318,8 @@ private final class RemoteCanvasSurfaceView: UIView {
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         var directTouches = Set<UITouch>()
         for touch in touches {
-            if touch.type == .indirectPointer {
+            if isPointerButtonTouch(touch, event: event) {
+                lastIndirectPointerTouchTime = CACurrentMediaTime()
                 if touch === activeIndirectPointerTouch {
                     let loc = normalizedPoint(for: touch.location(in: self))
                     let nx = loc?.0 ?? client.cursorState.x
@@ -2242,6 +2329,8 @@ private final class RemoteCanvasSurfaceView: UIView {
                     }
                     activeIndirectPointerTouch = nil
                 }
+            } else if isHardwareMouseButtonDown {
+                continue
             } else {
                 directTouches.insert(touch)
             }
@@ -2272,21 +2361,28 @@ enum HardwareKeyMapper {
     }
 
     static func map(_ uiKey: UIKey) -> MappedKey? {
-        var mods: [String] = []
-        if uiKey.modifierFlags.contains(.command) { mods.append("cmd") }
-        if uiKey.modifierFlags.contains(.control) { mods.append("ctrl") }
-        if uiKey.modifierFlags.contains(.alternate) { mods.append("opt") }
-        if uiKey.modifierFlags.contains(.shift) { mods.append("shift") }
-
         guard let code = protocolCode(for: uiKey.keyCode),
               let key = ANSIKeyMap.keyForCode(code) else {
             return nil
         }
+        var mods: [String] = []
+        if uiKey.modifierFlags.contains(.command) && code != "MetaLeft" && code != "MetaRight" { mods.append("cmd") }
+        if uiKey.modifierFlags.contains(.control) && code != "ControlLeft" && code != "ControlRight" { mods.append("ctrl") }
+        if uiKey.modifierFlags.contains(.alternate) && code != "AltLeft" && code != "AltRight" { mods.append("opt") }
+        if uiKey.modifierFlags.contains(.shift) && code != "ShiftLeft" && code != "ShiftRight" { mods.append("shift") }
         return MappedKey(key: key, code: code, modifiers: mods)
     }
 
-    private static func protocolCode(for usage: UIKeyboardHIDUsage) -> String? {
+    nonisolated static func protocolCode(for usage: UIKeyboardHIDUsage) -> String? {
         switch usage {
+        case .keyboardLeftGUI: return "MetaLeft"
+        case .keyboardRightGUI: return "MetaRight"
+        case .keyboardLeftControl: return "ControlLeft"
+        case .keyboardRightControl: return "ControlRight"
+        case .keyboardLeftAlt: return "AltLeft"
+        case .keyboardRightAlt: return "AltRight"
+        case .keyboardLeftShift: return "ShiftLeft"
+        case .keyboardRightShift: return "ShiftRight"
         case .keyboardEscape: return "Escape"
         case .keyboardTab: return "Tab"
         case .keyboardReturnOrEnter, .keypadEnter: return "Enter"

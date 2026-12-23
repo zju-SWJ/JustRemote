@@ -27,13 +27,17 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         return HardwareVideoEncoder.minLegibleBitrateBps(width: w, height: h)
     }
 
-    /// Scales OWD queuing thresholds with baseline RTT so normal jitter on high-RTT DERP links (~450ms)
-    /// never triggers false backoff, while keeping tight 25ms / 35ms thresholds on low-latency LANs.
-    public static func owdThresholdsMs(forBaselineRTTMs baselineRTTMs: Double?) -> (consecutive: Double, singleFrame: Double) {
+    /// Scales OWD queuing thresholds with baseline RTT and RFC 3550 inter-frame OWD jitter so
+    /// normal cellular/DERP jitter never triggers false backoff while smooth bufferbloat and LANs stay tight.
+    public static func owdThresholdsMs(
+        forBaselineRTTMs baselineRTTMs: Double?,
+        owdJitterMs: Double = 0
+    ) -> (consecutive: Double, singleFrame: Double) {
         let rtt = (baselineRTTMs?.isFinite == true && (baselineRTTMs ?? 0) > 0) ? (baselineRTTMs ?? 0) : 0
+        let jitter = (owdJitterMs.isFinite && owdJitterMs > 0) ? owdJitterMs : 0
         return (
-            consecutive: max(25.0, rtt * 0.15),
-            singleFrame: max(35.0, rtt * 0.25)
+            consecutive: max(25.0, rtt * 0.15, jitter * 3.5),
+            singleFrame: max(35.0, rtt * 0.25, jitter * 5.0)
         )
     }
 
@@ -75,6 +79,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
     private var lastVideoRTTMs: Double?
     private var backedOffThisInterval = false
     private var healthyStreakSeconds: TimeInterval = 0
+    private var secondsSinceLastBackoff: TimeInterval = .infinity
     private var recoveryTargetBps = 0
     private var pendingTier: ResolutionTier?
     private var pendingTierDuration: TimeInterval = 0
@@ -116,7 +121,8 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         deliveryLimited: Bool = false,
         smoothDelivery: Bool = false,
         queueDelayMs: Double? = nil,
-        owdConsecutiveElevated: Bool = false
+        owdConsecutiveElevated: Bool = false,
+        owdJitterMs: Double = 0
     ) {
         let dt = max(0.0, elapsedSeconds)
 
@@ -138,7 +144,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
             }
         }
         let qDelay = queueDelayMs ?? 0
-        let owdThresholds = Self.owdThresholdsMs(forBaselineRTTMs: baselineRTTMs ?? rttMs)
+        let owdThresholds = Self.owdThresholdsMs(forBaselineRTTMs: baselineRTTMs ?? rttMs, owdJitterMs: owdJitterMs)
         // Require either a single spike above singleFrame threshold or 2 consecutive frames above consecutive threshold.
         let owdQueueBuildup = deliveredVideoBps > 0 && (
             qDelay > owdThresholds.singleFrame
@@ -156,6 +162,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         if backedOffThisInterval || droppedFrames > 0 || queueSaturated || severeRTTSpike || owdQueueBuildup {
             recordImmediateDrop()
         } else if deliveredVideoBps > 0 && !risingDelay && (consumingBudget || recovering) {
+            secondsSinceLastBackoff += dt
             healthyStreakSeconds += dt
             if healthyStreakSeconds >= 2 {
                 // Retrace a recent reduction faster than we probe unknown capacity.
@@ -173,6 +180,8 @@ public struct AdaptiveLinkController: Sendable, Equatable {
             // Only follow lower delivery if the ACK window also constrained the stream.
             if deliveryDeficit {
                 backOff(deliveredVideoBps: deliveredVideoBps)
+            } else {
+                secondsSinceLastBackoff += dt
             }
             healthyStreakSeconds = 0
         }
@@ -218,6 +227,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         let floorBps = Self.minBitrateBps(for: resolutionTier)
         bitrateBps = max(floorBps, deliveredVideoBps, bitrateBps * 3 / 4)
         healthyStreakSeconds = 0
+        secondsSinceLastBackoff = 0
     }
 
     /// Incorporates real end-to-end throughput measured from large crisp-tile ACKs (`>= 64 KB`)
@@ -226,10 +236,18 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         guard bps > 0, rttMs.isFinite, rttMs > 0 else { return }
         let clamped = min(Self.maxBitrateBps, bps)
         if clamped > bitrateBps {
-            let stepped = bitrateBps + max(1, (clamped - bitrateBps) / 2)
-            bitrateBps = min(Self.maxBitrateBps, stepped)
-            if bitrateBps > recoveryTargetBps {
-                recoveryTargetBps = bitrateBps
+            if secondsSinceLastBackoff.isInfinite {
+                // Cold-start capacity discovery before any congestion backoff has occurred.
+                let stepped = bitrateBps + max(1, (clamped - bitrateBps) / 2)
+                bitrateBps = min(Self.maxBitrateBps, stepped)
+                if bitrateBps > recoveryTargetBps {
+                    recoveryTargetBps = bitrateBps
+                }
+            } else if secondsSinceLastBackoff >= 2.0 {
+                // Post-congestion: honor the same 2s cooldown and +20% AIMD step to avoid sawtooth with owdBackoff.
+                let stepped = min(clamped, bitrateBps + max(1, bitrateBps / 5))
+                bitrateBps = min(Self.maxBitrateBps, stepped)
+                secondsSinceLastBackoff = 0
             }
             return
         }
@@ -334,9 +352,13 @@ final class ClientStreamTracker: @unchecked Sendable {
         var minOWDOffsetUs: Int64? = nil
         var minOWDUpdatedAt: Date? = nil
         var nextWindowMinOWDOffsetUs: Int64? = nil
+        var lastVideoOWDOffsetUs: Int64? = nil
+        var owdJitterMs: Double = 0
+        var lastCrispTransferEndedAt: Date? = nil
         var intervalMaxQueueDelayMs: Double? = nil
         var consecutiveElevatedOWDFrames: Int = 0
         var intervalOWDConsecutiveElevated: Bool = false
+        var lastEncodedVideoCodec: HardwareVideoCodec? = nil
         enum CodecFallbackLevel: Int, Comparable, Sendable, Equatable {
             case none = 0
             case standardHEVC = 1
@@ -374,6 +396,9 @@ final class ClientStreamTracker: @unchecked Sendable {
         /// Tracks the `frameId` of a micro-dirty patch currently parked unsent in `session.pendingCrisp`
         /// so an overwrite evicts it from `inFlightDynamic` immediately instead of stalling for 1.5s.
         var pendingMicroDirtyFrameId: UInt32? = nil
+        /// Tracks the `frameId` of a full crisp tile currently parked unsent in `session.pendingCrisp`
+        /// so eviction/discard removes it from `inFlightCrisp` immediately without blinding OWD control.
+        var pendingCrispTileFrameId: UInt32? = nil
         var crispScheduledToken: UInt64 = 0
         var pendingForcedCrisp: Bool = false
         var firstUnflushedInputAt: Date? = nil
@@ -463,6 +488,10 @@ final class ClientStreamTracker: @unchecked Sendable {
         lock.withLock { $0.activeCodec }
     }
 
+    var lastEncodedVideoCodec: HardwareVideoCodec? {
+        lock.withLock { $0.lastEncodedVideoCodec }
+    }
+
     func applyClientCapabilities(_ caps: ClientHelloCapabilities) {
         lock.withLock { state in
             state.capabilities = caps
@@ -504,13 +533,18 @@ final class ClientStreamTracker: @unchecked Sendable {
             state.inFlightCrisp.removeAll()
             state.skippedFrame = .none
             state.pendingMicroDirtyFrameId = nil
+            state.pendingCrispTileFrameId = nil
             state.lastCursorMessage = nil
             state.burstVideoBytes = 0
             state.burstStartAt = nil
             state.burstLastAckAt = nil
             state.intervalMaxQueueDelayMs = nil
+            state.lastVideoOWDOffsetUs = nil
+            state.owdJitterMs = 0
+            state.lastCrispTransferEndedAt = nil
             state.consecutiveElevatedOWDFrames = 0
             state.intervalOWDConsecutiveElevated = false
+            state.lastEncodedVideoCodec = nil
             state.consecutiveEncodeFailures = 0
             state.pendingForcedCrisp = false
             state.firstUnflushedInputAt = nil
@@ -729,20 +763,42 @@ final class ClientStreamTracker: @unchecked Sendable {
     func reserveDynamicFrameWithSkipped(
         dirtyRects: [CGRect],
         now: Date = Date(),
-        sentTimeUs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000
+        sentTimeUs: UInt64 = DispatchTime.now().uptimeNanoseconds / 1_000,
+        microDirtyDisplaySize: CGSize? = nil,
+        microDirtyPadding: CGFloat = 2
     ) -> (frameId: UInt32, priorSkipped: SkippedFrameState)? {
         let videoQueued = session.hasPendingVideo
+        let crispQueued = session.hasPendingCrisp
         let sessionRTT = session.lastRTTMs
         return lock.withLock { state in
             let rtt = state.lastMeasuredRTTMs ?? sessionRTT
             let expirySeconds = RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: rtt)
             let reserved = state.inFlightDynamic.count
             state.inFlightDynamic.removeAll { now.timeIntervalSince($0.sentAt) > expirySeconds }
+            let wantsCrispPatch: Bool = {
+                guard let displaySize = microDirtyDisplaySize,
+                      state.skippedFrame != .fullFrame else { return false }
+                var combined = dirtyRects
+                if case .rects(let prior) = state.skippedFrame, !combined.isEmpty {
+                    combined.append(prior)
+                }
+                return ImageIOFrameEncoder.unionMicroDirtyRect(
+                    combined,
+                    displayW: Int(displaySize.width),
+                    displayH: Int(displaySize.height),
+                    maxAreaRatio: 0.15,
+                    padding: microDirtyPadding
+                ) != nil
+            }()
             // Ordinary ACK pacing on a long path still earns its full frame budget.
-            if videoQueued || state.inFlightDynamic.count < reserved { state.videoStalled = true }
+            if (!wantsCrispPatch && videoQueued) || state.inFlightDynamic.count < reserved {
+                state.videoStalled = true
+            }
             let maxInFlight = RemoteEngine.maxInFlightDynamic(forRTTMs: rtt)
-            // Skip before encoding. Discarding an encoded reference would force another keyframe.
-            if videoQueued || state.inFlightDynamic.count >= maxInFlight {
+            let queueBlocked = wantsCrispPatch ? crispQueued : videoQueued
+            // Skip before encoding. Discarding an encoded reference would force another keyframe,
+            // and pacing micro-dirty patches avoids overwriting pending crisp tiles or spinning at 60fps.
+            if queueBlocked || state.inFlightDynamic.count >= maxInFlight {
                 state.windowFullSkips += 1
                 state.skippedFrame.merge(dirtyRects: dirtyRects)
                 return nil
@@ -754,6 +810,19 @@ final class ClientStreamTracker: @unchecked Sendable {
             if state.nextFrameId == 0 { state.nextFrameId = 1 }
             state.inFlightDynamic.append((id: id, sentAt: now, sentTimeUs: sentTimeUs, videoBytes: 0))
             return (id, prior)
+        }
+    }
+
+    @discardableResult
+    func deferMicroDirtyPatch(frameId: UInt32, dirtyRects: [CGRect]) -> Bool {
+        lock.withLock { state in
+            state.inFlightDynamic.removeAll { $0.id == frameId }
+            if state.pendingMicroDirtyFrameId == frameId {
+                state.pendingMicroDirtyFrameId = nil
+            }
+            state.windowFullSkips += 1
+            state.skippedFrame.merge(dirtyRects: dirtyRects)
+            return state.inFlightDynamic.isEmpty && state.inFlightCrisp.isEmpty
         }
     }
 
@@ -811,9 +880,21 @@ final class ClientStreamTracker: @unchecked Sendable {
         bytes: Int,
         accepted: Bool,
         codec: String,
-        encodeMs: Double?
+        encodeMs: Double?,
+        videoCodec: HardwareVideoCodec? = nil,
+        discardedPendingCrisp: Bool = false
     ) -> UInt64 {
         lock.withLock { state in
+            if discardedPendingCrisp {
+                if let evictedPatchId = state.pendingMicroDirtyFrameId {
+                    state.inFlightDynamic.removeAll { $0.id == evictedPatchId }
+                    state.pendingMicroDirtyFrameId = nil
+                }
+                if let evictedTileId = state.pendingCrispTileFrameId {
+                    state.inFlightCrisp.removeAll { $0.id == evictedTileId }
+                    state.pendingCrispTileFrameId = nil
+                }
+            }
             if !accepted {
                 state.inFlightDynamic.removeAll { $0.id == frameId }
                 if bytes > 0 {
@@ -830,9 +911,12 @@ final class ClientStreamTracker: @unchecked Sendable {
             // Full-screen video or full-screen JPEG replaces the crisp Retina layer until motion settles.
             state.hasActiveCrispScreen = false
             state.activeCodec = codec
+            if let videoCodec {
+                state.lastEncodedVideoCodec = videoCodec
+            }
             if codecChanged {
                 let targetKbps = state.adaptiveLink.bitrateBps / 1000
-                diagnosticLog?.record("video", "codec=\(codec) target=\(targetKbps)kbps")
+                diagnosticLog?.recordMilestone("video", "codec=\(codec) target=\(targetKbps)kbps")
             }
             if let encodeMs {
                 if let prev = state.lastEncodeMs {
@@ -898,16 +982,24 @@ final class ClientStreamTracker: @unchecked Sendable {
 
     @discardableResult
     func recordCrispSent(
+        frameId: UInt32 = 0,
         bytes: Int,
         crispMs: Double?,
         token: UInt64,
+        queuedInPendingCrisp: Bool = false,
         overwrotePendingCrisp: Bool = false
     ) -> CGRect? {
         lock.withLock { state in
-            if overwrotePendingCrisp, let evictedId = state.pendingMicroDirtyFrameId {
-                state.inFlightDynamic.removeAll { $0.id == evictedId }
+            if overwrotePendingCrisp {
+                if let evictedPatchId = state.pendingMicroDirtyFrameId {
+                    state.inFlightDynamic.removeAll { $0.id == evictedPatchId }
+                }
+                if let evictedTileId = state.pendingCrispTileFrameId {
+                    state.inFlightCrisp.removeAll { $0.id == evictedTileId }
+                }
             }
             state.pendingMicroDirtyFrameId = nil
+            state.pendingCrispTileFrameId = (queuedInPendingCrisp && frameId != 0) ? frameId : nil
             state.lastCrispBytes = bytes
             if let crispMs {
                 state.lastCrispMs = (crispMs * 10.0).rounded() / 10.0
@@ -918,22 +1010,41 @@ final class ClientStreamTracker: @unchecked Sendable {
             state.hasActiveCrispScreen = true
             state.needsCrisp = false
             state.pendingForcedCrisp = false
+            let priorSkipped = state.skippedFrame
             state.skippedFrame = .none
             state.firstUnflushedInputAt = nil
-            return state.patchesSinceSnapshot.isNull ? nil : state.patchesSinceSnapshot
+            var catchUp = state.patchesSinceSnapshot
+            switch priorSkipped {
+            case .none:
+                break
+            case .rects(let r):
+                catchUp = catchUp.isNull ? r : catchUp.union(r)
+            case .fullFrame:
+                // A full-frame skip happened while this crisp snapshot was encoding; returning `.infinite`
+                // exceeds Path 0's 15% area limit and cleanly triggers a follow-up crisp refresh.
+                catchUp = .infinite
+            }
+            return catchUp.isNull ? nil : catchUp
         }
     }
 
     @discardableResult
     func handleAck(frameId: UInt32, recvTimeUs: UInt64? = nil, now: Date = Date()) -> SkippedFrameState? {
         let videoQueued = session.hasPendingVideo
+        let crispQueued = session.hasPendingCrisp
         let sessionRTT = session.lastRTTMs
         return lock.withLock { state in
             if state.pendingMicroDirtyFrameId == frameId {
                 state.pendingMicroDirtyFrameId = nil
             }
+            if state.pendingCrispTileFrameId == frameId {
+                state.pendingCrispTileFrameId = nil
+            }
+            let crispExpiry = RemoteEngine.inFlightDynamicExpirySeconds(forRTTMs: state.lastMeasuredRTTMs ?? sessionRTT)
+            state.inFlightCrisp.removeAll { now.timeIntervalSince($0.sentAt) > crispExpiry }
             if let crispIdx = state.inFlightCrisp.firstIndex(where: { $0.id == frameId }) {
                 let crisp = state.inFlightCrisp.remove(at: crispIdx)
+                state.lastCrispTransferEndedAt = now
                 let elapsedSec = max(0.015, now.timeIntervalSince(crisp.sentAt))
                 if crisp.bytes >= 64_000 {
                     let prevBps = state.adaptiveLink.bitrateBps
@@ -955,8 +1066,13 @@ final class ClientStreamTracker: @unchecked Sendable {
                     state.burstLastAckAt = now
                 }
                 let rtt = max(0.5, now.timeIntervalSince(frame.sentAt) * 1000.0)
-                if let recvUs = recvTimeUs, frame.sentTimeUs > 0 {
+                // Only measure OWD queuing delay on clean video frames not overlapping large crisp transfers
+                // (avoids mistaking 277KB crisp serialization or micro-dirty patch queuing for video congestion).
+                let crispOverlapped = !state.inFlightCrisp.isEmpty
+                    || (state.lastCrispTransferEndedAt.map { $0 >= frame.sentAt } ?? false)
+                if frame.videoBytes > 0, !crispOverlapped, let recvUs = recvTimeUs, frame.sentTimeUs > 0 {
                     let rawOWD = Int64(bitPattern: recvUs) &- Int64(bitPattern: frame.sentTimeUs)
+                    var clockReanchored = false
                     if let minOWD = state.minOWDOffsetUs {
                         let baselineAge = state.minOWDUpdatedAt.map { now.timeIntervalSince($0) } ?? 0
                         if baselineAge >= 10.0 {
@@ -965,11 +1081,19 @@ final class ClientStreamTracker: @unchecked Sendable {
                             state.minOWDUpdatedAt = now
                             state.nextWindowMinOWDOffsetUs = nil
                             state.consecutiveElevatedOWDFrames = 0
+                            state.lastVideoOWDOffsetUs = rawOWD
+                            clockReanchored = true
+                            if !state.intervalOWDConsecutiveElevated {
+                                state.intervalMaxQueueDelayMs = nil
+                            }
                         } else if rawOWD <= minOWD {
                             state.minOWDOffsetUs = rawOWD
                             state.minOWDUpdatedAt = now
                             state.nextWindowMinOWDOffsetUs = nil
                             state.consecutiveElevatedOWDFrames = 0
+                            if !state.intervalOWDConsecutiveElevated {
+                                state.intervalMaxQueueDelayMs = nil
+                            }
                         } else {
                             if baselineAge >= 5.0 {
                                 if let cand = state.nextWindowMinOWDOffsetUs {
@@ -983,6 +1107,9 @@ final class ClientStreamTracker: @unchecked Sendable {
                                 state.minOWDUpdatedAt = now
                                 state.nextWindowMinOWDOffsetUs = nil
                                 state.consecutiveElevatedOWDFrames = 0
+                                if !state.intervalOWDConsecutiveElevated {
+                                    state.intervalMaxQueueDelayMs = nil
+                                }
                             } else if queueMs > rtt + 5.0 {
                                 // Physical invariant: forward queuing delay cannot exceed the frame's own single-clock RTT.
                                 // Re-anchor immediately to absorb cross-device clock skew/sleep jumps on healthy links.
@@ -990,18 +1117,30 @@ final class ClientStreamTracker: @unchecked Sendable {
                                 state.minOWDUpdatedAt = now
                                 state.nextWindowMinOWDOffsetUs = nil
                                 state.consecutiveElevatedOWDFrames = 0
+                                state.lastVideoOWDOffsetUs = rawOWD
+                                clockReanchored = true
+                                if !state.intervalOWDConsecutiveElevated {
+                                    state.intervalMaxQueueDelayMs = nil
+                                }
                             } else if queueMs.isFinite && queueMs < 5000.0 {
-                                state.intervalMaxQueueDelayMs = max(state.intervalMaxQueueDelayMs ?? 0.0, queueMs)
                                 let owdThresholds = AdaptiveLinkController.owdThresholdsMs(
-                                    forBaselineRTTMs: state.adaptiveLink.baselineRTTMs ?? state.lastMeasuredRTTMs ?? rtt
+                                    forBaselineRTTMs: state.adaptiveLink.baselineRTTMs ?? state.lastMeasuredRTTMs ?? rtt,
+                                    owdJitterMs: state.owdJitterMs
                                 )
                                 if queueMs > owdThresholds.consecutive {
+                                    state.intervalMaxQueueDelayMs = max(state.intervalMaxQueueDelayMs ?? 0.0, queueMs)
                                     state.consecutiveElevatedOWDFrames += 1
                                     if state.consecutiveElevatedOWDFrames >= 2 {
                                         state.intervalOWDConsecutiveElevated = true
                                     }
                                 } else {
                                     state.consecutiveElevatedOWDFrames = 0
+                                    if !state.intervalOWDConsecutiveElevated {
+                                        // Preserve moderate rising-delay guard band ([0.6x, 1.0x]) to pause upward probing,
+                                        // while clearing drained single-frame spikes so they cannot fire false owdBackoff.
+                                        let risingFloor = max(15.0, owdThresholds.consecutive * 0.6)
+                                        state.intervalMaxQueueDelayMs = queueMs > risingFloor ? queueMs : nil
+                                    }
                                 }
                             }
                         }
@@ -1009,6 +1148,15 @@ final class ClientStreamTracker: @unchecked Sendable {
                         state.minOWDOffsetUs = rawOWD
                         state.minOWDUpdatedAt = now
                         state.nextWindowMinOWDOffsetUs = nil
+                    }
+                    if !clockReanchored {
+                        if let prevOWD = state.lastVideoOWDOffsetUs {
+                            let deltaMs = abs(Double(rawOWD &- prevOWD)) / 1000.0
+                            if deltaMs.isFinite && deltaMs < 5000.0 {
+                                state.owdJitterMs += (deltaMs - state.owdJitterMs) / 16.0
+                            }
+                        }
+                        state.lastVideoOWDOffsetUs = rawOWD
                     }
                 }
                 if let prev = state.lastMeasuredRTTMs {
@@ -1018,7 +1166,9 @@ final class ClientStreamTracker: @unchecked Sendable {
                 }
                 session.recordRTT(ms: state.lastMeasuredRTTMs ?? rtt)
             }
-            guard state.skippedFrame != .none, !videoQueued else { return nil }
+            guard state.skippedFrame != .none else { return nil }
+            let pendingIsPatch = state.hasActiveCrispScreen && state.skippedFrame != .fullFrame
+            if pendingIsPatch ? crispQueued : videoQueued { return nil }
             let rtt = state.lastMeasuredRTTMs ?? sessionRTT
             let maxInFlight = RemoteEngine.maxInFlightDynamic(forRTTMs: rtt)
             guard state.inFlightDynamic.count < maxInFlight else { return nil }
@@ -1092,6 +1242,7 @@ final class ClientStreamTracker: @unchecked Sendable {
                 let prevTier = state.lastLoggedTier
                 let owdQueueMs = state.intervalMaxQueueDelayMs
                 let owdConsecutive = state.intervalOWDConsecutiveElevated
+                let owdJitter = state.owdJitterMs
                 state.adaptiveLink.update(
                     droppedFrames: deltaDrops,
                     queueSaturated: (queueSaturated && frames > 0) || (stalled && !state.stalledLastInterval),
@@ -1101,12 +1252,14 @@ final class ClientStreamTracker: @unchecked Sendable {
                     deliveryLimited: frames >= 2 && skips >= UInt64(frames),
                     smoothDelivery: frames >= window && skips < UInt64(window),
                     queueDelayMs: owdQueueMs,
-                    owdConsecutiveElevated: owdConsecutive
+                    owdConsecutiveElevated: owdConsecutive,
+                    owdJitterMs: owdJitter
                 )
                 let newBps = state.adaptiveLink.bitrateBps
                 let newTier = state.adaptiveLink.resolutionTier
                 let owdThresholds = AdaptiveLinkController.owdThresholdsMs(
-                    forBaselineRTTMs: state.adaptiveLink.baselineRTTMs ?? bestRTT
+                    forBaselineRTTMs: state.adaptiveLink.baselineRTTMs ?? bestRTT,
+                    owdJitterMs: owdJitter
                 )
                 if let q = owdQueueMs, (q > owdThresholds.singleFrame || (owdConsecutive && q > owdThresholds.consecutive)), newBps < prevBps {
                     diagnosticLog?.record("link", String(format: "owdBackoff queue=%.1fms consec=%@ target=%d->%dkbps", q, owdConsecutive ? "true" : "false", prevBps / 1000, newBps / 1000))
@@ -1188,6 +1341,10 @@ public final class RemoteEngine: ObservableObject {
     public let isMockMode: Bool
     public let authStore: AuthStore
     public let diagnosticLog: DiagnosticLog
+    public let diagnosticStore: DiagnosticRecordStore?
+    private var diagnosticSessionID: String = DiagnosticRecordStore.makeSessionID()
+    private var hasSeenClientDiagnosticSession: Bool = false
+    private var activeQUICPort: UInt16?
 
     // MARK: - Modular Components
 
@@ -1344,15 +1501,23 @@ public final class RemoteEngine: ObservableObject {
         idleTimeoutSeconds: TimeInterval = 22.0,
         authTimeoutSeconds: TimeInterval = 5.0,
         fileDropDestination: URL? = nil,
-        rateLimiter: AuthRateLimiter = AuthRateLimiter()
+        rateLimiter: AuthRateLimiter = AuthRateLimiter(),
+        diagnosticStore: DiagnosticRecordStore? = nil
     ) {
         self.isMockMode = mockMode
         self.autoLockGraceSeconds = max(0, autoLockGraceSeconds)
         self.lockScreenAction = lockScreenAction
         let persistedAutoLock = mockMode ? false : UserDefaults.standard.bool(forKey: Self.autoLockOnDisconnectDefaultsKey)
         self.isAutoLockOnDisconnectEnabled = persistedAutoLock
-        let diagLog = DiagnosticLog(maxEntries: 120)
+        let diagLog = DiagnosticLog()
         self.diagnosticLog = diagLog
+        if let diagnosticStore {
+            self.diagnosticStore = diagnosticStore
+        } else if mockMode {
+            self.diagnosticStore = nil
+        } else {
+            self.diagnosticStore = DiagnosticRecordStore.defaultStore()
+        }
         self.inputFocusProbe = inputFocusProbe ?? InputFocusProbe(
             isMock: mockMode,
             onDiagnostic: { [weak diagLog] detail in
@@ -1514,9 +1679,11 @@ public final class RemoteEngine: ObservableObject {
             self.port = boundPort
             do {
                 let quicInfo = try await quicServer.start(preferredPort: boundPort)
-                diagnosticLog.record("quic", "ready port=\(quicInfo.port)")
+                self.activeQUICPort = quicInfo.port
+                diagnosticLog.recordMilestone("quic", "ready port=\(quicInfo.port)")
             } catch {
-                diagnosticLog.record("quic", "startFailed fallback=ws")
+                self.activeQUICPort = nil
+                diagnosticLog.recordMilestone("quic", "startFailed fallback=ws")
             }
             self.isRunning = true
             self.isPaused = false
@@ -1570,6 +1737,7 @@ public final class RemoteEngine: ObservableObject {
             current = nil
             return prev
         }
+        persistDiagnosticsSnapshot(tracker: oldTracker)
         oldTracker?.shutdown()
         inputHandler.releaseAllInputs()
         sleepPreventer.deactivate()
@@ -1715,7 +1883,7 @@ public final class RemoteEngine: ObservableObject {
         let expectedGen = audioGeneration
         self.isAudioEnabled = enabled
         self.audioMutesMac = enabled && muteMac
-        diagnosticLog.record("audio", "enabled=\(enabled) muteMac=\(muteMac)")
+        diagnosticLog.recordMilestone("audio", "enabled=\(enabled) muteMac=\(muteMac)")
         syncMacSpeakerMuteState()
         if enabled {
             audioEncoder.reset()
@@ -1736,7 +1904,7 @@ public final class RemoteEngine: ObservableObject {
     public func setPrivacyModeEnabled(_ enabled: Bool, reason: String = "localOverride") async {
         privacyGeneration &+= 1
         let expectedGen = privacyGeneration
-        diagnosticLog.record("privacy", "enabled=\(enabled) reason=\(reason)")
+        diagnosticLog.recordMilestone("privacy", "enabled=\(enabled) reason=\(reason)")
         if enabled {
             let ids = privacyCurtain.enable()
             self.isPrivacyModeEnabled = true
@@ -1879,7 +2047,7 @@ public final class RemoteEngine: ObservableObject {
         }
 
         captureSource.onDiagnosticEvent = { [weak self] category, detail in
-            self?.diagnosticLog.record(category, detail)
+            self?.diagnosticLog.recordMilestone(category, detail)
         }
 
         privacyCurtain.onCurtainWindowIDsChanged = { [weak self] newIDs in
@@ -2046,6 +2214,7 @@ public final class RemoteEngine: ObservableObject {
         guard previousID != session?.id else { return }
         appSwitcher.onChange = nil
         var previousWasCleanClose = false
+        var disconnectedTracker: ClientStreamTracker? = nil
         if let previousID {
             if isMicEnabled || virtualMicBridge.isEnabled {
                 virtualMicBridge.disable()
@@ -2064,6 +2233,7 @@ public final class RemoteEngine: ObservableObject {
             }
             if let removedTracker {
                 previousWasCleanClose = removedTracker.session.didCloseCleanly
+                disconnectedTracker = removedTracker
                 removedTracker.shutdown()
             }
             fileDropReceiver.cancelTransfers(for: previousID)
@@ -2074,7 +2244,7 @@ public final class RemoteEngine: ObservableObject {
         if let session {
             await handleClientConnected(session)
         } else {
-            await handleClientDisconnected(wasCleanClose: previousWasCleanClose)
+            await handleClientDisconnected(wasCleanClose: previousWasCleanClose, previousTracker: disconnectedTracker)
         }
     }
 
@@ -2087,10 +2257,22 @@ public final class RemoteEngine: ObservableObject {
         let tracker = ClientStreamTracker(session: session, initialQuality: qualityMode,
                                           tailscaleRelay: peerRelay.relay, crispQueue: crispQueue,
                                           diagnosticLog: diagnosticLog)
-        trackerLock.withLock { $0 = tracker }
-        diagnosticLog.record("net", "connect proto=\(session.wireProtocol) transport=\(session.wireTransport) relay=\(peerRelay.relay)")
-
         let wasEmpty = connectedClients.isEmpty
+        if wasEmpty {
+            if hasSeenClientDiagnosticSession {
+                if !diagnosticLog.isEmpty {
+                    persistDiagnosticsSnapshot(tracker: nil)
+                }
+                diagnosticSessionID = DiagnosticRecordStore.makeSessionID()
+                diagnosticLog.clear()
+            } else {
+                hasSeenClientDiagnosticSession = true
+                diagnosticSessionID = DiagnosticRecordStore.makeSessionID()
+            }
+        }
+        trackerLock.withLock { $0 = tracker }
+        diagnosticLog.recordMilestone("net", "connect proto=\(session.wireProtocol) transport=\(session.wireTransport) relay=\(peerRelay.relay)")
+
         syncConnectedClientsList()
         updateSleepPreventionState()
 
@@ -2143,8 +2325,12 @@ public final class RemoteEngine: ObservableObject {
         }
     }
 
-    private func handleClientDisconnected(wasCleanClose: Bool = false) async {
-        diagnosticLog.record("net", "disconnect clean=\(wasCleanClose)")
+    private func handleClientDisconnected(
+        wasCleanClose: Bool = false,
+        previousTracker: ClientStreamTracker? = nil
+    ) async {
+        diagnosticLog.recordMilestone("net", "disconnect clean=\(wasCleanClose)")
+        persistDiagnosticsSnapshot(tracker: previousTracker ?? trackerLock.withLock { $0 })
         syncConnectedClientsList()
         updateSleepPreventionState()
         scheduleAutoLockOnDisconnectIfNeeded(wasCleanClose: wasCleanClose)
@@ -2387,20 +2573,20 @@ public final class RemoteEngine: ObservableObject {
             }.value
             await waitForMicDriverInstallState(expectedInstalled: install)
             if isMicDriverInstalled != install {
-                diagnosticLog.record("mic", "\(tag)PendingReload")
+                diagnosticLog.recordMilestone("mic", "\(tag)PendingReload")
                 micDriverActionError = install
                     ? HostLanguage.text("驱动已写入，但音频服务尚未完成重载，请稍后重试", "Driver copied, waiting for audio service reload")
                     : HostLanguage.text("驱动已移除，但音频服务尚未完成重载", "Driver removed, waiting for audio service reload")
             } else {
-                diagnosticLog.record("mic", install ? "driverInstalled" : "driverUninstalled")
+                diagnosticLog.recordMilestone("mic", install ? "driverInstalled" : "driverUninstalled")
             }
         } catch {
             if VirtualMicBridge.isUserAuthorizationCanceledError(error) {
-                diagnosticLog.record("mic", "\(tag)Canceled")
+                diagnosticLog.recordMilestone("mic", "\(tag)Canceled")
                 micDriverActionError = HostLanguage.text("已取消管理员授权", "Administrator authorization canceled")
             } else {
                 let reason = Self.sanitizedMicDriverErrorSummary(error)
-                diagnosticLog.record("mic", "\(tag)Failed reason=\(reason)")
+                diagnosticLog.recordMilestone("mic", "\(tag)Failed reason=\(reason)")
                 micDriverActionError = install
                     ? HostLanguage.text("安装虚拟麦克风失败，请重试", "Failed to install virtual microphone driver")
                     : HostLanguage.text("卸载虚拟麦克风失败，请重试", "Failed to uninstall virtual microphone driver")
@@ -2636,7 +2822,7 @@ public final class RemoteEngine: ObservableObject {
     private func scheduleQUICRecovery(reason: String) {
         guard isRunning, server.isRunning, quicRecoveryTask == nil else { return }
         let generation = lifecycleGeneration
-        diagnosticLog.record("quic", "recover reason=\(reason)")
+        diagnosticLog.recordMilestone("quic", "recover reason=\(reason)")
         quicRecoveryTask = Task { @MainActor [weak self] in
             defer { self?.quicRecoveryTask = nil }
             let delaysMs: [UInt64] = [300, 1000, 2500]
@@ -2658,7 +2844,8 @@ public final class RemoteEngine: ObservableObject {
                     return
                 }
                 if let info = try? await self.quicServer.start(preferredPort: self.port) {
-                    self.diagnosticLog.record("quic", "recovered port=\(info.port)")
+                    self.activeQUICPort = info.port
+                    self.diagnosticLog.recordMilestone("quic", "recovered port=\(info.port)")
                     return
                 }
             }
@@ -2865,11 +3052,25 @@ public final class RemoteEngine: ObservableObject {
             clippedDirtyRects = nil
         }
 
-        let dirtyForSkipTracking = catchUpRect.map { [$0] } ?? effectiveSourceDirtyRects
-        guard let reserved = tracker.reserveDynamicFrameWithSkipped(dirtyRects: dirtyForSkipTracking) else {
+        let caps = tracker.capabilities
+        let microDirtyDisplaySize: CGSize? = (
+            !tracker.isPiPModeActive && caps.webcodecs && caps.dirtyRects
+            && tracker.hasActiveCrispScreen && !tracker.hasPendingForceKeyframe
+            && frame.nativeWidth > 0 && frame.nativeHeight > 0
+        ) ? CGSize(width: frame.nativeWidth, height: frame.nativeHeight) : nil
+        let microDirtyPadding: CGFloat = catchUpRect == nil ? 2 : 0
+        let dirtyForSkipTracking = catchUpRect.map { [$0] } ?? clippedDirtyRects ?? effectiveSourceDirtyRects
+        guard let reserved = tracker.reserveDynamicFrameWithSkipped(
+            dirtyRects: dirtyForSkipTracking,
+            microDirtyDisplaySize: microDirtyDisplaySize,
+            microDirtyPadding: microDirtyPadding
+        ) else {
             // The capture source may stop producing frames immediately after this change.
-            // Coalesce all skipped regions into one fresh viewport when motion stops.
-            scheduleAdaptiveCrispTile(for: tracker)
+            // When video is active, coalesce into a crisp tile on settle; when crisp is already
+            // active, the in-flight crisp/patch ACK flushes skippedFrame as one coalesced patch.
+            if !tracker.hasActiveCrispScreen {
+                scheduleAdaptiveCrispTile(for: tracker)
+            }
             return
         }
         let frameId = reserved.frameId
@@ -2889,7 +3090,6 @@ public final class RemoteEngine: ObservableObject {
         }()
 
         let quality = tracker.qualityMode
-        let caps = tracker.capabilities
         let liveProfile = tracker.currentEncodingProfile(quality: quality)
 
         let encoder = frameEncoder
@@ -2910,6 +3110,13 @@ public final class RemoteEngine: ObservableObject {
                    maxAreaRatio: 0.15,
                    padding: catchUpRect == nil ? 2 : 0
                ) {
+                if tracker.session.hasPendingCrisp {
+                    let noInFlight = tracker.deferMicroDirtyPatch(frameId: frameId, dirtyRects: candidateDirtyRects)
+                    if noInFlight && !tracker.session.hasPendingCrisp {
+                        self.scheduleAdaptiveCrispTile(for: tracker)
+                    }
+                    return
+                }
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let maxPatchBytes = viewport.isZoomed
                     ? max(liveProfile.microPatchMaxBytes, 320_000)
@@ -2924,7 +3131,14 @@ public final class RemoteEngine: ObservableObject {
                     let encodeMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                     if !tracker.isPiPModeActive {
                         tracker.markDynamicDispatchTime(frameId: frameId)
-                        let outcome = tracker.session.sendBinaryWithOutcome(patchPacket, priority: .crisp)
+                        let outcome = tracker.session.sendBinaryWithOutcome(patchPacket, priority: .crispPatch)
+                        if !outcome.accepted {
+                            let noInFlight = tracker.deferMicroDirtyPatch(frameId: frameId, dirtyRects: candidateDirtyRects)
+                            if noInFlight && !tracker.session.hasPendingCrisp {
+                                self.scheduleAdaptiveCrispTile(for: tracker)
+                            }
+                            return
+                        }
                         if let recoveryToken = tracker.recordMicroDirtyPatchSent(
                             frameId: frameId,
                             bytes: patchPacket.count,
@@ -2978,7 +3192,8 @@ public final class RemoteEngine: ObservableObject {
                 for: caps,
                 bitrateBps: liveProfile.bitrateBps,
                 forceStandardHEVCFallback: tracker.isStandardHEVCFallbackActive,
-                forceH264Fallback: tracker.isH264FallbackActive
+                forceH264Fallback: tracker.isH264FallbackActive,
+                currentCodec: tracker.lastEncodedVideoCodec
             )
             let vt = tracker.getOrCreateVideoEncoder()
             let videoMaxLongEdge = Self.resolvedVideoMaxLongEdge(
@@ -3000,7 +3215,7 @@ public final class RemoteEngine: ObservableObject {
                 if fallbackCodec != nil {
                     vt.reset()
                 }
-                self.diagnosticLog.record("video", "encodeFailed codec=\(preferredCodec.statsCodecName)\(fallbackCodec.map { " fallback=\($0.rawValue)" } ?? "")")
+                self.diagnosticLog.recordMilestone("video", "encodeFailed codec=\(preferredCodec.statsCodecName)\(fallbackCodec.map { " fallback=\($0.rawValue)" } ?? "")")
                 tracker.forceKeyframeAfterDrop()
                 _ = tracker.recordDynamicSent(
                     frameId: frameId,
@@ -3022,11 +3237,14 @@ public final class RemoteEngine: ObservableObject {
             )
             tracker.markDynamicDispatchTime(frameId: frameId, videoBytes: packet.count)
             let accepted = tracker.session.sendBinary(packet, priority: .video)
+            let discardedPendingCrisp: Bool
             if accepted {
+                discardedPendingCrisp = tracker.session.discardPendingCrisp()
                 if unit.isKeyframe {
                     tracker.markKeyframeDelivered()
                 }
             } else {
+                discardedPendingCrisp = false
                 // CRITICAL: Never let a subsequent P-frame reference a dropped frame (prevents physical A20 Pro black flash!).
                 tracker.forceKeyframeAfterDrop()
             }
@@ -3036,7 +3254,9 @@ public final class RemoteEngine: ObservableObject {
                 bytes: packet.count,
                 accepted: accepted,
                 codec: unit.codec.statsCodecName,
-                encodeMs: unit.encodeMs
+                encodeMs: unit.encodeMs,
+                videoCodec: unit.codec,
+                discardedPendingCrisp: discardedPendingCrisp
             )
             if !accepted {
                 self.scheduleAdaptiveCrispTile(for: tracker)
@@ -3095,20 +3315,26 @@ public final class RemoteEngine: ObservableObject {
     }
 
     /// Resolves the active video codec for the current bitrate & encoder health, automatically stepping
-    /// HEVC 4:4:4 / 4:2:2 down to standard HEVC 4:2:0 below 2.5 Mbps or after repeated encode failures.
+    /// HEVC 4:4:4 / 4:2:2 down to standard HEVC 4:2:0 below 2.5 Mbps (and holding until 4.0 Mbps hysteresis
+    /// so a single 25% backoff never flaps the VideoToolbox session).
     public nonisolated static func resolvedVideoCodec(
         for caps: ClientHelloCapabilities,
         bitrateBps: Int,
         forceStandardHEVCFallback: Bool,
-        forceH264Fallback: Bool = false
+        forceH264Fallback: Bool = false,
+        currentCodec: HardwareVideoCodec? = nil
     ) -> HardwareVideoCodec {
         if forceH264Fallback {
             return .h264
         }
         let preferred = preferredVideoCodec(for: caps)
-        if (preferred == .hevc444 || preferred == .hevc422),
-           (forceStandardHEVCFallback || bitrateBps < 2_500_000) {
-            return .hevc
+        if (preferred == .hevc444 || preferred == .hevc422) {
+            if forceStandardHEVCFallback || bitrateBps < 2_500_000 {
+                return .hevc
+            }
+            if currentCodec == .hevc && bitrateBps < 4_000_000 {
+                return .hevc
+            }
         }
         return preferred
     }
@@ -3222,7 +3448,7 @@ public final class RemoteEngine: ObservableObject {
                 forced: effectiveForced,
                 preferQOILZFSE: preferQOI
             ) else {
-                self.diagnosticLog.record("crisp", "encodeFailed forced=\(forced)")
+                self.diagnosticLog.recordMilestone("crisp", "encodeFailed forced=\(forced)")
                 return
             }
             let crispMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
@@ -3240,9 +3466,11 @@ public final class RemoteEngine: ObservableObject {
                 }
                 if outcome.accepted {
                     let changed = tracker.recordCrispSent(
+                        frameId: frameId,
                         bytes: packet.count,
                         crispMs: crispMs,
                         token: token,
+                        queuedInPendingCrisp: outcome.queuedInPendingCrisp,
                         overwrotePendingCrisp: outcome.overwrotePendingCrisp
                     )
                     if let changed, let current = self.captureSource.latestFrame() {
@@ -3311,7 +3539,7 @@ public final class RemoteEngine: ObservableObject {
         case .clientHello(let caps):
             if let tracker {
                 tracker.applyClientCapabilities(caps)
-                diagnosticLog.record(
+                diagnosticLog.recordMilestone(
                     "caps",
                     "hevc=\(caps.hevc) hevc444=\(caps.hevc444) hevc42210=\(caps.hevc42210) qoi=\(caps.crispQoiLzfse) dirty=\(caps.dirtyRects) pref=\(Self.preferredVideoCodec(for: caps).statsCodecName)"
                 )
@@ -3673,7 +3901,7 @@ public final class RemoteEngine: ObservableObject {
                     self.scheduleAutoFollowFrontmostWindow(preferredPID: launchedPID)
                 }
             } ?? false
-            diagnosticLog.record("app", "activate id=\(targetID.map(String.init) ?? "nil") ok=\(ok)")
+            diagnosticLog.recordMilestone("app", "activate id=\(targetID.map(String.init) ?? "nil") ok=\(ok)")
             sendActionResult(name: name, ok: ok, message: ok ? "" : HostNotice.appSwitchFailed.rawValue, to: session)
             if ok, let targetID, targetID > 0, isWindowFocusModeEnabled {
                 scheduleAutoFollowFrontmostWindow(preferredPID: targetID)
@@ -3862,22 +4090,35 @@ public final class RemoteEngine: ObservableObject {
 
         case "getDiagnostics":
             let tracker = activeTracker(for: session)
-            let streamSummary = tracker?.currentDiagnosticSummary() ?? "idle"
-            let vdInfo: String
-            if let vd = virtualDisplayManager.lastPinnedModeSummary {
-                vdInfo = "\(vd.logicalW)x\(vd.logicalH) (\(vd.pixelW)x\(vd.pixelH) \(vd.isHiDPI ? "2xHiDPI" : "1xFallback"))"
-            } else {
-                vdInfo = isVirtualDisplayActive ? "active" : "off"
-            }
-            let micInfo = isMicEnabled
-                ? " mic=on(samples=\(virtualMicBridge.totalEnqueuedSamples),maxPeak=\(String(format: "%.2f", virtualMicBridge.maxPeak)),lastPeak=\(String(format: "%.2f", virtualMicBridge.recentPeak)))"
-                : ""
-            let summary = "macOS Host v\(JustRemoteProtocol.appVersion) | target=\(activeTarget.type.rawValue)#\(activeTarget.id) | vd=\(vdInfo) | focus=\(isWindowFocusModeEnabled) overlay=\(isShowingFocusOverlay) | audio=\(isAudioEnabled) privacy=\(isPrivacyModeEnabled)\(micInfo) | \(streamSummary)"
-            sendActionResult(name: name, ok: true, message: diagnosticLog.formattedSnapshot(summary: summary), to: session)
+            let summary = buildDiagnosticSummary(for: tracker)
+            let snapshot = diagnosticLog.formattedSnapshot(summary: summary)
+            persistDiagnosticsSnapshot(tracker: tracker, preformatted: snapshot)
+            sendActionResult(name: name, ok: true, message: snapshot, to: session)
 
         default:
             sendActionResult(name: name, ok: false, message: HostNotice.unsupportedAction.rawValue + "：\(name)", to: session)
         }
+    }
+
+    private func buildDiagnosticSummary(for tracker: ClientStreamTracker? = nil) -> String {
+        let streamSummary = tracker?.currentDiagnosticSummary() ?? "idle"
+        let vdInfo: String
+        if let vd = virtualDisplayManager.lastPinnedModeSummary {
+            vdInfo = "\(vd.logicalW)x\(vd.logicalH) (\(vd.pixelW)x\(vd.pixelH) \(vd.isHiDPI ? "2xHiDPI" : "1xFallback"))"
+        } else {
+            vdInfo = isVirtualDisplayActive ? "active" : "off"
+        }
+        let quicInfo = activeQUICPort.map { " quic=\($0)" } ?? ""
+        let micInfo = isMicEnabled
+            ? " mic=on(samples=\(virtualMicBridge.totalEnqueuedSamples),maxPeak=\(String(format: "%.2f", virtualMicBridge.maxPeak)),lastPeak=\(String(format: "%.2f", virtualMicBridge.recentPeak)))"
+            : ""
+        return "macOS Host v\(JustRemoteProtocol.appVersion)\(quicInfo) | target=\(activeTarget.type.rawValue)#\(activeTarget.id) | vd=\(vdInfo) | focus=\(isWindowFocusModeEnabled) overlay=\(isShowingFocusOverlay) | audio=\(isAudioEnabled) privacy=\(isPrivacyModeEnabled)\(micInfo) | \(streamSummary)"
+    }
+
+    private func persistDiagnosticsSnapshot(tracker: ClientStreamTracker?, preformatted: String? = nil) {
+        guard let diagnosticStore, !diagnosticLog.isEmpty else { return }
+        let content = preformatted ?? diagnosticLog.formattedSnapshot(summary: buildDiagnosticSummary(for: tracker))
+        diagnosticStore.save(sessionID: diagnosticSessionID, content: content)
     }
 
     /// Creates, dynamically resizes, or destroys the 2× Retina HiDPI adaptive virtual display matching iPhone Duo's aspect ratio.
@@ -4296,7 +4537,7 @@ public final class RemoteEngine: ObservableObject {
         isShowingFocusOverlay = false
         preOverlayFocusedWindowID = nil
         if wasShowing {
-            diagnosticLog.record("focus", "overlayExit target=\(activeTarget.type.rawValue)#\(activeTarget.id)")
+            diagnosticLog.recordMilestone("focus", "overlayExit target=\(activeTarget.type.rawValue)#\(activeTarget.id)")
         }
     }
 
@@ -4375,7 +4616,7 @@ public final class RemoteEngine: ObservableObject {
     private func enterFocusOverlayAndSwitchToDisplay(session: any ClientSession) async -> Bool {
         preOverlayFocusedWindowID = (activeTarget.type == .window) ? activeTarget.id : preOverlayFocusedWindowID
         isShowingFocusOverlay = true
-        diagnosticLog.record("focus", "overlayEnter prevWin=\(preOverlayFocusedWindowID.map(String.init) ?? "none")")
+        diagnosticLog.recordMilestone("focus", "overlayEnter prevWin=\(preOverlayFocusedWindowID.map(String.init) ?? "none")")
         overlayDismissCheckTask?.cancel()
         overlayDismissCheckTask = nil
         autoFollowFocusTask?.cancel()
@@ -4750,7 +4991,7 @@ public final class RemoteEngine: ObservableObject {
                 let bundleID = targetWindow.ownerPID.flatMap {
                     NSRunningApplication(processIdentifier: $0)?.bundleIdentifier
                 } ?? "pid:\(targetWindow.ownerPID ?? 0)"
-                diagnosticLog.record(
+                diagnosticLog.recordMilestone(
                     "focus",
                     "fit bundle=\(bundleID) applied=\(outcome.applied) vis=\(Int(visBounds.width))x\(Int(visBounds.height)) target=\(Int(outcome.targetFrame.width))x\(Int(outcome.targetFrame.height)) actual=\(Int(outcome.actualFrame.width))x\(Int(outcome.actualFrame.height)) req=\(reqW)x\(reqH)"
                 )
@@ -4848,7 +5089,7 @@ public final class RemoteEngine: ObservableObject {
             logicalWidth: logicalWidth,
             logicalHeight: logicalHeight
         ) else {
-            diagnosticLog.record("vd", "\(logTag)EnableFailed target=\(logicalWidth)x\(logicalHeight)")
+            diagnosticLog.recordMilestone("vd", "\(logTag)EnableFailed target=\(logicalWidth)x\(logicalHeight)")
             if isVirtualDisplayActive || !virtualDisplayManager.isActive {
                 await teardownVirtualDisplayAndRestorePhysicalDisplay(
                     fallbackDisplayID: physicalDisplayID,
@@ -4859,7 +5100,7 @@ public final class RemoteEngine: ObservableObject {
         }
         isVirtualDisplayActive = true
         if let prevSpec, logTag != "vd" {
-            diagnosticLog.record("focus", "\(logTag) \(prevSpec.logicalWidth)x\(prevSpec.logicalHeight)->\(result.spec.logicalWidth)x\(result.spec.logicalHeight)")
+            diagnosticLog.recordMilestone("focus", "\(logTag) \(prevSpec.logicalWidth)x\(prevSpec.logicalHeight)->\(result.spec.logicalWidth)x\(result.spec.logicalHeight)")
         }
 
         // Wait for WindowServer to publish the exact 2× HiDPI Portrait/Landscape mode, then atomically pin
@@ -4886,7 +5127,7 @@ public final class RemoteEngine: ObservableObject {
 
         // CRITICAL: Never capture an unmirrored extended CGVirtualDisplay (shows blank desktop with no windows/icons!).
         guard mirrorAttached && virtualDisplayManager.isMirrorConfirmed else {
-            diagnosticLog.record("vd", "\(logTag)MirrorFailed target=\(result.spec.logicalWidth)x\(result.spec.logicalHeight)")
+            diagnosticLog.recordMilestone("vd", "\(logTag)MirrorFailed target=\(result.spec.logicalWidth)x\(result.spec.logicalHeight)")
             preFocusExpandedVirtualDisplaySize = nil
             await teardownVirtualDisplayAndRestorePhysicalDisplay(
                 fallbackDisplayID: physicalDisplayID,
@@ -4896,7 +5137,7 @@ public final class RemoteEngine: ObservableObject {
         }
 
         if let mode = virtualDisplayManager.lastPinnedModeSummary {
-            diagnosticLog.record(
+            diagnosticLog.recordMilestone(
                 "vd",
                 "mirror target=\(logicalWidth)x\(logicalHeight) actual=\(mode.logicalW)x\(mode.logicalH) px=\(mode.pixelW)x\(mode.pixelH) \(mode.isHiDPI ? "2xHiDPI" : "1xFallback")"
             )
@@ -5004,7 +5245,7 @@ public final class RemoteEngine: ObservableObject {
                 return lastOutcome
             }
             if attempt == 0 {
-                diagnosticLog.record(
+                diagnosticLog.recordMilestone(
                     "focus",
                     "fitRetry vis=\(Int(visBounds.width))x\(Int(visBounds.height)) target=\(Int(outcome.targetFrame.width))x\(Int(outcome.targetFrame.height)) live=\(Int(liveFrame.width))x\(Int(liveFrame.height))"
                 )
@@ -5077,7 +5318,7 @@ public final class RemoteEngine: ObservableObject {
                 session: session
             )
             let expandedVis = WindowFocusManager.visibleDisplayBounds(for: resizedDisplayID)
-            diagnosticLog.record(
+            diagnosticLog.recordMilestone(
                 "focus",
                 "vdExpandFit vis=\(Int(expandedVis.width))x\(Int(expandedVis.height)) target=\(Int(expandedOutcome.targetFrame.width))x\(Int(expandedOutcome.targetFrame.height)) actual=\(Int(expandedOutcome.actualFrame.width))x\(Int(expandedOutcome.actualFrame.height))"
             )

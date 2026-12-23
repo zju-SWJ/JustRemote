@@ -422,10 +422,12 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
 
         let encoding: BinaryFrameEncoding
         let payload: Data
+        var tileIsNativeRetina = isNativeRetina
         if let (losslessEnc, losslessData) = losslessCandidate, losslessData.count <= pngByteBudget {
             encoding = losslessEnc
             payload = losslessData
         } else if var jpeg = Self.encodeJPEG(finalTileImage, quality: jpegFallbackQuality) {
+            var jpegDownscaled = false
             if pngByteBudget <= 400_000, jpeg.count > pngByteBudget {
                 let lowerQ = max(0.55, jpegFallbackQuality - 0.22)
                 if let qJpeg = Self.encodeJPEG(finalTileImage, quality: lowerQ) {
@@ -438,11 +440,23 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
                     if let smaller = Self.resize(finalTileImage, toWidth: dstW, height: dstH),
                        let sJpeg = Self.encodeJPEG(smaller, quality: lowerQ) {
                         jpeg = sJpeg
+                        jpegDownscaled = true
                     }
                 }
             }
-            encoding = .jpeg
-            payload = jpeg
+            // Only fall back to lossy JPEG when it meaningfully saves bandwidth (>= 25%) over
+            // the already-encoded lossless frame; otherwise ship exact lossless pixels.
+            if let (losslessEnc, losslessData) = losslessCandidate,
+               jpeg.count >= losslessData.count * 3 / 4 {
+                encoding = losslessEnc
+                payload = losslessData
+            } else {
+                encoding = .jpeg
+                payload = jpeg
+                if jpegDownscaled {
+                    tileIsNativeRetina = false
+                }
+            }
         } else if let (losslessEnc, losslessData) = losslessCandidate {
             encoding = losslessEnc
             payload = losslessData
@@ -451,7 +465,7 @@ public final class ImageIOFrameEncoder: FrameEncoder, @unchecked Sendable {
         }
 
         var flags: BinaryFrameFlags = []
-        if isNativeRetina { flags.insert(.retinaNativeCrop) }
+        if tileIsNativeRetina { flags.insert(.retinaNativeCrop) }
         if forced { flags.insert(.forcedCrisp) }
 
         return Self.packTileFrame(

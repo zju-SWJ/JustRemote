@@ -48,6 +48,7 @@ public final class HardwareVideoDecoder: @unchecked Sendable {
         var waitingForKeyframe: Bool = true
         var lastPresentationTime: CMTime = .invalid
         var activeCrispNormalizedRect: CGRect?
+        var activeCrispFrameId: UInt32 = 0
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
@@ -55,10 +56,19 @@ public final class HardwareVideoDecoder: @unchecked Sendable {
     public init() {}
 
     /// Clears the tracked crisp tile rect (call when full-motion video replaces the crisp layer).
-    public func invalidateCrispBacking() {
+    /// When `upToFrameId` is provided, preserves any newer crisp tile already decoded on `decodeQueue`.
+    public func invalidateCrispBacking(upToFrameId: UInt32? = nil) {
         stateLock.withLock { state in
+            if let upToFrameId, state.activeCrispFrameId > upToFrameId {
+                return
+            }
             state.activeCrispNormalizedRect = nil
+            state.activeCrispFrameId = 0
         }
+    }
+
+    public var hasActiveCrispBacking: Bool {
+        stateLock.withLock { $0.activeCrispNormalizedRect != nil }
     }
 
     /// Resets parameter sets (optionally) and requires a clean IDR/IRAP keyframe before emitting further samples.
@@ -72,6 +82,7 @@ public final class HardwareVideoDecoder: @unchecked Sendable {
                 state.formatDescription = nil
                 state.lastPresentationTime = .invalid
                 state.activeCrispNormalizedRect = nil
+                state.activeCrispFrameId = 0
             }
         }
     }
@@ -104,7 +115,10 @@ public final class HardwareVideoDecoder: @unchecked Sendable {
                 return nil
             }
             let normRect = header.normalizedTileRect
-            stateLock.withLock { $0.activeCrispNormalizedRect = normRect }
+            stateLock.withLock { state in
+                state.activeCrispNormalizedRect = normRect
+                state.activeCrispFrameId = header.frameId
+            }
             let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             return .crispTile(image, header: header, normalizedRect: normRect, decodeMs: ms)
 

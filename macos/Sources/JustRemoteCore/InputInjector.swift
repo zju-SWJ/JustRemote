@@ -1037,6 +1037,10 @@ public final class InputInjector: InputHandler, @unchecked Sendable {
             return
         }
         event.setIntegerValueField(.eventSourceUserData, value: PrivacyInputFilter.remoteEventMagicTag)
+        let heldMods = lock.withLock { Self.heldStandaloneModifiers(from: Set($0.pressedKeyModifiers.keys)) }
+        if !heldMods.isEmpty {
+            event.flags.insert(heldMods.cgEventFlags)
+        }
         if clickCount > 0 {
             event.setIntegerValueField(.mouseEventClickState, value: clickCount)
         }

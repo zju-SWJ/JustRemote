@@ -356,6 +356,8 @@ public enum BinaryFramePriority: Sendable {
     case audio
     /// High-clarity viewport crisp tile — latest-wins queued if connection is currently sending.
     case crisp
+    /// Incremental lossless micro-dirty patch — never overwrites a pending crisp tile/patch.
+    case crispPatch
 }
 
 /// Detailed result of enqueuing a binary frame on `WebSocketClientSession`.
@@ -385,6 +387,7 @@ public protocol ClientSession: AnyObject, Sendable {
     var connectedAt: Date { get }
     var isEncrypted: Bool { get }
     var hasPendingVideo: Bool { get }
+    var hasPendingCrisp: Bool { get }
     var isOutboundQueueSaturated: Bool { get }
     var overwrittenCrispFrames: UInt64 { get }
     var lastRTTMs: Double? { get }
@@ -394,6 +397,7 @@ public protocol ClientSession: AnyObject, Sendable {
     func sendText(_ text: String)
     @discardableResult func sendBinary(_ payload: Data, priority: BinaryFramePriority) -> Bool
     @discardableResult func sendBinaryWithOutcome(_ payload: Data, priority: BinaryFramePriority) -> BinarySendOutcome
+    @discardableResult func discardPendingCrisp() -> Bool
     func close(code: UInt16, reason: String)
     func markClosed(_ cause: StaticString)
     func sendPing()
@@ -436,6 +440,21 @@ struct SessionQueueCore<Item: Sendable>: Sendable {
         }
         pendingCrisp = item
         return BinarySendOutcome(accepted: true, queuedInPendingCrisp: true, overwrotePendingCrisp: overwrote)
+    }
+
+    mutating func enqueueCrispPatch(_ item: Item) -> BinarySendOutcome {
+        if pendingCrisp == nil {
+            pendingCrisp = item
+            return BinarySendOutcome(accepted: true, queuedInPendingCrisp: true, overwrotePendingCrisp: false)
+        }
+        return BinarySendOutcome(accepted: false)
+    }
+
+    @discardableResult
+    mutating func discardPendingCrisp() -> Bool {
+        guard pendingCrisp != nil else { return false }
+        pendingCrisp = nil
+        return true
     }
 
     mutating func enqueueAudio(_ item: Item, maxCount: Int = 3) {
@@ -560,6 +579,7 @@ public final class WebSocketClientSession: ClientSession, @unchecked Sendable {
     public var isEncrypted: Bool { stateLock.withLock { $0.e2eeSession != nil } }
     public var didCloseCleanly: Bool { stateLock.withLock { $0.core.closedCleanly } }
     public var hasPendingVideo: Bool { stateLock.withLock { $0.core.pendingVideo != nil } }
+    public var hasPendingCrisp: Bool { stateLock.withLock { $0.core.pendingCrisp != nil } }
     public var isOutboundQueueSaturated: Bool { stateLock.withLock { $0.core.pendingVideo != nil || $0.core.pendingControl.count >= 8 } }
     public var overwrittenCrispFrames: UInt64 { stateLock.withLock { $0.core.overwrittenCrispCount } }
     public var lastRTTMs: Double? { stateLock.withLock { $0.core.lastRTTMs } }
@@ -618,6 +638,8 @@ public final class WebSocketClientSession: ClientSession, @unchecked Sendable {
                 return (nil, BinarySendOutcome(accepted: true))
             case .crisp:
                 return (nil, state.core.enqueueCrisp(item))
+            case .crispPatch:
+                return (nil, state.core.enqueueCrispPatch(item))
             }
         }
 
@@ -625,6 +647,11 @@ public final class WebSocketClientSession: ClientSession, @unchecked Sendable {
             scheduleSealAndSend(item, e2ee: e2ee)
         }
         return outcome
+    }
+
+    @discardableResult
+    public func discardPendingCrisp() -> Bool {
+        stateLock.withLock { $0.core.discardPendingCrisp() }
     }
 
     public func sendPing() {

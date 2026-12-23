@@ -6043,29 +6043,224 @@ final class JustRemoteCoreTests: XCTestCase {
             "127.0.0.1"
         )
 
-        // 6) FrameCodec over-budget direct QOI falls cleanly to JPEG without failing
+        // 6) FrameCodec over-budget direct QOI keeps lossless when JPEG doesn't save >= 25%,
+        // and falls back cleanly to JPEG for high-entropy photographic content where JPEG saves heavily.
         let mockCap = MockCaptureProvider()
         _ = try await mockCap.start(target: nil)
         let sampleFrame = try XCTUnwrap(mockCap.latestFrame())
         let codec = ImageIOFrameEncoder()
-        let overBudgetCrisp = try XCTUnwrap(codec.encodeViewportCrisp(
+        let flatCrisp = try XCTUnwrap(codec.encodeViewportCrisp(
             frame: sampleFrame,
             frameId: 11,
             viewport: .full,
             maxLongEdge: 3840,
-            pngByteBudget: 128, // Force QOI over-budget -> JPEG fallback path
+            pngByteBudget: 128,
+            jpegFallbackQuality: 0.85,
+            forced: true,
+            preferQOILZFSE: true
+        ))
+        let unpackedFlat = try FrameCodec.unpack(flatCrisp)
+        XCTAssertEqual(unpackedFlat.header.encoding, .qoiLzfse, "Flat UI frame where lossless already beats/matches JPEG must stay lossless")
+
+        // High-entropy noise buffer: lossless QOI+LZFSE is huge, while JPEG is far smaller (< 75% of lossless).
+        let noiseW = 480, noiseH = 320
+        var noisePB: CVPixelBuffer?
+        let pbStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            noiseW,
+            noiseH,
+            kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary,
+            &noisePB
+        )
+        XCTAssertEqual(pbStatus, kCVReturnSuccess)
+        let unwrappedNoisePB = try XCTUnwrap(noisePB)
+        CVPixelBufferLockBaseAddress(unwrappedNoisePB, [])
+        if let base = CVPixelBufferGetBaseAddress(unwrappedNoisePB) {
+            let bpr = CVPixelBufferGetBytesPerRow(unwrappedNoisePB)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+            for y in 0..<noiseH {
+                let row = ptr + y * bpr
+                for x in 0..<noiseW {
+                    rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                    row[x * 4 + 0] = UInt8(truncatingIfNeeded: rng >> 24)
+                    row[x * 4 + 1] = UInt8(truncatingIfNeeded: rng >> 32)
+                    row[x * 4 + 2] = UInt8(truncatingIfNeeded: rng >> 40)
+                    row[x * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(unwrappedNoisePB, [])
+        let noiseFrame = CapturedFrame(
+            image: nil,
+            pixelBuffer: unwrappedNoisePB,
+            nativeWidth: noiseW,
+            nativeHeight: noiseH,
+            target: ActiveTarget(type: .display, id: 1),
+            logicalBounds: CGRect(x: 0, y: 0, width: noiseW, height: noiseH),
+            dirtyRects: [],
+            timestampMs: 1234
+        )
+        let overBudgetCrisp = try XCTUnwrap(codec.encodeViewportCrisp(
+            frame: noiseFrame,
+            frameId: 12,
+            viewport: .full,
+            maxLongEdge: 3840,
+            pngByteBudget: 128,
             jpegFallbackQuality: 0.85,
             forced: true,
             preferQOILZFSE: true
         ))
         let unpackedCrisp = try FrameCodec.unpack(overBudgetCrisp)
         XCTAssertEqual(unpackedCrisp.header.encoding, .jpeg)
+        XCTAssertFalse(unpackedCrisp.header.flags.contains(.retinaNativeCrop), "Downscaled JPEG fallback must not claim retinaNativeCrop")
 
         // 7) RemoteEngine.formatStatusSummary consistency
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: true, clientCount: 0, isChinese: true), "已暂停")
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: false, clientCount: 0, isChinese: false), "Stopped")
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: true, isPaused: false, clientCount: 0, isChinese: false), "Ready")
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: true, isPaused: false, clientCount: 1, isChinese: true), "已连接 1 台")
+    }
+
+    func testCrispPatchBackpressureAdaptiveOWDJitterCodecHysteresisAndDiagnosticPersistence() throws {
+        // 1) Queue isolation: `.crispPatch` must NEVER overwrite a parked `.crisp` tile, and
+        // `reserveDynamicFrameWithSkipped` must pace micro-dirty patches when `hasPendingCrisp` is true
+        // while keeping full-frame video unblocked.
+        let (conn, session, tracker) = Self.makeDummyTracker(remoteIP: "100.64.0.9", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { conn.cancel() }
+        tracker.recordPingRTT(ms: 90.0)
+
+        let first = session.sendBinaryWithOutcome(Data([1, 2, 3]), priority: .crisp)
+        XCTAssertTrue(first.accepted)
+        XCTAssertFalse(session.hasPendingCrisp)
+
+        let parkedTile = session.sendBinaryWithOutcome(Data([4, 5, 6]), priority: .crisp)
+        XCTAssertTrue(parkedTile.accepted)
+        XCTAssertTrue(parkedTile.queuedInPendingCrisp)
+        XCTAssertTrue(session.hasPendingCrisp)
+
+        let rejectedPatch = session.sendBinaryWithOutcome(Data([7, 8, 9]), priority: .crispPatch)
+        XCTAssertFalse(rejectedPatch.accepted, "Micro-dirty patch must never overwrite an unsent crisp tile in pendingCrisp")
+        XCTAssertEqual(session.overwrittenCrispFrames, 0)
+
+        let smallDirty = [CGRect(x: 40, y: 40, width: 60, height: 30)]
+        XCTAssertNil(
+            tracker.reserveDynamicFrameWithSkipped(
+                dirtyRects: smallDirty,
+                microDirtyDisplaySize: CGSize(width: 2284, height: 1574)
+            ),
+            "Micro-dirty patch must pace before encoding while hasPendingCrisp is true"
+        )
+        let videoReservation = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])
+        XCTAssertNotNil(videoReservation, "Full-frame video must NOT be blocked by hasPendingCrisp")
+        XCTAssertTrue(session.discardPendingCrisp(), "Sending newer video must discard obsolete pendingCrisp")
+        XCTAssertFalse(session.hasPendingCrisp)
+
+        // Evicted pending crisp tile must be purged from inFlightCrisp and deferred skipped rects must survive recordCrispSent.
+        let tok = tracker.bumpCrispToken()
+        let evictedTileId: UInt32 = 555
+        tracker.registerCrispInFlight(frameId: evictedTileId, bytes: 200_000)
+        _ = tracker.recordCrispSent(frameId: evictedTileId, bytes: 200_000, crispMs: 10.0, token: tok, queuedInPendingCrisp: true)
+        let deferredRect = CGRect(x: 10, y: 20, width: 50, height: 40)
+        let tok2 = tracker.bumpCrispToken()
+        _ = tracker.deferMicroDirtyPatch(frameId: 556, dirtyRects: [deferredRect])
+        let catchUp = tracker.recordCrispSent(frameId: 557, bytes: 200_000, crispMs: 10.0, token: tok2, queuedInPendingCrisp: true, overwrotePendingCrisp: true)
+        XCTAssertEqual(catchUp, deferredRect, "Deferred micro-dirty rect must be returned as catchUpRect instead of wiped by recordCrispSent")
+
+        // 2) Adaptive OWD jitter + crisp-overlap exclusion + post-backoff crispAck damping
+        let (jConn, _, jTracker) = Self.makeDummyTracker(remoteIP: "100.64.0.9", transportHint: "tailscale", tailscaleRelay: "derp")
+        defer { jConn.cancel() }
+        let t0 = Date(timeIntervalSince1970: 5_000)
+        // Video frame overlapping an in-flight crisp tile (500ms OWD) must NOT trigger owdBackoff.
+        jTracker.registerCrispInFlight(frameId: 900, bytes: 277_000, now: t0)
+        let overlap1 = try XCTUnwrap(jTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 1_000_000))
+        jTracker.markDynamicDispatchTime(frameId: overlap1.frameId, videoBytes: 120_000, now: t0, sentTimeUs: 1_000_000)
+        jTracker.handleAck(frameId: overlap1.frameId, recvTimeUs: 1_500_000, now: t0.addingTimeInterval(0.6))
+        jTracker.handleAck(frameId: 900, recvTimeUs: 1_520_000, now: t0.addingTimeInterval(0.62))
+        let bpsBeforeOverlap = jTracker.currentBitrateBps
+        _ = jTracker.sampleStats(now: t0.addingTimeInterval(1.0))
+        XCTAssertEqual(jTracker.currentBitrateBps, bpsBeforeOverlap, "Crisp-overlapped video frame must not trigger false owdBackoff")
+
+        // Isolated 45ms spike that drains on the very next clean video frame must NOT fire owdBackoff.
+        let baseT = t0.addingTimeInterval(2.0)
+        let fBase = try XCTUnwrap(jTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: baseT, sentTimeUs: 3_000_000))
+        jTracker.markDynamicDispatchTime(frameId: fBase.frameId, videoBytes: 120_000, now: baseT, sentTimeUs: 3_000_000)
+        jTracker.handleAck(frameId: fBase.frameId, recvTimeUs: 3_050_000, now: baseT.addingTimeInterval(0.09))
+
+        let fSpike = try XCTUnwrap(jTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: baseT.addingTimeInterval(0.1), sentTimeUs: 3_100_000))
+        jTracker.markDynamicDispatchTime(frameId: fSpike.frameId, videoBytes: 120_000, now: baseT.addingTimeInterval(0.1), sentTimeUs: 3_100_000)
+        jTracker.handleAck(frameId: fSpike.frameId, recvTimeUs: 3_195_000, now: baseT.addingTimeInterval(0.22))
+
+        let fDrain = try XCTUnwrap(jTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: baseT.addingTimeInterval(0.25), sentTimeUs: 3_250_000))
+        jTracker.markDynamicDispatchTime(frameId: fDrain.frameId, videoBytes: 120_000, now: baseT.addingTimeInterval(0.25), sentTimeUs: 3_250_000)
+        jTracker.handleAck(frameId: fDrain.frameId, recvTimeUs: 3_305_000, now: baseT.addingTimeInterval(0.34))
+        _ = jTracker.sampleStats(now: baseT.addingTimeInterval(0.8))
+        XCTAssertGreaterThanOrEqual(jTracker.currentBitrateBps, bpsBeforeOverlap, "Drained single-frame spike must not trigger owdBackoff")
+
+        // RFC 3550 jitter scaling raises OWD thresholds naturally without magic transport tables.
+        let jitteredThresholds = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 95.0, owdJitterMs: 22.0)
+        XCTAssertEqual(jitteredThresholds.consecutive, 77.0, accuracy: 0.01)
+        XCTAssertEqual(jitteredThresholds.singleFrame, 110.0, accuracy: 0.01)
+
+        // Post-backoff crispAck damping: no jump during 2s cooldown, then capped at +20% AIMD step.
+        var link = AdaptiveLinkController(hint: .tailscaleDERP)
+        link.recordImmediateDrop() // 6M -> 4.5M
+        let backedOff = link.bitrateBps
+        link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
+        XCTAssertEqual(link.bitrateBps, backedOff, "crispAck during 2s post-backoff cooldown must not spike bitrate")
+        // End the backoff interval, then let 2.5s of clean time elapse.
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 90.0, elapsedSeconds: 0.5, deliveredVideoBps: 0)
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 90.0, elapsedSeconds: 2.5, deliveredVideoBps: 0)
+        link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
+        XCTAssertEqual(link.bitrateBps, backedOff + max(1, backedOff / 5), "Post-backoff crispAck must cap ramp-up to +20% AIMD step")
+
+        // 3) Codec switching hysteresis: down < 2.5M, hold .hevc until >= 4.0M
+        let hevc444Caps = ClientHelloCapabilities(webcodecs: true, hevc: true, hevc444: true, h264Profiles: [], decoupledCursor: true, dirtyRects: true)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: hevc444Caps, bitrateBps: 2_400_000, forceStandardHEVCFallback: false, currentCodec: .hevc444), .hevc)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: hevc444Caps, bitrateBps: 3_200_000, forceStandardHEVCFallback: false, currentCodec: .hevc), .hevc)
+        XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: hevc444Caps, bitrateBps: 4_000_000, forceStandardHEVCFallback: false, currentCodec: .hevc), .hevc444)
+
+        // 4) DiagnosticLog milestone preservation + consecutive coalescing + DiagnosticRecordStore persistence
+        let diag = DiagnosticLog(maxEntries: 5, maxMilestones: 8)
+        diag.recordMilestone("net", "connect proto=quic")
+        for _ in 0..<15 {
+            diag.record("crisp", "overwrotePendingCrisp recoveryMs=147")
+        }
+        for i in 0..<10 {
+            diag.record("link", "owdBackoff #\(i)")
+        }
+        let snap = diag.formattedSnapshot(summary: "macOS Host v1.0.0")
+        XCTAssertTrue(snap.contains("[net] connect proto=quic"), "Pinned milestones must never be evicted by high-frequency spam")
+        XCTAssertTrue(snap.contains("earlier detail events omitted"), "Snapshot must report omitted rolling detail count")
+
+        let coalesceLog = DiagnosticLog(maxEntries: 10)
+        for _ in 0..<6 {
+            coalesceLog.record("crisp", "overwrotePendingCrisp recoveryMs=147")
+        }
+        XCTAssertEqual(coalesceLog.formattedEntries().count, 1)
+        XCTAssertTrue(coalesceLog.formattedEntries()[0].contains("(×6)"))
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("jr-diag-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DiagnosticRecordStore(directoryURL: tempDir, maxRecords: 3)
+        let saved1 = store.save(sessionID: "2026-12-23_110001_0001", content: "=== JustRemote Diagnostics ===\nstate=connected transport=lan\n")
+        let saved2 = store.save(sessionID: "2026-12-23_110002_0002", content: "=== JustRemote Diagnostics ===\nstate=connected transport=tailscale\n")
+        let saved3 = store.save(sessionID: "2026-12-23_110003_0003", content: "=== JustRemote Diagnostics ===\nstate=connected wire=quic\n")
+        let saved4 = store.save(sessionID: "2026-12-23_110004_0004", content: "=== JustRemote Diagnostics ===\nstate=not_connected\n")
+        XCTAssertNotNil(saved1)
+        XCTAssertNotNil(saved2)
+        XCTAssertNotNil(saved3)
+        XCTAssertNotNil(saved4)
+        let listed = store.listRecords()
+        XCTAssertEqual(listed.count, 3, "Store must prune oldest records beyond maxRecords")
+        XCTAssertEqual(listed.map(\.id), ["2026-12-23_110004_0004", "2026-12-23_110003_0003", "2026-12-23_110002_0002"])
+        XCTAssertEqual(listed[1].subtitle, "state=connected wire=quic")
+        XCTAssertTrue(store.readContent(for: listed[0])?.hasPrefix("=== JustRemote Diagnostics ===") == true)
+        store.delete(id: "2026-12-23_110003_0003")
+        XCTAssertEqual(store.listRecords().count, 2)
+        store.deleteAll()
+        XCTAssertTrue(store.listRecords().isEmpty)
     }
 
     // MARK: - Shared Test Helpers

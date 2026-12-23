@@ -3948,14 +3948,164 @@ final class JustRemoteiOSTests: XCTestCase {
     // MARK: - Helpers
 
     @MainActor
+    func testDiagnosticsPlainTextExportPersistenceAndPreDecodeCrispGating() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jr-ios-diag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let diagStore = DiagnosticRecordStore(directoryURL: tempDir, maxRecords: 2)
+        let (_, client, _, _) = try makeIsolatedClient(prefix: "diagpersist", diagnosticStore: diagStore)
+
+        client.diagnosticLog.recordMilestone("probe", "winner=tailscale probed=true")
+        for _ in 0..<4 {
+            client.diagnosticLog.record("crisp", "tileDrop id=10 base=20 hasTile=false")
+        }
+
+        let exported = await client.exportDiagnosticReportFile(timeoutNanoseconds: 50_000_000)
+        let fileURL = try XCTUnwrap(exported.fileURL)
+        XCTAssertEqual(fileURL.pathExtension, "txt")
+        let rawBytes = try Data(contentsOf: fileURL)
+        XCTAssertFalse(rawBytes.starts(with: Data("bplist00".utf8)), "Exported diagnostics must be plain UTF-8 text, never NSKeyedArchiver bplist")
+        let diskText = try XCTUnwrap(String(data: rawBytes, encoding: .utf8))
+        XCTAssertTrue(diskText.contains("=== JustRemote Diagnostics ==="))
+        XCTAssertTrue(diskText.contains("[probe] winner=tailscale probed=true"))
+        XCTAssertTrue(diskText.contains("(×4)"))
+
+        // Activity item source returns fileURL for AirDrop/Files and plain String for Copy.
+        let source = PlainTextFileActivityItemSource(fileURL: fileURL, text: exported.report)
+        let dummyVC = UIActivityViewController(activityItems: [source], applicationActivities: nil)
+        XCTAssertEqual(source.activityViewController(dummyVC, itemForActivityType: .airDrop) as? URL, fileURL)
+        XCTAssertEqual(source.activityViewController(dummyVC, itemForActivityType: .copyToPasteboard) as? String, exported.report)
+        XCTAssertEqual(source.activityViewController(dummyVC, subjectForActivityType: nil), fileURL.lastPathComponent)
+
+        // Disconnect persists latest state into the same session record without duplicating files.
+        client.disconnect()
+        let records = diagStore.listRecords()
+        XCTAssertEqual(records.count, 1)
+        XCTAssertTrue(diagStore.readContent(for: records[0])?.contains("disconnect userRequested") == true)
+
+        // HardwareVideoDecoder crisp backing flag tracks active tile cleanly and ignores stale invalidations.
+        let decoder = HardwareVideoDecoder()
+        XCTAssertFalse(decoder.hasActiveCrispBacking)
+        let png = try makeSolidPNG(width: 16, height: 16)
+        let header = BinaryFrameHeader(
+            frameType: .crispTile,
+            encoding: .png,
+            flags: 0x01,
+            frameId: 10,
+            displayW: 16,
+            displayH: 16,
+            tileX: 0,
+            tileY: 0,
+            tileW: 16,
+            tileH: 16,
+            timestampMs: 100
+        )
+        let decoded = decoder.decode(frame: ParsedBinaryFrame(header: header, payload: png))
+        XCTAssertNotNil(decoded)
+        XCTAssertTrue(decoder.hasActiveCrispBacking)
+        decoder.invalidateCrispBacking(upToFrameId: 9)
+        XCTAssertTrue(decoder.hasActiveCrispBacking, "Stale tileDrop/video invalidation must not wipe a newer decoded crisp tile")
+        decoder.invalidateCrispBacking(upToFrameId: 10)
+        XCTAssertFalse(decoder.hasActiveCrispBacking)
+    }
+
+    func testHardwareBluetoothMouseDragArbitrationBetweenGCMouseHoverAndIndirectPointer() {
+        // 1) iPhone AssistiveTouch: hover is active, but NO real indirectPointer touches arrived ->
+        // GCMouse button down and drag movement MUST NOT yield (so click-and-drag works!).
+        XCTAssertFalse(
+            RemoteCanvasViewController.shouldYieldHardwareMouseButtonDown(
+                button: .left,
+                isPointerLocked: false,
+                isIndirectPointerTouchActiveOrRecent: false
+            ),
+            "UIHoverGestureRecognizer alone must never suppress GCMouse buttons on iPhone AssistiveTouch"
+        )
+        XCTAssertTrue(
+            RemoteCanvasViewController.shouldYieldHardwareMouseMove(
+                isPointerLocked: false,
+                hasPressedHardwareButtons: false,
+                hasActiveIndirectPointerTouch: false,
+                isIndirectHoverRecent: true,
+                isIndirectPointerTouchRecent: false
+            ),
+            "Idle hover aligns cursor to visible iOS pointer dot"
+        )
+        XCTAssertFalse(
+            RemoteCanvasViewController.shouldYieldHardwareMouseMove(
+                isPointerLocked: false,
+                hasPressedHardwareButtons: true,
+                hasActiveIndirectPointerTouch: false,
+                isIndirectHoverRecent: true,
+                isIndirectPointerTouchRecent: false
+            ),
+            "Once GCMouse button is pressed, GCMouse owns drag movement even if hover was recent"
+        )
+
+        // 2) Unlocked iPadOS with active indirectPointer touch: GCMouse yields both button & move.
+        XCTAssertTrue(
+            RemoteCanvasViewController.shouldYieldHardwareMouseButtonDown(
+                button: .left,
+                isPointerLocked: false,
+                isIndirectPointerTouchActiveOrRecent: true
+            )
+        )
+        XCTAssertFalse(
+            RemoteCanvasViewController.shouldYieldHardwareMouseButtonDown(
+                button: .middle,
+                isPointerLocked: false,
+                isIndirectPointerTouchActiveOrRecent: true
+            ),
+            "Middle mouse button always goes through GCMouse"
+        )
+        XCTAssertTrue(
+            RemoteCanvasViewController.shouldYieldHardwareMouseMove(
+                isPointerLocked: false,
+                hasPressedHardwareButtons: true,
+                hasActiveIndirectPointerTouch: true,
+                isIndirectHoverRecent: false,
+                isIndirectPointerTouchRecent: true
+            )
+        )
+
+        // 3) Locked iPadOS pointer lock: GCMouse always owns both move and buttons.
+        XCTAssertFalse(
+            RemoteCanvasViewController.shouldYieldHardwareMouseButtonDown(
+                button: .left,
+                isPointerLocked: true,
+                isIndirectPointerTouchActiveOrRecent: true
+            )
+        )
+        XCTAssertFalse(
+            RemoteCanvasViewController.shouldYieldHardwareMouseMove(
+                isPointerLocked: true,
+                hasPressedHardwareButtons: false,
+                hasActiveIndirectPointerTouch: true,
+                isIndirectHoverRecent: true,
+                isIndirectPointerTouchRecent: true
+            )
+        )
+
+        // 4) Hardware Bluetooth keyboard standalone modifiers map cleanly for Cmd+Click / Shift+Drag
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardLeftGUI), "MetaLeft")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightGUI), "MetaRight")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardLeftControl), "ControlLeft")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightControl), "ControlRight")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardLeftAlt), "AltLeft")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightAlt), "AltRight")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardLeftShift), "ShiftLeft")
+        XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightShift), "ShiftRight")
+    }
+
+    @MainActor
     private func makeIsolatedClient(
-        prefix: String = "t"
+        prefix: String = "t",
+        diagnosticStore: DiagnosticRecordStore? = nil
     ) throws -> (store: HostStore, client: RemoteClient, defaults: UserDefaults, suiteName: String) {
         let suiteName = "com.sunwujie.justremote.tests.\(prefix).\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         let store = HostStore(userDefaults: defaults, keychain: KeychainStore(service: suiteName), storageKeyPrefix: prefix)
-        return (store, RemoteClient(hostStore: store, processArguments: []), defaults, suiteName)
+        return (store, RemoteClient(hostStore: store, processArguments: [], diagnosticStore: diagnosticStore), defaults, suiteName)
     }
 
     private func compressLZFSEWithLengthPrefix(_ raw: Data) throws -> Data {

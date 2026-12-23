@@ -16,7 +16,7 @@ SKIP_SWIFT=0
 ICONS_ONLY=0
 SYNC_IOS_ICON="${SYNC_IOS_ICON:-0}"
 APP_VERSION="${APP_VERSION:-1.0.0}"
-APP_BUILD="${APP_BUILD:-12}"
+APP_BUILD="${APP_BUILD:-13}"
 APP_BUNDLE_ID="${APP_BUNDLE_ID:-com.sunwujie.JustRemote}"
 
 while [[ $# -gt 0 ]]; do
@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       echo "Usage: $0 [--debug] [--skip-swift] [--icons-only] [--sync-ios-icon]"
-      echo "Env: APP_VERSION (1.0.0), APP_BUILD (12), APP_BUNDLE_ID (com.sunwujie.JustRemote), SYNC_IOS_ICON (0|1)"
+      echo "Env: APP_VERSION (1.0.0), APP_BUILD (13), APP_BUNDLE_ID (com.sunwujie.JustRemote), SYNC_IOS_ICON (0|1)"
       exit 0
       ;;
     *)

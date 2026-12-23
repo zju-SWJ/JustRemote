@@ -210,6 +210,7 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
 
     public var isEncrypted: Bool { true }
     public var hasPendingVideo: Bool { stateLock.withLock { $0.core.pendingVideo != nil } }
+    public var hasPendingCrisp: Bool { stateLock.withLock { $0.core.pendingCrisp != nil } }
     public var isOutboundQueueSaturated: Bool { stateLock.withLock { $0.core.pendingVideo != nil || $0.core.pendingControl.count >= 12 } }
     public var overwrittenCrispFrames: UInt64 { stateLock.withLock { $0.core.overwrittenCrispCount } }
     public var lastRTTMs: Double? { stateLock.withLock { $0.core.lastRTTMs } }
@@ -308,6 +309,13 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
                 }
                 return (nil, state.core.enqueueCrisp(payload))
 
+            case .crispPatch:
+                if let conn = state.crispConn, !state.crispSending {
+                    state.crispSending = true
+                    return ((conn, .crisp), BinarySendOutcome(accepted: true))
+                }
+                return (nil, state.core.enqueueCrispPatch(payload))
+
             case .audio:
                 if let conn = state.audioConn, !state.audioSending {
                     state.audioSending = true
@@ -321,6 +329,11 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
             performSend(on: conn, kind: .binaryJR, payload: payload, role: role)
         }
         return outcome
+    }
+
+    @discardableResult
+    public func discardPendingCrisp() -> Bool {
+        stateLock.withLock { $0.core.discardPendingCrisp() }
     }
 
     public func close(code: UInt16, reason: String) {

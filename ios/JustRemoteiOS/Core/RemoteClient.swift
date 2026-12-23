@@ -7,30 +7,9 @@ import Network
 import os
 import UIKit
 
-// MARK: - iOS Privacy-Safe DiagnosticLog Extensions (Core Ring Buffer Shared with macOS)
+// MARK: - iOS DiagnosticLog Convenience Helpers (Core Ring Buffer & Store Shared with macOS)
 
 public extension DiagnosticLog {
-    private static let sanitizeRules: [(regex: NSRegularExpression, template: String)] = [
-        (#"\?[^\s]+"#, "?<redacted>"),
-        (#"(?i)\b(token|password|passwd|secret|proof|authorization)\s*[:=]\s*[^\s,;]+"#, "$1=<redacted>"),
-        (#"(?i)\bBearer\s+\S+"#, "Bearer <redacted>")
-    ].compactMap { pattern, template in
-        (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
-    }
-
-    static func sanitize(_ raw: String, maxLength: Int = 180) -> String {
-        var text = raw
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-        for rule in sanitizeRules {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = rule.regex.stringByReplacingMatches(in: text, range: range, withTemplate: rule.template)
-        }
-        let collapsed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return collapsed.count > maxLength ? String(collapsed.prefix(maxLength)) + "…" : collapsed
-    }
-
     func snapshot() -> [String] {
         formattedEntries()
     }
@@ -340,6 +319,10 @@ public final class RemoteClient: ObservableObject {
     }
 
     public let diagnosticLog = DiagnosticLog()
+    public let diagnosticStore: DiagnosticRecordStore?
+    private var diagnosticSessionID: String = DiagnosticRecordStore.makeSessionID()
+    private var lastMacDiagnosticReport: String? = nil
+    private var hasFinalizedCurrentDiagnosticSession: Bool = false
     private let probeSession: URLSession
     private var activeTransportClient: (any RemoteTransportClient)?
     private var tasks = TaskBag<TaskKey>()
@@ -417,8 +400,13 @@ public final class RemoteClient: ObservableObject {
     private var adaptationStartFrameId: UInt32 = 0
     private var lastSentViewport: ViewportRect = .full
 
-    public init(hostStore: HostStore = HostStore(), processArguments: [String] = ProcessInfo.processInfo.arguments) {
+    public init(
+        hostStore: HostStore = HostStore(),
+        processArguments: [String] = ProcessInfo.processInfo.arguments,
+        diagnosticStore: DiagnosticRecordStore? = DiagnosticRecordStore.defaultStore()
+    ) {
         self.hostStore = hostStore
+        self.diagnosticStore = diagnosticStore
 
         let pConfig = URLSessionConfiguration.ephemeral
         pConfig.waitsForConnectivity = false
@@ -526,6 +514,15 @@ public final class RemoteClient: ObservableObject {
     }
 
     private func connectInternal(to host: SavedMacHost, isPendingUnpersisted: Bool) {
+        if !diagnosticLog.isEmpty || hasFinalizedCurrentDiagnosticSession {
+            if !hasFinalizedCurrentDiagnosticSession && !diagnosticLog.isEmpty {
+                persistCurrentDiagnostics()
+            }
+            diagnosticSessionID = DiagnosticRecordStore.makeSessionID()
+            diagnosticLog.clear()
+            lastMacDiagnosticReport = nil
+            hasFinalizedCurrentDiagnosticSession = false
+        }
         isManualDisconnect = false
         shouldMaintainConnection = true
         reconnectAttempt = 0
@@ -592,7 +589,9 @@ public final class RemoteClient: ObservableObject {
     }
 
     public func disconnect() {
-        diagnosticLog.record("session", "disconnect userRequested")
+        diagnosticLog.recordMilestone("session", "disconnect userRequested")
+        persistCurrentDiagnostics()
+        hasFinalizedCurrentDiagnosticSession = true
         isManualDisconnect = true
         shouldMaintainConnection = false
         reconnectAttempt = 0
@@ -635,6 +634,9 @@ public final class RemoteClient: ObservableObject {
                 startConnectionAttempt(for: host, isReconnect: true)
             }
         } else if !isActive {
+            if !diagnosticLog.isEmpty && (connectionState.isActiveOrConnecting || shouldMaintainConnection) {
+                persistCurrentDiagnostics()
+            }
             // Keep AVAudioSession + audioPlayer alive while connected so iOS automatic PiP
             // starts smoothly when switching to WeChat / Home Screen and streams live in background.
             if !isPiPActive {
@@ -666,7 +668,7 @@ public final class RemoteClient: ObservableObject {
 
     /// Keep the last crisp tile during recovery. A hardware HEVC failure triggers H.264 fallback.
     public func reportVideoRendererFailure(encoding: BinaryFrameEncoding? = nil) {
-        diagnosticLog.record("video", "rendererFailure enc=\(encoding?.rawValue ?? 0)")
+        diagnosticLog.recordMilestone("video", "rendererFailure enc=\(encoding?.rawValue ?? 0)")
         hasConfirmedVideoFrame = false
 
         if encoding == .hevcAnnexB && allowHEVCForSession {
@@ -692,7 +694,7 @@ public final class RemoteClient: ObservableObject {
         if let tile = latestCrispTile, frameId > tile.frameId {
             latestCrispTile = nil
             hotPathLock.withLockUnchecked { $0.hasActiveCrispTile = false }
-            videoDecoder.invalidateCrispBacking()
+            videoDecoder.invalidateCrispBacking(upToFrameId: frameId)
             onFrameImageUpdate?()
         }
         checkDisplayAdaptationComplete(frameId: frameId)
@@ -1050,7 +1052,7 @@ public final class RemoteClient: ObservableObject {
     /// falling back gracefully to `focusWindow` / `selectTarget` on older hosts.
     public func setViewDisplayMode(_ mode: ViewDisplayMode, width: Int, height: Int) {
         guard connectionState.isConnected, !isObserveOnly else { return }
-        diagnosticLog.record("view", "mode=\(mode.rawValue) target=\(width)x\(height)")
+        diagnosticLog.recordMilestone("view", "mode=\(mode.rawValue) target=\(width)x\(height)")
         let features = hello?.capabilities?.features ?? []
         if features.contains("windowFocusMode") {
             resetVideoPipelineForTargetSwitch()
@@ -1526,7 +1528,7 @@ public final class RemoteClient: ObservableObject {
             let chosenPing = pingCache.withLock { $0[chosen.baseURL] }
             let hasQUIC = (chosenPing?.quicPort ?? 0) > 0
                 && (chosenPing?.quicCertSHA256.map { QUICWire.isValidCertSHA256Hex($0) } ?? false)
-            self.diagnosticLog.record(
+            self.diagnosticLog.recordMilestone(
                 "probe",
                 "winner=\(chosen.transport.rawValue) probed=\(selected != nil) candidates=\(candidates.count) elapsedMs=\(probeMs) cellular=\(isPureCellular) quicAdvertised=\(hasQUIC)"
             )
@@ -1774,7 +1776,7 @@ public final class RemoteClient: ObservableObject {
             }
         }
         if active.wireProtocol == "quic" {
-            diagnosticLog.record("quic", "connected")
+            diagnosticLog.recordMilestone("quic", "connected")
             armConnectHelloTimeout(nonce: nonce)
         }
         sendClientHelloAndViewport()
@@ -1800,7 +1802,7 @@ public final class RemoteClient: ObservableObject {
         switch cause {
         case .serverClosed(let code, let reason):
             let failure = Self.quicCloseFailure(code: code, reason: reason)
-            diagnosticLog.record(category, "serverClosed code=\(code) retry=\(failure.retry)")
+            diagnosticLog.recordMilestone(category, "serverClosed code=\(code) retry=\(failure.retry)")
             if !failure.retry {
                 shouldMaintainConnection = false
                 if active.wireProtocol == "quic" {
@@ -1811,10 +1813,12 @@ public final class RemoteClient: ObservableObject {
 
         case .authRejected(let code, let rawMsg) where code == "unauthorized" || code == "rate_limited":
             let errMsg = L10n.serverError(ServerErrorMessage(type: "error", code: code, message: rawMsg))
-            diagnosticLog.record(category, "authRejected code=\(code)")
+            diagnosticLog.recordMilestone(category, "authRejected code=\(code)")
             shouldMaintainConnection = false
             showToast(.error, errMsg)
             connectionState = .failed(errMsg)
+            persistCurrentDiagnostics()
+            hasFinalizedCurrentDiagnosticSession = true
             tearDownSocket(clearState: false)
 
         case .fatalHandshake(let message):
@@ -1826,10 +1830,10 @@ public final class RemoteClient: ObservableObject {
 
         case .transport, .authRejected:
             if !isEncrypted, let fallback = fallbackToWS {
-                diagnosticLog.record("quic", "fallback-ws reason=\(cause.logReason)")
+                diagnosticLog.recordMilestone("quic", "fallback-ws reason=\(cause.logReason)")
                 openWebSocket(candidate: fallback.candidate, token: fallback.token, nonce: nonce)
             } else {
-                diagnosticLog.record(category, "closed reason=\(cause.logReason)")
+                diagnosticLog.recordMilestone(category, "closed reason=\(cause.logReason)")
                 handleConnectionFailure(reason: L10n.tr("连接已中断", "Connection interrupted"), nonce: nonce)
             }
         }
@@ -1846,7 +1850,7 @@ public final class RemoteClient: ObservableObject {
         attemptedQUICForCurrentConnect = true
         activeCandidate = candidate
         prepareTransportSessionState(token: token)
-        diagnosticLog.record("quic", "connecting port=\(quicPort) transport=\(candidate.transport.rawValue)")
+        diagnosticLog.recordMilestone("quic", "connecting port=\(quicPort) transport=\(candidate.transport.rawValue)")
         resetHotPathTransport(nonce: nonce)
 
         let client = QUICTransportClient(
@@ -1890,7 +1894,7 @@ public final class RemoteClient: ObservableObject {
             }
             self.activeTransportClient = nil
             client.cancel()
-            self.diagnosticLog.record("quic", "fallback-ws reason=timeout_\(timeoutMs)ms")
+            self.diagnosticLog.recordMilestone("quic", "fallback-ws reason=timeout_\(timeoutMs)ms")
             self.openWebSocket(candidate: candidate, token: token, nonce: nonce)
         }
 
@@ -1976,7 +1980,7 @@ public final class RemoteClient: ObservableObject {
         let hwCaps = allowHEVCForSession
             ? HardwareVideoDecoder.hardwareDecodeCapabilities()
             : HEVCHardwareDecodeCapabilities(supports444: false, supports42210: false)
-        diagnosticLog.record(
+        diagnosticLog.recordMilestone(
             "caps",
             "wire=\(activeWireProtocol ?? "ws") hevc=\(allowHEVCForSession) hevc444=\(hwCaps.supports444) hevc42210=\(hwCaps.supports42210) crispQoiLzfse=true"
         )
@@ -2040,7 +2044,7 @@ public final class RemoteClient: ObservableObject {
                 activeWireProtocol = wp
             }
             connectionState = .connected
-            diagnosticLog.record(
+            diagnosticLog.recordMilestone(
                 "hello",
                 "transport=\(payload.transport) wire=\(payload.wireProtocol ?? activeWireProtocol ?? "ws") proto=\(payload.protocolVersion) displays=\(payload.displays.count) windows=\(payload.windows.count) features=\(payload.capabilities?.features.count ?? 0)"
             )
@@ -2280,6 +2284,61 @@ public final class RemoteClient: ObservableObject {
             }
 
             let header = parsed.header
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+            // Pre-decode rejection for stale crisp tiles and orphan micro-dirty patches so we never
+            // burn 20-40ms decoding frames guaranteed to be dropped on MainActor or pollute crisp backing.
+            if header.frameType == .crispTile {
+                let (latestVideo, currentRtt) = self.hotPathLock.withLockUnchecked {
+                    ($0.lastVideoFrameId, $0.latestRTTMs)
+                }
+                if !Self.shouldAcceptCrispTile(
+                    tileFrameId: header.frameId,
+                    isForced: header.isForcedCrisp,
+                    lastBaseFrameId: latestVideo,
+                    lastVideoFrameId: latestVideo,
+                    hasActiveCrispTile: false,
+                    rttMs: currentRtt
+                ) {
+                    self.sendControlDirect(
+                        ClientMessageEncoder.AckMessage(
+                            frameId: header.frameId,
+                            frameType: header.frameType.rawValue,
+                            receivedAt: nowMs,
+                            decodeMs: nil,
+                            recvTimeUs: recvTimeUs
+                        ),
+                        nonce: nonce
+                    )
+                    self.diagnosticLog.record(
+                        "crisp",
+                        "tileDrop id=\(header.frameId) base=\(latestVideo) hasTile=false preDecode=true"
+                    )
+                    return
+                }
+            } else if header.frameType == .dirtyRectPatch {
+                let (latestVideo, hasCrisp) = self.hotPathLock.withLockUnchecked {
+                    ($0.lastVideoFrameId, $0.hasActiveCrispTile)
+                }
+                if header.frameId < latestVideo || !decoder.hasActiveCrispBacking {
+                    self.sendControlDirect(
+                        ClientMessageEncoder.AckMessage(
+                            frameId: header.frameId,
+                            frameType: header.frameType.rawValue,
+                            receivedAt: nowMs,
+                            decodeMs: nil,
+                            recvTimeUs: recvTimeUs
+                        ),
+                        nonce: nonce
+                    )
+                    self.diagnosticLog.record(
+                        "crisp",
+                        "patchDrop id=\(header.frameId) base=\(latestVideo) hasTile=\(hasCrisp) preDecode=true"
+                    )
+                    return
+                }
+            }
+
             let event = decoder.decode(frame: parsed)
 
             if case .awaitingKeyframe = event {
@@ -2293,8 +2352,6 @@ public final class RemoteClient: ObservableObject {
                 }
                 return
             }
-
-            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
             // Zero-Main-Thread fast path for hardware HEVC/H.264 video frames!
             if case .videoSample(let sampleBuffer, let h, let decodeMs) = event {
@@ -2355,7 +2412,7 @@ public final class RemoteClient: ObservableObject {
                             guard let self, self.sessionNonce == nonce else { return }
                             if syncPlan.dimsChanged {
                                 self.videoDimensions = CGSize(width: newW, height: newH)
-                                self.diagnosticLog.record("video", "dimensions=\(newW)x\(newH)")
+                                self.diagnosticLog.recordMilestone("video", "dimensions=\(newW)x\(newH)")
                             }
                             if !self.isUsingH264Stream {
                                 self.isUsingH264Stream = true
@@ -2397,23 +2454,26 @@ public final class RemoteClient: ObservableObject {
             )
 
             guard let event else {
-                self.diagnosticLog.record("decode", "failed type=\(header.frameType.rawValue) enc=\(header.encoding.rawValue) bytes=\(parsed.payload.count)")
+                self.diagnosticLog.recordMilestone("decode", "failed type=\(header.frameType.rawValue) enc=\(header.encoding.rawValue) bytes=\(parsed.payload.count)")
                 return
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.sessionNonce == nonce else { return }
-                let newSize = CGSize(width: Int(header.displayW), height: Int(header.displayH))
-                if newSize.width > 0, newSize.height > 0, self.videoDimensions != newSize {
-                    self.videoDimensions = newSize
-                    self.diagnosticLog.record("video", "dimensions=\(Int(newSize.width))x\(Int(newSize.height))")
-                    self.hotPathLock.withLockUnchecked { state in
-                        state.lastVideoWidth = Int(header.displayW)
-                        state.lastVideoHeight = Int(header.displayH)
+                let syncDimensions: (BinaryFrameHeader) -> Void = { h in
+                    let newSize = CGSize(width: Int(h.displayW), height: Int(h.displayH))
+                    if newSize.width > 0, newSize.height > 0, self.videoDimensions != newSize {
+                        self.videoDimensions = newSize
+                        self.diagnosticLog.recordMilestone("video", "dimensions=\(Int(newSize.width))x\(Int(newSize.height))")
+                        self.hotPathLock.withLockUnchecked { state in
+                            state.lastVideoWidth = Int(h.displayW)
+                            state.lastVideoHeight = Int(h.displayH)
+                        }
                     }
                 }
 
                 switch event {
                 case .videoSample(_, let h, let decodeMs):
+                    syncDimensions(h)
                     self.isUsingH264Stream = true
                     self.hotPathLock.withLockUnchecked { state in
                         state.isUsingH264Stream = true
@@ -2439,6 +2499,7 @@ public final class RemoteClient: ObservableObject {
                         hasActiveCrispTile: hasCrisp,
                         rttMs: self.rttMs
                     ) {
+                        syncDimensions(h)
                         let effectiveFrameId = max(h.frameId, latestVideo)
                         self.latestCrispTile = CrispTileOverlay(
                             image: img,
@@ -2450,6 +2511,9 @@ public final class RemoteClient: ObservableObject {
                         self.onFrameImageUpdate?()
                         self.checkDisplayAdaptationComplete(frameId: effectiveFrameId)
                     } else {
+                        if !hasCrisp {
+                            self.videoDecoder.invalidateCrispBacking(upToFrameId: h.frameId)
+                        }
                         self.diagnosticLog.record(
                             "crisp",
                             "tileDrop id=\(h.frameId) base=\(latestVideo) hasTile=\(hasCrisp)"
@@ -2459,6 +2523,7 @@ public final class RemoteClient: ObservableObject {
                 case .crispPatch(let img, let h, let normRect, let decodeMs):
                     let latestVideo = self.latestVideoFrameId
                     if self.latestCrispTile != nil && h.frameId >= latestVideo {
+                        syncDimensions(h)
                         self.onCrispPatch?(CrispPatch(
                             image: img,
                             normalizedRect: normRect,
@@ -2495,6 +2560,9 @@ public final class RemoteClient: ObservableObject {
 
         guard shouldMaintainConnection, let host = activeHost else {
             connectionState = .failed(reason)
+            diagnosticLog.recordMilestone("session", "failed")
+            persistCurrentDiagnostics()
+            hasFinalizedCurrentDiagnosticSession = true
             return
         }
 
@@ -2593,7 +2661,7 @@ public final class RemoteClient: ObservableObject {
                   let hostAddress = URL(string: candidate.baseURL)?.host, !hostAddress.isEmpty else {
                 return
             }
-            self.diagnosticLog.record("quic", "upgrade-from-ws port=\(quicPort) transport=\(candidate.transport.rawValue)")
+            self.diagnosticLog.recordMilestone("quic", "upgrade-from-ws port=\(quicPort) transport=\(candidate.transport.rawValue)")
             self.tearDownSocket(clearState: false)
             let upgradeNonce = self.sessionNonce
             self.openQUICWithWebSocketFallback(
@@ -2763,9 +2831,7 @@ public final class RemoteClient: ObservableObject {
         }
     }
 
-    /// Exports a privacy-safe diagnostic report combining iOS stream metrics + timeline and optional Mac host diagnostics
-    /// (with an 800ms timeout so older hosts or offline states still export cleanly).
-    public func fetchDiagnosticReport(timeoutNanoseconds: UInt64 = 800_000_000) async -> String {
+    private func buildDiagnosticReport(macReport: String?) -> String {
         let hwCaps = HardwareVideoDecoder.hardwareDecodeCapabilities()
         let device = UIDevice.current
         let screenScale = UIScreen.main.scale
@@ -2783,6 +2849,34 @@ public final class RemoteClient: ObservableObject {
         let decodeText = clientDecodeMs.map { String(format: "%.1fms", $0) } ?? "none"
         let crispText = stats?.crispMs.map { String(format: "%.1fms", $0) } ?? "none"
 
+        let timelineText = diagnosticLog.formattedSnapshot()
+        let summaryLines = [
+            "=== JustRemote Diagnostics ===",
+            "device=\(device.model) os=iOS \(device.systemVersion) scale=\(String(format: "%.1fx", screenScale))",
+            "state=\(connectionState.isConnected ? "connected" : "not_connected") transport=\(transportText) wire=\(wireText) relay=\(relayText) e2ee=\(isEncrypted)",
+            "codec=\(codecText) resolution=\(resText) fps=\(fpsText) rtt=\(rttText) bitrate=\(bitrateText)",
+            "encode=\(encodeText) decode=\(decodeText) crisp=\(crispText)",
+            "hwProbe hevc444=\(hwCaps.supports444) hevc42210=\(hwCaps.supports42210)",
+            "",
+            "--- iOS Timeline ---",
+            timelineText.isEmpty ? "(empty)" : timelineText,
+            "",
+            "--- Mac Host Diagnostics ---",
+            macReport.flatMap { $0.isEmpty ? nil : $0 } ?? "(unavailable)"
+        ]
+        return summaryLines.joined(separator: "\n")
+    }
+
+    @discardableResult
+    public func persistCurrentDiagnostics(macReport: String? = nil) -> URL? {
+        guard let diagnosticStore, !diagnosticLog.isEmpty else { return nil }
+        let report = buildDiagnosticReport(macReport: macReport ?? lastMacDiagnosticReport)
+        return diagnosticStore.save(sessionID: diagnosticSessionID, content: report)
+    }
+
+    /// Exports a privacy-safe diagnostic report combining iOS stream metrics + timeline and optional Mac host diagnostics
+    /// (with an 800ms timeout so older hosts or offline states still export cleanly) and persists it as UTF-8 `.txt`.
+    public func exportDiagnosticReportFile(timeoutNanoseconds: UInt64 = 800_000_000) async -> (report: String, fileURL: URL?) {
         let macReport: String?
         if connectionState.isConnected {
             resolvePendingDiagnostics(nil)
@@ -2798,21 +2892,18 @@ public final class RemoteClient: ObservableObject {
             macReport = nil
         }
 
-        let summaryLines = [
-            "=== JustRemote Diagnostics ===",
-            "device=\(device.model) os=iOS \(device.systemVersion) scale=\(String(format: "%.1fx", screenScale))",
-            "state=\(connectionState.isConnected ? "connected" : "not_connected") transport=\(transportText) wire=\(wireText) relay=\(relayText) e2ee=\(isEncrypted)",
-            "codec=\(codecText) resolution=\(resText) fps=\(fpsText) rtt=\(rttText) bitrate=\(bitrateText)",
-            "encode=\(encodeText) decode=\(decodeText) crisp=\(crispText)",
-            "hwProbe hevc444=\(hwCaps.supports444) hevc42210=\(hwCaps.supports42210)",
-            "",
-            "--- iOS Timeline ---",
-            diagnosticLog.formattedTimeline(),
-            "",
-            "--- Mac Host Diagnostics ---",
-            macReport.flatMap { $0.isEmpty ? nil : $0 } ?? "(unavailable)"
-        ]
-        return summaryLines.joined(separator: "\n")
+        if let macReport, !macReport.isEmpty {
+            lastMacDiagnosticReport = macReport
+        }
+        let report = buildDiagnosticReport(macReport: macReport ?? lastMacDiagnosticReport)
+        let fileURL = diagnosticStore?.save(sessionID: diagnosticSessionID, content: report)
+        return (report, fileURL)
+    }
+
+    /// Exports a privacy-safe diagnostic report combining iOS stream metrics + timeline and optional Mac host diagnostics
+    /// (with an 800ms timeout so older hosts or offline states still export cleanly).
+    public func fetchDiagnosticReport(timeoutNanoseconds: UInt64 = 800_000_000) async -> String {
+        await exportDiagnosticReportFile(timeoutNanoseconds: timeoutNanoseconds).report
     }
 
     // MARK: - Mac -> iPhone On-Demand File Fetch (AirDrop-Style via Mac `⌘C`)
