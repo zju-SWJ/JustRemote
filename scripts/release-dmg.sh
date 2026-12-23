@@ -33,7 +33,7 @@ and optionally submits to Apple notarytool + staples + validates.
 
 Environment variables:
   APP_VERSION             Override CFBundleShortVersionString (default: 1.0.0; --version also sets this)
-  APP_BUILD               Override CFBundleVersion (default: 11)
+  APP_BUILD               Override CFBundleVersion (default: 12)
   APP_BUNDLE_ID           Override CFBundleIdentifier (default: com.sunwujie.JustRemote)
   CODESIGN_IDENTITY       Override signing identity (auto-detects Developer ID Application)
   NOTARY_PROFILE          Keychain profile name for `xcrun notarytool submit`
