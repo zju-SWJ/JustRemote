@@ -6215,6 +6215,29 @@ final class JustRemoteCoreTests: XCTestCase {
         link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
         XCTAssertEqual(link.bitrateBps, backedOff + max(1, backedOff / 5), "Post-backoff crispAck must cap ramp-up to +20% AIMD step")
 
+        // Floor-locked backoff & application-limited idle video (e.g. 187 kbps hover P-frames on 5G) must not trap crispAck recovery.
+        var floorLink = AdaptiveLinkController(hint: .tailscaleDERP)
+        for _ in 0..<20 {
+            floorLink.update(droppedFrames: 1, queueSaturated: false, rttMs: 50.0, elapsedSeconds: 1.0, deliveredVideoBps: 1_000_000)
+        }
+        let compactFloor = AdaptiveLinkController.minBitrateBps(for: .compact)
+        XCTAssertEqual(floorLink.bitrateBps, compactFloor)
+        floorLink.update(droppedFrames: 0, queueSaturated: false, rttMs: 40.0, elapsedSeconds: 2.5, deliveredVideoBps: 0)
+        floorLink.recordMeasuredTransfer(bps: 12_000_000, rttMs: 60.0)
+        let steppedUp = floorLink.bitrateBps
+        XCTAssertGreaterThan(steppedUp, compactFloor, "crispAck after floor must recover above 1.0 Mbps")
+        floorLink.update(
+            droppedFrames: 0,
+            queueSaturated: false,
+            rttMs: 45.0,
+            elapsedSeconds: 1.0,
+            deliveredVideoBps: 187_000,
+            deliveryLimited: false,
+            queueDelayMs: 70.0,
+            owdConsecutiveElevated: true
+        )
+        XCTAssertEqual(floorLink.bitrateBps, steppedUp, "Application-limited 187 kbps hover video must NOT trigger owdBackoff")
+
         // 3) Codec switching hysteresis: down < 2.5M, hold .hevc until >= 4.0M
         let hevc444Caps = ClientHelloCapabilities(webcodecs: true, hevc: true, hevc444: true, h264Profiles: [], decoupledCursor: true, dirtyRects: true)
         XCTAssertEqual(RemoteEngine.resolvedVideoCodec(for: hevc444Caps, bitrateBps: 2_400_000, forceStandardHEVCFallback: false, currentCodec: .hevc444), .hevc)

@@ -4094,6 +4094,60 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightAlt), "AltRight")
         XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardLeftShift), "ShiftLeft")
         XCTAssertEqual(HardwareKeyMapper.protocolCode(for: .keyboardRightShift), "ShiftRight")
+
+        // 5) iPhone AssistiveTouch synthetic `.direct` Bluetooth mouse drag detection vs real capacitive finger
+        XCTAssertTrue(
+            RemoteCanvasViewController.isAssistiveTouchPointerPress(
+                hasConnectedHardwareMouse: true,
+                isPointerLocked: false,
+                touchType: .direct,
+                buttonMaskRawValue: 0,
+                activeTouchCount: 1,
+                touchLocation: CGPoint(x: 200, y: 300),
+                touchMajorRadius: 0,
+                lastHoverLocation: nil
+            ),
+            "Zero-radius synthetic AssistiveTouch mouse press must be treated as pointer drag"
+        )
+        XCTAssertTrue(
+            RemoteCanvasViewController.isAssistiveTouchPointerPress(
+                hasConnectedHardwareMouse: true,
+                isPointerLocked: false,
+                touchType: .direct,
+                buttonMaskRawValue: 0,
+                activeTouchCount: 1,
+                touchLocation: CGPoint(x: 204, y: 298),
+                touchMajorRadius: 12,
+                lastHoverLocation: CGPoint(x: 200, y: 300)
+            ),
+            "Direct press matching last hover pointer location with Bluetooth mouse connected must be treated as pointer drag"
+        )
+        XCTAssertFalse(
+            RemoteCanvasViewController.isAssistiveTouchPointerPress(
+                hasConnectedHardwareMouse: true,
+                isPointerLocked: false,
+                touchType: .direct,
+                buttonMaskRawValue: 0,
+                activeTouchCount: 1,
+                touchLocation: CGPoint(x: 50, y: 50),
+                touchMajorRadius: 24,
+                lastHoverLocation: CGPoint(x: 200, y: 300)
+            ),
+            "Real capacitive finger away from hover pointer must stay on trackpad gesture engine"
+        )
+        XCTAssertFalse(
+            RemoteCanvasViewController.isAssistiveTouchPointerPress(
+                hasConnectedHardwareMouse: false,
+                isPointerLocked: false,
+                touchType: .direct,
+                buttonMaskRawValue: 0,
+                activeTouchCount: 1,
+                touchLocation: CGPoint(x: 200, y: 300),
+                touchMajorRadius: 0,
+                lastHoverLocation: CGPoint(x: 200, y: 300)
+            ),
+            "Without a connected Bluetooth mouse, direct touches never bypass MacGestureEngine"
+        )
     }
 
     @MainActor

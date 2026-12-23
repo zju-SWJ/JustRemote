@@ -145,8 +145,12 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         }
         let qDelay = queueDelayMs ?? 0
         let owdThresholds = Self.owdThresholdsMs(forBaselineRTTMs: baselineRTTMs ?? rttMs, owdJitterMs: owdJitterMs)
+        // Require non-trivial video load (application-limited idle/cursor-hover frames cannot cause
+        // self-inflicted congestion, so slashing target bitrate only starves crisp budgets).
+        let owdLoadActive = deliveryLimited
+            || deliveredVideoBps >= min(bitrateBps / 2, Self.minBitrateBps(for: .compact) / 2)
         // Require either a single spike above singleFrame threshold or 2 consecutive frames above consecutive threshold.
-        let owdQueueBuildup = deliveredVideoBps > 0 && (
+        let owdQueueBuildup = owdLoadActive && (
             qDelay > owdThresholds.singleFrame
             || (owdConsecutiveElevated && qDelay > owdThresholds.consecutive)
         )
@@ -224,10 +228,15 @@ public struct AdaptiveLinkController: Sendable, Equatable {
         if healthyStreakSeconds > 0 || bitrateBps >= recoveryTargetBps {
             recoveryTargetBps = bitrateBps
         }
+        let prevBps = bitrateBps
         let floorBps = Self.minBitrateBps(for: resolutionTier)
         bitrateBps = max(floorBps, deliveredVideoBps, bitrateBps * 3 / 4)
         healthyStreakSeconds = 0
-        secondsSinceLastBackoff = 0
+        // Only re-arm the crispAck ramp-up cooldown when bitrate actually decreased;
+        // avoids deadlocking at the 1.0 Mbps floor when fast crisp ACKs prove spare capacity.
+        if bitrateBps < prevBps {
+            secondsSinceLastBackoff = 0
+        }
     }
 
     /// Incorporates real end-to-end throughput measured from large crisp-tile ACKs (`>= 64 KB`)
@@ -371,7 +380,7 @@ final class ClientStreamTracker: @unchecked Sendable {
 
         var consecutiveEncodeFailures: Int = 0
         var codecFallbackLevel: CodecFallbackLevel = .none
-        var lastSkipSnapshot: UInt64 = 0
+        var lastVideoSkipSnapshot: UInt64 = 0
         var videoStalled = false
         var stalledLastInterval = false
         var viewport: ViewportRect = .full
@@ -403,8 +412,11 @@ final class ClientStreamTracker: @unchecked Sendable {
         var pendingForcedCrisp: Bool = false
         var firstUnflushedInputAt: Date? = nil
         var patchesSinceSnapshot: CGRect = .null
-        /// Frames skipped before encoding due to the ACK window or a queued video packet.
+        /// Frames skipped before encoding due to the ACK window or a queued packet.
         var windowFullSkips: UInt64 = 0
+        /// Video-only subset of `windowFullSkips` (excludes micro-dirty patch pacing so patch skips
+        /// never mark low-rate video as `deliveryLimited` and trigger silent `deliveryDeficit` backoff).
+        var videoWindowFullSkips: UInt64 = 0
         /// Genuine outbound send rejections (distinct from high-RTT window pacing).
         var genuineSendDrops: UInt64 = 0
         var lastAdaptiveDropSnapshot: UInt64 = 0
@@ -540,7 +552,7 @@ final class ClientStreamTracker: @unchecked Sendable {
             state.burstLastAckAt = nil
             state.intervalMaxQueueDelayMs = nil
             state.lastVideoOWDOffsetUs = nil
-            state.owdJitterMs = 0
+            // Keep learned link `owdJitterMs` across display/window switches on the same transport.
             state.lastCrispTransferEndedAt = nil
             state.consecutiveElevatedOWDFrames = 0
             state.intervalOWDConsecutiveElevated = false
@@ -800,6 +812,9 @@ final class ClientStreamTracker: @unchecked Sendable {
             // and pacing micro-dirty patches avoids overwriting pending crisp tiles or spinning at 60fps.
             if queueBlocked || state.inFlightDynamic.count >= maxInFlight {
                 state.windowFullSkips += 1
+                if !wantsCrispPatch {
+                    state.videoWindowFullSkips += 1
+                }
                 state.skippedFrame.merge(dirtyRects: dirtyRects)
                 return nil
             }
@@ -1233,7 +1248,7 @@ final class ClientStreamTracker: @unchecked Sendable {
                     return min(AdaptiveLinkController.maxBitrateBps, Int(Double(state.burstVideoBytes) * 8 / span))
                 }()
                 let delivered = max(wallDelivered, burstDelivered)
-                let skips = state.windowFullSkips - state.lastSkipSnapshot
+                let skips = state.videoWindowFullSkips - state.lastVideoSkipSnapshot
                 // Patches share the window, but only outstanding video can stall video delivery.
                 let window = RemoteEngine.maxInFlightDynamic(forRTTMs: bestRTT)
                 let waitingForVideo = state.inFlightDynamic.contains { $0.videoBytes > 0 }
@@ -1269,7 +1284,7 @@ final class ClientStreamTracker: @unchecked Sendable {
                     diagnosticLog?.record("link", "tier=\(newTier.videoMaxLongEdge)p target=\(newBps / 1000)kbps")
                 }
                 state.stalledLastInterval = stalled
-                state.lastSkipSnapshot = state.windowFullSkips
+                state.lastVideoSkipSnapshot = state.videoWindowFullSkips
                 state.acknowledgedVideoFrames = 0
                 state.acknowledgedVideoBytes = 0
                 state.burstVideoBytes = 0
