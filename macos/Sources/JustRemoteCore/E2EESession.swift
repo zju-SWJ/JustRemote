@@ -289,7 +289,7 @@ public final class E2EESession: @unchecked Sendable {
 
     /// Opens and authenticates a v1.3 encrypted binary envelope, enforcing strict monotonic `seq` anti-replay.
     public func open(envelope: Data) throws -> (opcode: E2EEInnerOpcode, plaintext: Data) {
-        guard envelope.count >= 25 else {
+        guard envelope.count >= Self.minimumEnvelopeBytes else {
             throw E2EEError.envelopeTooShort
         }
 

@@ -520,26 +520,20 @@ final class JustRemoteiOSTests: XCTestCase {
         let keychain = KeychainStore(service: kcService)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        // 1. Legacy JSON with `customShortcuts` migrates into unified `customQuickItems: [QuickDockItem]`
-        let legacyPrefJSON = """
-        {
-          "customShortcuts": [
-            {"id":"11111111-1111-1111-1111-111111111111","label":"Build","symbol":"⌘B","key":"b","code":"KeyB","modifiers":["cmd"]}
-          ]
-        }
-        """
-        defaults.set(Data(legacyPrefJSON.utf8), forKey: "intent.preferences")
-
+        // 1. Custom shortcuts persist in `customQuickItems: [QuickDockItem]`
         let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "intent")
-        XCTAssertEqual(store.preferences.customQuickItems.count, 1)
-        let migrated = try XCTUnwrap(store.preferences.customQuickItems.first)
-        XCTAssertEqual(migrated.title, "⌘B")
-        if case .shortcut(let key, let code, let modifiers) = migrated.kind {
+        let customItem = QuickDockItem.customShortcut(title: "⌘B", key: "b", code: "KeyB", modifiers: ["cmd"])
+        store.addCustomQuickItem(customItem)
+        let reloadedStore = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "intent")
+        XCTAssertEqual(reloadedStore.preferences.customQuickItems.count, 1)
+        let persisted = try XCTUnwrap(reloadedStore.preferences.customQuickItems.first)
+        XCTAssertEqual(persisted.title, "⌘B")
+        if case .shortcut(let key, let code, let modifiers) = persisted.kind {
             XCTAssertEqual(key, "b")
             XCTAssertEqual(code, "KeyB")
             XCTAssertEqual(modifiers, ["cmd"])
         } else {
-            XCTFail("Expected .shortcut for migrated custom shortcut")
+            XCTFail("Expected .shortcut for persisted custom shortcut")
         }
 
         // 2. Normal manual app launch MUST NOT auto-connect even when saved hosts exist
@@ -734,20 +728,16 @@ final class JustRemoteiOSTests: XCTestCase {
         keychain.delete(account: "unit-acct")
         XCTAssertNil(keychain.load(account: "unit-acct"))
 
-        // Seed legacy v2.0 UserDefaults payload containing a plaintext token
-        let legacyJSON = """
-        [{"id":"\(hostId.uuidString)","hostName":"LegacyMac","lanURL":"http://192.168.1.9:9876","token":"legacy-secret-99"}]
-        """
-        defaults.set(Data(legacyJSON.utf8), forKey: "mig.hosts")
-
-        // Loading HostStore migrates the token into Keychain and strips it from UserDefaults!
+        // Tokens are stored strictly in Keychain and never written to UserDefaults
         let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "mig")
-        XCTAssertEqual(store.savedHosts.first?.token, "legacy-secret-99")
-        XCTAssertEqual(keychain.load(account: hostId.uuidString), "legacy-secret-99")
-
-        let scrubbedData = try XCTUnwrap(defaults.data(forKey: "mig.hosts"))
-        let scrubbedText = try XCTUnwrap(String(data: scrubbedData, encoding: .utf8))
-        XCTAssertFalse(scrubbedText.contains("legacy-secret-99"))
+        let saved = try XCTUnwrap(store.importPairingURL(
+            "justremote://pair?token=keychain-secret-99&lan=http://192.168.1.9:9876&host=KeychainMac"
+        ))
+        defer { keychain.delete(account: saved.id.uuidString) }
+        XCTAssertEqual(keychain.load(account: saved.id.uuidString), "keychain-secret-99")
+        let rawData = try XCTUnwrap(defaults.data(forKey: "mig.hosts"))
+        let rawText = try XCTUnwrap(String(data: rawData, encoding: .utf8))
+        XCTAssertFalse(rawText.contains("keychain-secret-99"))
     }
 
     func testHardwareVideoDecoderSinglePassHEVCAndH264Switching() throws {
@@ -2269,9 +2259,6 @@ final class JustRemoteiOSTests: XCTestCase {
         let clampedHigh = try JSONDecoder().decode(UserPreferences.self, from: Data(#"{"displayScaleFactor":1.80}"#.utf8))
         XCTAssertEqual(clampedHigh.displayScaleFactor, 1.25, accuracy: 0.001)
 
-        let migrated = try JSONDecoder().decode(UserPreferences.self, from: Data(#"{"displayScale":"largerText"}"#.utf8))
-        XCTAssertEqual(migrated.displayScaleFactor, 1.15, accuracy: 0.001)
-
         let legacyDecoded = try JSONDecoder().decode(UserPreferences.self, from: Data("{}".utf8))
         XCTAssertEqual(legacyDecoded.displayScaleFactor, 1.0, accuracy: 0.001)
         XCTAssertEqual(legacyDecoded.touchInputMode, .trackpad)
@@ -2352,36 +2339,32 @@ final class JustRemoteiOSTests: XCTestCase {
     @MainActor
     func testWindowFocusProtocolContractsObserveOnlyGatingAndLookup() throws {
         // 1) Action names, peer mode enum, optional capsule button & Observe-Only gating
-        XCTAssertEqual(HostAction.focusWindow.rawValue, "focusWindow")
-        XCTAssertEqual(HostAction.exitFocusWindow.rawValue, "exitFocusWindow")
         XCTAssertEqual(HostAction.setWindowFocusMode.rawValue, "setWindowFocusMode")
-        XCTAssertFalse(RemoteClient.isActionAllowedInObserveOnly(.focusWindow))
-        XCTAssertFalse(RemoteClient.isActionAllowedInObserveOnly(.exitFocusWindow))
         XCTAssertFalse(RemoteClient.isActionAllowedInObserveOnly(.setWindowFocusMode))
         XCTAssertTrue(CapsuleActionID.allBuiltIns.contains(.windowFocusMode))
         XCTAssertTrue(CapsuleLayoutConfig.defaultLayout.expandedItems.contains(.windowFocusMode))
 
-        // 2) Wire JSON encoding for focusWindow & exitFocusWindow
+        // 2) Wire JSON encoding for setWindowFocusMode
         let focusJSON = try XCTUnwrap(ClientMessageEncoder.encodeJSON(
             ClientMessageEncoder.ActionMessage(
-                name: HostAction.focusWindow.rawValue,
-                params: ["id": "1024", "width": "544", "height": "1180"]
+                name: HostAction.setWindowFocusMode.rawValue,
+                params: ["enabled": "true", "width": "544", "height": "1180"]
             )
         ))
         let focusDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(focusJSON.utf8)) as? [String: Any])
         XCTAssertEqual(focusDict["type"] as? String, "action")
-        XCTAssertEqual(focusDict["name"] as? String, "focusWindow")
+        XCTAssertEqual(focusDict["name"] as? String, "setWindowFocusMode")
         let focusParams = try XCTUnwrap(focusDict["params"] as? [String: String])
-        XCTAssertEqual(focusParams["id"], "1024")
+        XCTAssertEqual(focusParams["enabled"], "true")
         XCTAssertEqual(focusParams["width"], "544")
         XCTAssertEqual(focusParams["height"], "1180")
 
-        // 3) Server hello capability parsing for "windowFocus"
+        // 3) Server hello capability parsing for "windowFocusMode"
         let helloJSON = """
         {
           "type": "hello",
           "protocolVersion": 1,
-          "capabilities": { "codecs": ["hevc"], "features": ["singleWindow", "windowFocus"] },
+          "capabilities": { "codecs": ["hevc"], "features": ["singleWindow", "windowFocusMode"] },
           "hostName": "Studio",
           "tailscaleRelay": "unavailable",
           "tailscaleRelayRegion": "",
@@ -2397,16 +2380,16 @@ final class JustRemoteiOSTests: XCTestCase {
         guard case .hello(let helloMsg) = ServerMessage.decode(from: helloJSON) else {
             return XCTFail("Expected .hello")
         }
-        XCTAssertTrue(helloMsg.capabilities?.features.contains("windowFocus") == true)
+        XCTAssertTrue(helloMsg.capabilities?.features.contains("windowFocusMode") == true)
         XCTAssertEqual(helloMsg.activeTarget, ActiveTarget(type: .window, id: 1024))
 
         // 4) Disconnected / observe-only guards for window focus
         let (_, client, _, _) = try makeIsolatedClient(prefix: "wf")
 
-        // Calling focusWindow / exitWindowFocus while disconnected must not mutate activeTarget
-        client.focusWindow(id: 1024, width: 544, height: 1180)
+        // Calling setViewDisplayMode while disconnected must not mutate activeTarget
+        client.setViewDisplayMode(.windowFocus, width: 544, height: 1180)
         XCTAssertNil(client.activeTarget)
-        client.exitWindowFocus()
+        client.setViewDisplayMode(.fullDesktop, width: 544, height: 1180)
         XCTAssertNil(client.activeTarget)
     }
 
@@ -3094,12 +3077,11 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertFalse(isActive)
         XCTAssertEqual(tv.text, "")
 
-        // 6. Composer bar bottom padding subtracts bottom safe area so software keyboard leaves only a crisp 4pt gap
-        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 378, bottomSafeArea: 34), 348, accuracy: 0.01)
-        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 250, bottomSafeArea: 21), 233, accuracy: 0.01)
-        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 350, bottomSafeArea: 0), 354, accuracy: 0.01)
-        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 0, bottomSafeArea: 34), 8, accuracy: 0.01)
-        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 20, bottomSafeArea: 34), 4, accuracy: 0.01)
+        // 6. Composer bar bottom padding tracks keyboard height directly in full-bleed coordinates (zero safe-area squeeze)
+        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 378), 382, accuracy: 0.01)
+        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 250), 254, accuracy: 0.01)
+        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 0), 8, accuracy: 0.01)
+        XCTAssertEqual(SessionView.composerBottomPadding(keyboardHeight: 10), 8, accuracy: 0.01)
 
         // 7. Single-line empty draft uses symmetric `lineHeight + top + bottom` height (zero phantom bottom padding),
         //    long Chinese draft wraps strictly inside proposed width (never pushes buttons off-screen),
@@ -3854,7 +3836,7 @@ final class JustRemoteiOSTests: XCTestCase {
 
         let trackpadSurface = ForceTouchTrackpadSurface(client: obsClient)
         XCTAssertNotNil(obsClient.cancelTrackpadInput)
-        trackpadSurface.detachClientCallbacks()
+        trackpadSurface.detachTrackpadCallbacks()
         XCTAssertNil(obsClient.cancelTrackpadInput)
 
         // 11. `helloEpoch` increments monotonically on every `.hello` (enabling WS->QUIC state sync in SessionView)

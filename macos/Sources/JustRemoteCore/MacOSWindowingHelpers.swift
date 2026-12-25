@@ -31,7 +31,7 @@ public enum MacOSWindowing {
         return NSScreen.screens.first { screen in
             guard let raw = self.displayID(for: screen) else { return false }
             return raw == displayID || (primaryID != 0 && raw == primaryID)
-        } ?? ((displayID == CGMainDisplayID() || primaryID == CGMainDisplayID()) ? NSScreen.main : nil)
+        } ?? ((displayID == CGMainDisplayID() || primaryID == CGMainDisplayID()) ? (NSScreen.screens.first ?? NSScreen.main) : nil)
     }
 
     @MainActor

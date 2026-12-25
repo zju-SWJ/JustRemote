@@ -5,13 +5,10 @@ import Network
 import os
 
 /// Generates an ephemeral EC P-256 self-signed X.509 v3 TLS 1.3 identity purely in memory
-/// via `SecKeyCreateWithData` + `SecIdentityCreate` — ZERO file keychains, ZERO `.keychain-db` files,
-/// ZERO macOS Keychain auto-lock password prompts, and ZERO login keychain pollution.
+/// (zero file keychains, zero Keychain password prompts).
 public final class QUICCertificateManager: @unchecked Sendable {
     public enum CertError: Error, Sendable {
-        case certificateCreationFailed
-        case keyCreationFailed
-        case identityCreationFailed
+        case certificateCreationFailed, keyCreationFailed, identityCreationFailed
     }
 
     public let certDER: Data
@@ -20,90 +17,61 @@ public final class QUICCertificateManager: @unchecked Sendable {
 
     public init() throws {
         let privateKey = P256.Signing.PrivateKey()
-        let pubX963 = Array(privateKey.publicKey.x963Representation)
-        let privX963 = privateKey.x963Representation
+        var serial = [UInt8](repeating: 0, count: 8)
+        _ = SecRandomCopyBytes(kSecRandomDefault, serial.count, &serial)
+        serial[0] = (serial[0] & 0x7F) | 0x01
 
-        // Minimal valid X.509 v3 self-signed certificate (CN=JustRemote, valid 1 year)
-        var serialBytes = [UInt8](repeating: 0, count: 8)
-        _ = SecRandomCopyBytes(kSecRandomDefault, serialBytes.count, &serialBytes)
-        serialBytes[0] = (serialBytes[0] & 0x7F) | 0x01
-
-        let ecdsaWithSHA256 = Self.derSeq([Self.derOID([1, 2, 840, 10045, 4, 3, 2])])
-        let cn = Self.derSeq([Self.derSet([Self.derSeq([Self.derOID([2, 5, 4, 3]), Self.derUTF8("JustRemote")])])])
+        let alg = Self.derSeq([Self.derOID([1, 2, 840, 10045, 4, 3, 2])])
+        let cn = Self.derSeq([Self.derSet([Self.derSeq([Self.derOID([2, 5, 4, 3]), Self.derTLV(0x0C, Array("JustRemote".utf8))])])])
         let now = Date()
-        let validity = Self.derSeq([
-            Self.derUTCTime(now.addingTimeInterval(-3600)),
-            Self.derUTCTime(now.addingTimeInterval(365 * 86_400))
-        ])
+        let validity = Self.derSeq([Self.derUTCTime(now.addingTimeInterval(-3600)), Self.derUTCTime(now.addingTimeInterval(365 * 86_400))])
         let spki = Self.derSeq([
             Self.derSeq([Self.derOID([1, 2, 840, 10045, 2, 1]), Self.derOID([1, 2, 840, 10045, 3, 1, 7])]),
-            Self.derBitString(pubX963)
+            Self.derTLV(0x03, [0x00] + Array(privateKey.publicKey.x963Representation))
         ])
-        let extBC = Self.derSeq([Self.derOID([2, 5, 29, 19]), Self.derTLV(0x01, [0xFF]), Self.derTLV(0x04, Self.derSeq([]))])
-        let extKU = Self.derSeq([Self.derOID([2, 5, 29, 15]), Self.derTLV(0x01, [0xFF]), Self.derTLV(0x04, Self.derTLV(0x03, [0x07, 0x80]))])
-        let extEKU = Self.derSeq([Self.derOID([2, 5, 29, 37]), Self.derTLV(0x04, Self.derSeq([Self.derOID([1, 3, 6, 1, 5, 5, 7, 3, 1])]))])
-        let extensions = Self.derTLV(0xA3, Self.derSeq([extBC, extKU, extEKU]))
-
-        let tbs = Self.derSeq([
-            Self.derTLV(0xA0, Self.derInt([2])),
-            Self.derInt(serialBytes),
-            ecdsaWithSHA256,
-            cn,
-            validity,
-            cn,
-            spki,
-            extensions
-        ])
+        let exts = Self.derTLV(0xA3, Self.derSeq([
+            Self.derSeq([Self.derOID([2, 5, 29, 19]), Self.derTLV(0x01, [0xFF]), Self.derTLV(0x04, Self.derSeq([]))]),
+            Self.derSeq([Self.derOID([2, 5, 29, 15]), Self.derTLV(0x01, [0xFF]), Self.derTLV(0x04, Self.derTLV(0x03, [0x07, 0x80]))]),
+            Self.derSeq([Self.derOID([2, 5, 29, 37]), Self.derTLV(0x04, Self.derSeq([Self.derOID([1, 3, 6, 1, 5, 5, 7, 3, 1])]))])
+        ]))
+        let tbs = Self.derSeq([Self.derTLV(0xA0, Self.derInt([2])), Self.derInt(serial), alg, cn, validity, cn, spki, exts])
         let sigDER = try privateKey.signature(for: Data(tbs)).derRepresentation
-        let certData = Data(Self.derSeq([tbs, ecdsaWithSHA256, Self.derBitString(Array(sigDER))]))
-        guard let secCert = SecCertificateCreateWithData(nil, certData as CFData) else {
-            throw CertError.certificateCreationFailed
-        }
+        let certData = Data(Self.derSeq([tbs, alg, Self.derTLV(0x03, [0x00] + Array(sigDER))]))
 
-        // Pure in-memory SecKey + SecIdentity (never touches disk or legacy file keychains!)
+        guard let secCert = SecCertificateCreateWithData(nil, certData as CFData) else { throw CertError.certificateCreationFailed }
         let keyAttrs: [CFString: Any] = [
             kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
             kSecAttrKeyClass: kSecAttrKeyClassPrivate,
             kSecAttrKeySizeInBits: 256
         ]
         var keyErr: Unmanaged<CFError>?
-        guard let secPrivKey = SecKeyCreateWithData(privX963 as CFData, keyAttrs as CFDictionary, &keyErr) else {
+        guard let secPrivKey = SecKeyCreateWithData(privateKey.x963Representation as CFData, keyAttrs as CFDictionary, &keyErr) else {
             throw CertError.keyCreationFailed
         }
         guard let identity = SecIdentityCreate(nil, secCert, secPrivKey),
               let secId = sec_identity_create(identity) else {
             throw CertError.identityCreationFailed
         }
-
         self.certDER = certData
         self.certSHA256Hex = QUICFraming.hexEncode(SHA256.hash(data: certData))
         self.secIdentity = secId
     }
 
-    // MARK: - Minimal ASN.1 DER Helpers
-
-    private static func derLen(_ n: Int) -> [UInt8] {
-        if n < 0x80 { return [UInt8(n)] }
-        var v = n
-        var bytes: [UInt8] = []
-        while v > 0 {
-            bytes.insert(UInt8(v & 0xFF), at: 0)
-            v >>= 8
-        }
-        return [UInt8(0x80 | bytes.count)] + bytes
-    }
-
     private static func derTLV(_ tag: UInt8, _ content: [UInt8]) -> [UInt8] {
-        [tag] + derLen(content.count) + content
+        let len: [UInt8]
+        if content.count < 0x80 {
+            len = [UInt8(content.count)]
+        } else {
+            var v = content.count
+            var bytes: [UInt8] = []
+            while v > 0 { bytes.insert(UInt8(v & 0xFF), at: 0); v >>= 8 }
+            len = [UInt8(0x80 | bytes.count)] + bytes
+        }
+        return [tag] + len + content
     }
 
-    private static func derSeq(_ items: [[UInt8]]) -> [UInt8] {
-        derTLV(0x30, items.flatMap { $0 })
-    }
-
-    private static func derSet(_ items: [[UInt8]]) -> [UInt8] {
-        derTLV(0x31, items.flatMap { $0 })
-    }
+    private static func derSeq(_ items: [[UInt8]]) -> [UInt8] { derTLV(0x30, items.flatMap { $0 }) }
+    private static func derSet(_ items: [[UInt8]]) -> [UInt8] { derTLV(0x31, items.flatMap { $0 }) }
 
     private static func derInt(_ bytes: [UInt8]) -> [UInt8] {
         var b = bytes
@@ -112,27 +80,16 @@ public final class QUICCertificateManager: @unchecked Sendable {
         return derTLV(0x02, b)
     }
 
-    private static func derBitString(_ bytes: [UInt8]) -> [UInt8] {
-        derTLV(0x03, [0x00] + bytes)
-    }
-
     private static func derOID(_ comps: [UInt32]) -> [UInt8] {
         var out: [UInt8] = [UInt8(comps[0] * 40 + comps[1])]
         for c in comps.dropFirst(2) {
             var v = c
             var tmp: [UInt8] = [UInt8(v & 0x7F)]
             v >>= 7
-            while v > 0 {
-                tmp.insert(UInt8((v & 0x7F) | 0x80), at: 0)
-                v >>= 7
-            }
+            while v > 0 { tmp.insert(UInt8((v & 0x7F) | 0x80), at: 0); v >>= 7 }
             out.append(contentsOf: tmp)
         }
         return derTLV(0x06, out)
-    }
-
-    private static func derUTF8(_ s: String) -> [UInt8] {
-        derTLV(0x0C, Array(s.utf8))
     }
 
     private static func derUTCTime(_ d: Date) -> [UInt8] {
@@ -145,10 +102,7 @@ public final class QUICCertificateManager: @unchecked Sendable {
 }
 
 /// Authenticated 4-stream `NWProtocolQUIC` client session with independent per-stream send queues:
-/// - Stream `0x01` (Control): JSON control/input/ACK/ping/stats/actions — NEVER blocked by Video/Crisp/Audio!
-/// - Stream `0x02` (Video): 60fps HEVC/H.264 with single-slot latest-frame replacement — NEVER blocked by Crisp/Audio!
-/// - Stream `0x03` (Crisp / File): QOI+LZFSE/PNG/JPEG crisp tiles, micro-dirty patches, & reliable chunks!
-/// - Stream `0x04` (Audio): 48kHz AAC-LC ADTS with 3-packet drop-oldest ring — NEVER blocked by Video/Crisp!
+/// `0x01` Control, `0x02` Video, `0x03` Crisp/File, `0x04` Audio.
 public final class QUICClientSession: ClientSession, @unchecked Sendable {
     public let id: UUID
     public let remoteIP: String
@@ -157,29 +111,37 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
     public let wireProtocol: String = "quic"
     public let connectedAt: Date
 
+    private struct StreamSlot {
+        var connection: NWConnection?
+        var sending: Bool = false
+    }
+
     private struct StreamState {
         var core = SessionQueueCore<Data>()
+        var slots: [QUICFraming.StreamRole: StreamSlot] = [:]
 
-        var controlConn: NWConnection?
-        var controlSending: Bool = false
-
-        var videoConn: NWConnection?
-        var videoSending: Bool = false
-
-        var crispConn: NWConnection?
-        var crispSending: Bool = false
-
-        var audioConn: NWConnection?
-        var audioSending: Bool = false
+        mutating func popNext(for role: QUICFraming.StreamRole) -> (QUICFraming.FrameKind, Data)? {
+            switch role {
+            case .control:
+                return core.pendingControl.isEmpty ? nil : (.textJSON, core.pendingControl.removeFirst())
+            case .video:
+                guard let payload = core.pendingVideo else { return nil }
+                core.pendingVideo = nil
+                return (.binaryJR, payload)
+            case .crisp:
+                guard let payload = core.pendingCrisp else { return nil }
+                core.pendingCrisp = nil
+                return (.binaryJR, payload)
+            case .audio:
+                return core.pendingAudio.isEmpty ? nil : (.binaryJR, core.pendingAudio.removeFirst())
+            }
+        }
 
         mutating func detachAndClear() -> (control: NWConnection?, others: [NWConnection]) {
             core.closed = true
-            let ctrl = controlConn
-            let others = [videoConn, crispConn, audioConn].compactMap { $0 }
-            controlConn = nil
-            videoConn = nil
-            crispConn = nil
-            audioConn = nil
+            let ctrl = slots[.control]?.connection
+            let others = slots.compactMap { $0.key == .control ? nil : $0.value.connection }
+            slots.removeAll()
             core.clearQueues()
             return (ctrl, others)
         }
@@ -205,7 +167,7 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
         self.wireTransport = NetworkDiscovery.resolveWireTransport(for: detected, hint: transportHint)
         self.connectedAt = Date()
         self.onClosed = onClosed
-        self.stateLock.withLock { $0.controlConn = controlConnection }
+        self.stateLock.withLock { $0.slots[.control] = StreamSlot(connection: controlConnection) }
     }
 
     public var isEncrypted: Bool { true }
@@ -217,71 +179,42 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
     public var lastActivityAt: Date { stateLock.withLock { $0.core.lastActivityAt } }
     public var didCloseCleanly: Bool { stateLock.withLock { $0.core.closedCleanly } }
 
-    public func recordActivity() {
-        let now = Date()
-        stateLock.withLock { $0.core.lastActivityAt = now }
-    }
+    public func recordActivity() { let now = Date(); stateLock.withLock { $0.core.lastActivityAt = now } }
+    public func recordRTT(ms: Double) { stateLock.withLock { $0.core.lastRTTMs = ms } }
+    public func sendPing() {}
 
-    public func recordRTT(ms: Double) {
-        stateLock.withLock { $0.core.lastRTTMs = ms }
-    }
-
-    public func sendPing() {
-        // QUIC idle timeout + client JSON ping keepalive already maintain liveness without extra WS Ping frames.
-    }
-
-    /// Attaches a newly opened client bidirectional stream (`0x02..0x04`) and immediately flushes any buffered frame.
     func attachStream(role: QUICFraming.StreamRole, connection: NWConnection) {
-        let flush: (NWConnection, QUICFraming.FrameKind, Data, QUICFraming.StreamRole)? = stateLock.withLock { state in
+        let flush: (NWConnection, QUICFraming.FrameKind, Data)? = stateLock.withLock { state in
             guard !state.core.closed else { return nil }
-            switch role {
-            case .control:
-                state.controlConn = connection
-                if !state.controlSending, !state.core.pendingControl.isEmpty {
-                    state.controlSending = true
-                    return (connection, .textJSON, state.core.pendingControl.removeFirst(), .control)
-                }
-            case .video:
-                state.videoConn = connection
-                if !state.videoSending, let payload = state.core.pendingVideo {
-                    state.core.pendingVideo = nil
-                    state.videoSending = true
-                    return (connection, .binaryJR, payload, .video)
-                }
-            case .crisp:
-                state.crispConn = connection
-                if !state.crispSending, let payload = state.core.pendingCrisp {
-                    state.core.pendingCrisp = nil
-                    state.crispSending = true
-                    return (connection, .binaryJR, payload, .crisp)
-                }
-            case .audio:
-                state.audioConn = connection
-                if !state.audioSending, !state.core.pendingAudio.isEmpty {
-                    state.audioSending = true
-                    return (connection, .binaryJR, state.core.pendingAudio.removeFirst(), .audio)
-                }
+            var slot = state.slots[role] ?? StreamSlot()
+            slot.connection = connection
+            guard !slot.sending, let (kind, payload) = state.popNext(for: role) else {
+                state.slots[role] = slot
+                return nil
             }
-            return nil
+            slot.sending = true
+            state.slots[role] = slot
+            return (connection, kind, payload)
         }
-        if let (conn, kind, payload, streamRole) = flush {
-            performSend(on: conn, kind: kind, payload: payload, role: streamRole)
+        if let (conn, kind, payload) = flush {
+            performSend(on: conn, kind: kind, payload: payload, role: role)
         }
     }
 
     public func sendText(_ text: String) {
         let data = Data(text.utf8)
-        let immediate: (NWConnection, Data)? = stateLock.withLock { state in
+        let immediate: NWConnection? = stateLock.withLock { state in
             guard !state.core.closed else { return nil }
-            if let conn = state.controlConn, !state.controlSending {
-                state.controlSending = true
-                return (conn, data)
+            if var slot = state.slots[.control], let conn = slot.connection, !slot.sending {
+                slot.sending = true
+                state.slots[.control] = slot
+                return conn
             }
             state.core.enqueueControl(data, maxCount: 128)
             return nil
         }
-        if let (conn, payload) = immediate {
-            performSend(on: conn, kind: .textJSON, payload: payload, role: .control)
+        if let conn = immediate {
+            performSend(on: conn, kind: .textJSON, payload: data, role: .control)
         }
     }
 
@@ -292,40 +225,28 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
 
     @discardableResult
     public func sendBinaryWithOutcome(_ payload: Data, priority: BinaryFramePriority) -> BinarySendOutcome {
-        let (dispatch, outcome): ((NWConnection, QUICFraming.StreamRole)?, BinarySendOutcome) = stateLock.withLock { state in
+        let role: QUICFraming.StreamRole = switch priority {
+        case .video: .video
+        case .crisp, .crispPatch: .crisp
+        case .audio: .audio
+        }
+        let (dispatchConn, outcome): (NWConnection?, BinarySendOutcome) = stateLock.withLock { state in
             guard !state.core.closed else { return (nil, BinarySendOutcome(accepted: false)) }
+            if var slot = state.slots[role], let conn = slot.connection, !slot.sending {
+                slot.sending = true
+                state.slots[role] = slot
+                return (conn, BinarySendOutcome(accepted: true))
+            }
             switch priority {
-            case .video:
-                if let conn = state.videoConn, !state.videoSending {
-                    state.videoSending = true
-                    return ((conn, .video), BinarySendOutcome(accepted: true))
-                }
-                return (nil, state.core.enqueueVideo(payload))
-
-            case .crisp:
-                if let conn = state.crispConn, !state.crispSending {
-                    state.crispSending = true
-                    return ((conn, .crisp), BinarySendOutcome(accepted: true))
-                }
-                return (nil, state.core.enqueueCrisp(payload))
-
-            case .crispPatch:
-                if let conn = state.crispConn, !state.crispSending {
-                    state.crispSending = true
-                    return ((conn, .crisp), BinarySendOutcome(accepted: true))
-                }
-                return (nil, state.core.enqueueCrispPatch(payload))
-
+            case .video: return (nil, state.core.enqueueVideo(payload))
+            case .crisp: return (nil, state.core.enqueueCrisp(payload))
+            case .crispPatch: return (nil, state.core.enqueueCrispPatch(payload))
             case .audio:
-                if let conn = state.audioConn, !state.audioSending {
-                    state.audioSending = true
-                    return ((conn, .audio), BinarySendOutcome(accepted: true))
-                }
                 state.core.enqueueAudio(payload)
                 return (nil, BinarySendOutcome(accepted: true))
             }
         }
-        if let (conn, role) = dispatch {
+        if let conn = dispatchConn {
             performSend(on: conn, kind: .binaryJR, payload: payload, role: role)
         }
         return outcome
@@ -337,80 +258,51 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
     }
 
     public func close(code: UInt16, reason: String) {
-        let shouldSendNotice = (code == 1008 || code == 4001 || code == 4029)
-        guard shouldSendNotice else {
+        guard code == 1008 || code == 4001 || code == 4029 else {
             markClosed("close")
             return
         }
         let (shouldNotify, controlConn, otherConns): (Bool, NWConnection?, [NWConnection]) = stateLock.withLock { state in
-            if state.core.closed { return (false, nil, []) }
+            guard !state.core.closed else { return (false, nil, []) }
             let detached = state.detachAndClear()
             return (true, detached.control, detached.others)
         }
         guard shouldNotify else { return }
         onClosed(id)
 
-        guard let controlConn else {
-            for conn in otherConns { conn.cancel() }
-            group.cancel()
-            return
-        }
-        let noticeObj: [String: Any] = [
-            "type": "quicClose",
-            "code": Int(code),
-            "reason": reason
-        ]
-        guard let payload = try? JSONSerialization.data(withJSONObject: noticeObj, options: [.sortedKeys]) else {
-            for conn in otherConns { conn.cancel() }
-            controlConn.cancel()
-            group.cancel()
-            return
-        }
-        let frame = QUICFraming.encodeFrame(kind: .textJSON, payload: payload)
         let tornDown = OSAllocatedUnfairLock(initialState: false)
         let tearDown: @Sendable () -> Void = { [group] in
-            if tornDown.withLock({ let d = $0; $0 = true; return !d }) {
-                for conn in otherConns { conn.cancel() }
-                controlConn.cancel()
-                group.cancel()
-            }
+            guard tornDown.withLock({ let d = $0; $0 = true; return !d }) else { return }
+            otherConns.forEach { $0.cancel() }
+            controlConn?.cancel()
+            group.cancel()
         }
-        controlConn.send(content: frame, completion: .contentProcessed { _ in
+        guard let controlConn, let frame = QUICFraming.encodeJSONFrame(QUICCloseMessage(code: code, reason: reason)) else {
             tearDown()
-        })
-        // Fallback deadline so an unresponsive peer can never stall group teardown.
+            return
+        }
+        controlConn.send(content: frame, completion: .contentProcessed { _ in tearDown() })
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(250), execute: tearDown)
     }
 
     public func markClosedCleanly() {
-        stateLock.withLock { state in
-            if !state.core.closed {
-                state.core.closedCleanly = true
-            }
-        }
+        stateLock.withLock { if !$0.core.closed { $0.core.closedCleanly = true } }
         markClosed("peerCleanEOF")
     }
 
     public func markClosed(_ cause: StaticString) {
         let (shouldNotify, conns): (Bool, [NWConnection]) = stateLock.withLock { state in
-            if state.core.closed { return (false, []) }
+            guard !state.core.closed else { return (false, []) }
             let detached = state.detachAndClear()
             return (true, [detached.control].compactMap { $0 } + detached.others)
         }
         guard shouldNotify else { return }
-        for conn in conns {
-            conn.cancel()
-        }
+        conns.forEach { $0.cancel() }
         group.cancel()
         onClosed(id)
     }
 
-    private func performSend(
-        on connection: NWConnection,
-        kind: QUICFraming.FrameKind,
-        payload: Data,
-        role: QUICFraming.StreamRole
-    ) {
+    private func performSend(on connection: NWConnection, kind: QUICFraming.FrameKind, payload: Data, role: QUICFraming.StreamRole) {
         let header = QUICFraming.encodeHeader(kind: kind, payloadLength: payload.count)
         connection.batch {
             connection.send(content: header, completion: .idempotent)
@@ -421,40 +313,15 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
     }
 
     private func handleStreamSendCompleted(role: QUICFraming.StreamRole, error: NWError?) {
-        if error != nil {
-            markClosed("sendError")
-            return
-        }
+        if error != nil { markClosed("sendError"); return }
         let next: (NWConnection, QUICFraming.FrameKind, Data)? = stateLock.withLock { state in
-            guard !state.core.closed else { return nil }
-            switch role {
-            case .control:
-                if let conn = state.controlConn, !state.core.pendingControl.isEmpty {
-                    return (conn, .textJSON, state.core.pendingControl.removeFirst())
-                }
-                state.controlSending = false
-                return nil
-            case .video:
-                if let conn = state.videoConn, let payload = state.core.pendingVideo {
-                    state.core.pendingVideo = nil
-                    return (conn, .binaryJR, payload)
-                }
-                state.videoSending = false
-                return nil
-            case .crisp:
-                if let conn = state.crispConn, let payload = state.core.pendingCrisp {
-                    state.core.pendingCrisp = nil
-                    return (conn, .binaryJR, payload)
-                }
-                state.crispSending = false
-                return nil
-            case .audio:
-                if let conn = state.audioConn, !state.core.pendingAudio.isEmpty {
-                    return (conn, .binaryJR, state.core.pendingAudio.removeFirst())
-                }
-                state.audioSending = false
-                return nil
+            guard !state.core.closed, var slot = state.slots[role] else { return nil }
+            if let conn = slot.connection, let (kind, payload) = state.popNext(for: role) {
+                return (conn, kind, payload)
             }
+            slot.sending = false
+            state.slots[role] = slot
+            return nil
         }
         if let (conn, kind, payload) = next {
             performSend(on: conn, kind: kind, payload: payload, role: role)
@@ -462,9 +329,8 @@ public final class QUICClientSession: ClientSession, @unchecked Sendable {
     }
 }
 
-/// Pure-Apple `NWProtocolQUIC` UDP listener accepting multiplexed 4-stream client connections,
-/// performing mutual HMAC-SHA256 authentication bound to the ephemeral TLS 1.3 leaf certificate,
-/// and handing authenticated `QUICClientSession` instances into `RemoteEngine` / `WebSocketServer`.
+/// Pure-Apple `NWProtocolQUIC` UDP listener accepting multiplexed 4-stream client connections
+/// with mutual HMAC-SHA256 authentication bound to the ephemeral TLS 1.3 leaf certificate.
 public final class QUICServer: @unchecked Sendable {
     private static let log = Logger(subsystem: "com.sunwujie.JustRemote", category: "QUIC")
 
@@ -472,7 +338,6 @@ public final class QUICServer: @unchecked Sendable {
     public var onSessionClosed: (@Sendable (UUID) -> Void)?
     public var onTextMessage: (@Sendable (any ClientSession, String) -> Void)?
     public var onBinaryMessage: (@Sendable (any ClientSession, Data) -> Void)?
-    /// Invoked if an already-running QUIC `NWListener` fails or cancels unexpectedly (e.g. after sleep/wake).
     public var onListenerFailed: (@Sendable (_ errorDescription: String) -> Void)?
 
     private let authStore: AuthStore
@@ -497,28 +362,19 @@ public final class QUICServer: @unchecked Sendable {
         }
 
         init(group: NWConnectionGroup, serverNonce: String, certSHA256: String) {
-            self.group = group
-            self.serverNonce = serverNonce
-            self.certSHA256 = certSHA256
+            self.group = group; self.serverNonce = serverNonce; self.certSHA256 = certSHA256
         }
 
         func cancel() {
             let (timer, early, session) = lock.withLock { state -> (DispatchSourceTimer?, [NWConnection], QUICClientSession?) in
                 state.finished = true
-                let t = state.authTimer
-                state.authTimer = nil
-                let e = Array(state.earlyStreams.values)
-                state.earlyStreams.removeAll()
-                let s = state.authenticatedSession
-                return (t, e, s)
+                let t = state.authTimer; state.authTimer = nil
+                let e = Array(state.earlyStreams.values); state.earlyStreams.removeAll()
+                return (t, e, state.authenticatedSession)
             }
             timer?.cancel()
-            for conn in early { conn.cancel() }
-            if let session {
-                session.markClosed("groupCancelled")
-            } else {
-                group.cancel()
-            }
+            early.forEach { $0.cancel() }
+            if let session { session.markClosed("groupCancelled") } else { group.cancel() }
         }
     }
 
@@ -532,26 +388,18 @@ public final class QUICServer: @unchecked Sendable {
 
     private let stateLock = OSAllocatedUnfairLock(initialState: ServerState())
 
-    public init(
-        authStore: AuthStore,
-        rateLimiter: AuthRateLimiter,
-        authTimeoutSeconds: TimeInterval = 5.0
-    ) {
+    public init(authStore: AuthStore, rateLimiter: AuthRateLimiter, authTimeoutSeconds: TimeInterval = 5.0) {
         self.authStore = authStore
         self.rateLimiter = rateLimiter
         self.authTimeoutSeconds = max(0.25, authTimeoutSeconds)
     }
 
-    public var isRunning: Bool {
-        stateLock.withLock { $0.isRunning }
-    }
+    public var isRunning: Bool { stateLock.withLock { $0.isRunning } }
 
     public var discoveryInfo: (port: UInt16, certSHA256: String)? {
-        stateLock.withLock { state in
-            guard state.isRunning, state.boundPort > 0, let hash = state.certManager?.certSHA256Hex else {
-                return nil
-            }
-            return (state.boundPort, hash)
+        stateLock.withLock { s in
+            guard s.isRunning, s.boundPort > 0, let hash = s.certManager?.certSHA256Hex else { return nil }
+            return (s.boundPort, hash)
         }
     }
 
@@ -560,32 +408,21 @@ public final class QUICServer: @unchecked Sendable {
         stop()
         let certManager = try QUICCertificateManager()
         do {
-            let bound = try await startListener(certManager: certManager, port: preferredPort)
-            return (bound, certManager.certSHA256Hex)
+            return (try await startListener(certManager: certManager, port: preferredPort), certManager.certSHA256Hex)
         } catch {
-            // If exact UDP port is already taken, fall back cleanly to an ephemeral UDP port and advertise it in `/api/ping`.
-            if preferredPort != 0 {
-                let bound = try await startListener(certManager: certManager, port: 0)
-                return (bound, certManager.certSHA256Hex)
-            }
-            throw error
+            guard preferredPort != 0 else { throw error }
+            return (try await startListener(certManager: certManager, port: 0), certManager.certSHA256Hex)
         }
     }
 
     public func stop() {
-        let (listener, groups) = stateLock.withLock { state -> (NWListener?, [PendingGroupContext]) in
-            let l = state.listener
-            let g = Array(state.pendingGroups.values)
-            state.listener = nil
-            state.certManager = nil
-            state.boundPort = 0
-            state.isRunning = false
-            state.pendingGroups.removeAll()
+        let (listener, groups) = stateLock.withLock { s -> (NWListener?, [PendingGroupContext]) in
+            let l = s.listener
+            let g = Array(s.pendingGroups.values)
+            s.listener = nil; s.certManager = nil; s.boundPort = 0; s.isRunning = false; s.pendingGroups.removeAll()
             return (l, g)
         }
-        for ctx in groups {
-            ctx.cancel()
-        }
+        groups.forEach { $0.cancel() }
         listener?.cancel()
     }
 
@@ -604,84 +441,51 @@ public final class QUICServer: @unchecked Sendable {
 
         let nwPort: NWEndpoint.Port = (port == 0) ? .any : (NWEndpoint.Port(rawValue: port) ?? .any)
         let listener = try NWListener(using: params, on: nwPort)
-
-        // IMPORTANT: On macOS Network.framework, setting BOTH newConnectionGroupHandler and newConnectionHandler
-        // fails with EINVAL. Only attach newConnectionGroupHandler for multiplexed QUIC!
         listener.newConnectionGroupHandler = { [weak self] group in
             self?.handleNewConnectionGroup(group, certSHA256: certManager.certSHA256Hex)
         }
 
         return try await startNWListener(
-            listener,
-            queue: queue,
-            fallbackPort: port,
-            label: "QUIC listener",
+            listener, queue: queue, fallbackPort: port, label: "QUIC listener",
             onReady: { [weak self] actualPort in
-                self?.stateLock.withLock { s in
-                    s.listener = listener
-                    s.certManager = certManager
-                    s.boundPort = actualPort
-                    s.isRunning = true
+                self?.stateLock.withLock {
+                    $0.listener = listener; $0.certManager = certManager; $0.boundPort = actualPort; $0.isRunning = true
                 }
             },
             onRuntimeFailure: { [weak self] reason in
                 let wasRunning = self?.stateLock.withLock { s -> Bool in
                     guard s.listener === listener else { return false }
                     let prev = s.isRunning
-                    s.listener = nil
-                    s.certManager = nil
-                    s.boundPort = 0
-                    s.isRunning = false
+                    s.listener = nil; s.certManager = nil; s.boundPort = 0; s.isRunning = false
                     return prev
                 } ?? false
-                if wasRunning {
-                    self?.onListenerFailed?(reason)
-                }
+                if wasRunning { self?.onListenerFailed?(reason) }
             }
         )
     }
 
     private func handleNewConnectionGroup(_ group: NWConnectionGroup, certSHA256: String) {
-        let ctx = PendingGroupContext(
-            group: group,
-            serverNonce: QUICFraming.randomNonceHex(byteCount: 16),
-            certSHA256: certSHA256
-        )
-
+        let ctx = PendingGroupContext(group: group, serverNonce: QUICFraming.randomNonceHex(), certSHA256: certSHA256)
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + authTimeoutSeconds)
         timer.setEventHandler { [weak self, weak ctx] in
-            guard let self, let ctx else { return }
-            let stillPending = ctx.lock.withLock { $0.authenticatedSession == nil && !$0.finished }
-            if stillPending {
-                self.removePendingGroup(id: ctx.id)
-                ctx.cancel()
-            }
+            guard let self, let ctx, ctx.lock.withLock({ $0.authenticatedSession == nil && !$0.finished }) else { return }
+            self.removePendingGroup(id: ctx.id)
+            ctx.cancel()
         }
         ctx.lock.withLock { $0.authTimer = timer }
         timer.resume()
-
         stateLock.withLock { $0.pendingGroups[ctx.id] = ctx }
 
         group.stateUpdateHandler = { [weak self, weak ctx] state in
             guard let self, let ctx else { return }
-            switch state {
-            case .failed, .cancelled:
-                self.removePendingGroup(id: ctx.id)
-                ctx.cancel()
-            default:
-                break
-            }
+            if case .failed = state { self.removePendingGroup(id: ctx.id); ctx.cancel() }
+            else if case .cancelled = state { self.removePendingGroup(id: ctx.id); ctx.cancel() }
         }
-
         group.newConnectionHandler = { [weak self, weak ctx] conn in
-            guard let self, let ctx else {
-                conn.cancel()
-                return
-            }
+            guard let self, let ctx else { conn.cancel(); return }
             self.handleIncomingStream(conn, in: ctx)
         }
-
         group.start(queue: queue)
     }
 
@@ -691,33 +495,22 @@ public final class QUICServer: @unchecked Sendable {
 
     private func handleIncomingStream(_ connection: NWConnection, in ctx: PendingGroupContext) {
         let ip = NetworkDiscovery.extractRemoteIP(from: connection.endpoint)
-        ctx.lock.withLock { state in
-            if state.remoteIP == "unknown" && ip != "unknown" {
-                state.remoteIP = ip
-            }
-        }
+        ctx.lock.withLock { if $0.remoteIP == "unknown" && ip != "unknown" { $0.remoteIP = ip } }
 
         connection.stateUpdateHandler = { [weak self, weak ctx] state in
             guard let self, let ctx else { return }
             switch state {
             case .ready:
                 connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self, weak ctx] data, _, _, error in
-                    guard let self, let ctx else {
-                        connection.cancel()
-                        return
-                    }
-                    guard error == nil, let roleByte = data?.first, let role = QUICFraming.StreamRole(rawValue: roleByte) else {
+                    guard let self, let ctx, error == nil, let roleByte = data?.first,
+                          let role = QUICFraming.StreamRole(rawValue: roleByte) else {
                         connection.cancel()
                         return
                     }
                     self.routeStreamRole(role, connection: connection, in: ctx)
                 }
             case .failed, .cancelled:
-                let active = ctx.lock.withLock { $0.authenticatedSession }
-                if let active {
-                    // Only tear down the whole session if a live authenticated stream fails unexpectedly.
-                    active.markClosed("streamEnded")
-                }
+                ctx.lock.withLock { $0.authenticatedSession }?.markClosed("streamEnded")
             default:
                 break
             }
@@ -727,38 +520,23 @@ public final class QUICServer: @unchecked Sendable {
 
     private func routeStreamRole(_ role: QUICFraming.StreamRole, connection: NWConnection, in ctx: PendingGroupContext) {
         if role == .control {
-            let claimed = ctx.lock.withLock { state -> Bool in
-                guard !state.finished, !state.controlClaimed else { return false }
-                state.controlClaimed = true
+            guard ctx.lock.withLock({ s -> Bool in
+                guard !s.finished, !s.controlClaimed else { return false }
+                s.controlClaimed = true
                 return true
-            }
-            guard claimed else {
-                connection.cancel()
-                return
-            }
-            // Send challenge immediately on Control Stream 0x01
-            let challengeObj: [String: Any] = [
-                "type": "quicChallenge",
-                "nonce": ctx.serverNonce,
-                "certSHA256": ctx.certSHA256
-            ]
-            guard let challengeData = try? JSONSerialization.data(withJSONObject: challengeObj, options: [.sortedKeys]) else {
+            }) else { connection.cancel(); return }
+
+            guard let frame = QUICFraming.encodeJSONFrame(QUICChallengeMessage(nonce: ctx.serverNonce, certSHA256: ctx.certSHA256)) else {
                 ctx.cancel()
                 return
             }
-            let frame = QUICFraming.encodeFrame(kind: .textJSON, payload: challengeData)
             connection.send(content: frame, completion: .contentProcessed { [weak self, weak ctx] error in
                 guard let self, let ctx else { return }
-                if error != nil {
-                    self.removePendingGroup(id: ctx.id)
-                    ctx.cancel()
-                    return
-                }
+                guard error == nil else { self.removePendingGroup(id: ctx.id); ctx.cancel(); return }
                 self.readNextFrame(on: connection) { result in
-                    switch result {
-                    case .success((.textJSON, let authPayload)):
+                    if case .success((.textJSON, let authPayload)) = result {
                         self.handleAuthResponse(authPayload, controlConnection: connection, in: ctx)
-                    default:
+                    } else {
                         self.removePendingGroup(id: ctx.id)
                         ctx.cancel()
                     }
@@ -767,14 +545,9 @@ public final class QUICServer: @unchecked Sendable {
             return
         }
 
-        // Media streams (0x02 Video, 0x03 Crisp/File, 0x04 Audio)
-        let session = ctx.lock.withLock { state -> QUICClientSession? in
-            if let active = state.authenticatedSession {
-                return active
-            }
-            if !state.finished {
-                state.earlyStreams[role] = connection
-            }
+        let session = ctx.lock.withLock { s -> QUICClientSession? in
+            if let active = s.authenticatedSession { return active }
+            if !s.finished { s.earlyStreams[role] = connection }
             return nil
         }
         if let session {
@@ -783,101 +556,62 @@ public final class QUICServer: @unchecked Sendable {
         }
     }
 
-    private func handleAuthResponse(
-        _ payload: Data,
-        controlConnection: NWConnection,
-        in ctx: PendingGroupContext
-    ) {
+    private func handleAuthResponse(_ payload: Data, controlConnection: NWConnection, in ctx: PendingGroupContext) {
         let remoteIP = ctx.lock.withLock { $0.remoteIP }
         let rejectAuth: (Int, String) -> Void = { code, reason in
-            self.sendAuthError(on: controlConnection, code: code, reason: reason) {
+            let frame = QUICFraming.encodeJSONFrame(QUICAuthErrorMessage(code: code, reason: reason)) ?? Data()
+            controlConnection.send(content: frame, completion: .contentProcessed { _ in
                 self.removePendingGroup(id: ctx.id)
                 ctx.cancel()
-            }
+            })
         }
         if rateLimiter.isBlocked(ip: remoteIP) {
             rejectAuth(4029, "Too many authentication failures")
             return
         }
 
-        guard let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              (obj["type"] as? String) == "quicAuth",
-              let clientNonce = obj["clientNonce"] as? String,
-              clientNonce.count >= 16, clientNonce.count <= 128,
-              let proof = obj["proof"] as? String,
-              proof.count == 64 else {
-            let tripped = rateLimiter.recordFailure(ip: remoteIP)
-            rejectAuth(tripped ? 4029 : 4001, "Invalid quicAuth message")
+        guard let auth = try? JSONDecoder().decode(QUICAuthMessage.self, from: payload),
+              auth.type == "quicAuth",
+              (16...128).contains(auth.clientNonce.count),
+              auth.proof.count == 64 else {
+            rejectAuth(rateLimiter.recordFailure(ip: remoteIP) ? 4029 : 4001, "Invalid quicAuth message")
             return
         }
 
         let token = authStore.currentToken
-        let expected = QUICFraming.clientProof(
-            pairingToken: token,
-            serverNonce: ctx.serverNonce,
-            clientNonce: clientNonce,
-            certSHA256: ctx.certSHA256
-        )
-        guard QUICFraming.constantTimeEqual(proof.lowercased(), expected) else {
-            let tripped = rateLimiter.recordFailure(ip: remoteIP)
+        let expected = QUICFraming.clientProof(pairingToken: token, serverNonce: ctx.serverNonce, clientNonce: auth.clientNonce, certSHA256: ctx.certSHA256)
+        guard QUICFraming.constantTimeEqual(auth.proof.lowercased(), expected) else {
             Self.log.warning("Rejected QUIC auth proof mismatch")
-            rejectAuth(tripped ? 4029 : 4001, "Invalid pairing token")
+            rejectAuth(rateLimiter.recordFailure(ip: remoteIP) ? 4029 : 4001, "Invalid pairing token")
             return
         }
 
-        let serverProof = QUICFraming.serverProof(
-            pairingToken: token,
-            clientNonce: clientNonce,
-            serverNonce: ctx.serverNonce,
-            certSHA256: ctx.certSHA256
-        )
-        let okObj: [String: Any] = [
-            "type": "quicAuthOk",
-            "serverProof": serverProof
-        ]
-        guard let okData = try? JSONSerialization.data(withJSONObject: okObj, options: [.sortedKeys]) else {
-            removePendingGroup(id: ctx.id)
-            ctx.cancel()
-            return
+        let serverProof = QUICFraming.serverProof(pairingToken: token, clientNonce: auth.clientNonce, serverNonce: ctx.serverNonce, certSHA256: ctx.certSHA256)
+        guard let okFrame = QUICFraming.encodeJSONFrame(QUICAuthOkMessage(serverProof: serverProof)) else {
+            removePendingGroup(id: ctx.id); ctx.cancel(); return
         }
 
-        let transportHint = obj["transportHint"] as? String
         let session = QUICClientSession(
-            group: ctx.group,
-            controlConnection: controlConnection,
-            remoteIP: remoteIP,
-            transportHint: transportHint,
+            group: ctx.group, controlConnection: controlConnection,
+            remoteIP: remoteIP, transportHint: auth.transportHint,
             onClosed: { [weak self, weak ctx] sessionID in
-                if let ctx {
-                    self?.removePendingGroup(id: ctx.id)
-                }
+                if let ctx { self?.removePendingGroup(id: ctx.id) }
                 self?.onSessionClosed?(sessionID)
             }
         )
-
-        let (timer, earlyStreams, accepted) = ctx.lock.withLock { state -> (DispatchSourceTimer?, [QUICFraming.StreamRole: NWConnection], Bool) in
-            guard !state.finished else { return (nil, [:], false) }
-            state.authenticatedSession = session
-            let t = state.authTimer
-            state.authTimer = nil
-            let early = state.earlyStreams
-            state.earlyStreams.removeAll()
+        let (timer, earlyStreams, accepted) = ctx.lock.withLock { s -> (DispatchSourceTimer?, [QUICFraming.StreamRole: NWConnection], Bool) in
+            guard !s.finished else { return (nil, [:], false) }
+            s.authenticatedSession = session
+            let t = s.authTimer; s.authTimer = nil
+            let early = s.earlyStreams; s.earlyStreams.removeAll()
             return (t, early, true)
         }
         timer?.cancel()
-        guard accepted else {
-            session.markClosed("cancelledDuringAuth")
-            return
-        }
+        guard accepted else { session.markClosed("cancelledDuringAuth"); return }
 
-        // Send quicAuthOk FIRST on Control stream before handing session to RemoteEngine (which immediately sends `hello`).
-        let okFrame = QUICFraming.encodeFrame(kind: .textJSON, payload: okData)
         controlConnection.send(content: okFrame, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
-            if error != nil {
-                session.markClosed("authOkSendError")
-                return
-            }
+            guard error == nil else { session.markClosed("authOkSendError"); return }
             for (role, conn) in earlyStreams {
                 session.attachStream(role: role, connection: conn)
                 self.startSessionReadLoop(on: conn, session: session)
@@ -887,54 +621,29 @@ public final class QUICServer: @unchecked Sendable {
         })
     }
 
-    private func sendAuthError(
-        on connection: NWConnection,
-        code: Int,
-        reason: String,
-        completion: @escaping @Sendable () -> Void
-    ) {
-        let errObj: [String: Any] = ["type": "quicAuthError", "code": code, "reason": reason]
-        let payload = (try? JSONSerialization.data(withJSONObject: errObj, options: [.sortedKeys])) ?? Data()
-        let frame = QUICFraming.encodeFrame(kind: .textJSON, payload: payload)
-        connection.send(content: frame, completion: .contentProcessed { _ in
-            completion()
-        })
-    }
-
     private func startSessionReadLoop(on connection: NWConnection, session: QUICClientSession) {
         readNextFrame(on: connection) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success((let kind, let payload)):
                 session.recordActivity()
-                switch kind {
-                case .textJSON:
-                    if let text = String(data: payload, encoding: .utf8) {
-                        self.onTextMessage?(session, text)
-                    }
-                case .binaryJR:
+                if kind == .textJSON, let text = String(data: payload, encoding: .utf8) {
+                    self.onTextMessage?(session, text)
+                } else if kind == .binaryJR {
                     self.onBinaryMessage?(session, payload)
                 }
                 self.startSessionReadLoop(on: connection, session: session)
             case .failure(let err):
-                if (err as? QUICReadError) == .cleanEOF {
-                    session.markClosedCleanly()
-                } else {
-                    session.markClosed("streamReadClosed")
-                }
+                if (err as? QUICReadError) == .cleanEOF { session.markClosedCleanly() }
+                else { session.markClosed("streamReadClosed") }
             }
         }
     }
 
-    private enum QUICReadError: Error, Equatable {
-        case cleanEOF
-    }
+    private enum QUICReadError: Error, Equatable { case cleanEOF }
 
-    private func readNextFrame(
-        on connection: NWConnection,
-        completion: @escaping @Sendable (Result<(QUICFraming.FrameKind, Data), Error>) -> Void
-    ) {
-        readExact(on: connection, count: QUICFraming.headerSize, accumulated: Data(), allowCleanEOFAtStart: true) { headerResult in
+    private func readNextFrame(on connection: NWConnection, completion: @escaping @Sendable (Result<(QUICFraming.FrameKind, Data), Error>) -> Void) {
+        readExact(on: connection, count: QUICFraming.headerSize, allowCleanEOFAtStart: true) { headerResult in
             switch headerResult {
             case .failure(let err):
                 completion(.failure(err))
@@ -943,56 +652,44 @@ public final class QUICServer: @unchecked Sendable {
                     completion(.failure(WebSocketServerError.listenerFailed("Invalid QUIC frame header")))
                     return
                 }
-                if length == 0 {
-                    completion(.success((kind, Data())))
-                    return
-                }
-                self.readExact(on: connection, count: length, accumulated: Data(), allowCleanEOFAtStart: false) { bodyResult in
-                    switch bodyResult {
-                    case .failure(let err):
-                        completion(.failure(err))
-                    case .success(let body):
-                        completion(.success((kind, body)))
-                    }
+                if length == 0 { completion(.success((kind, Data()))); return }
+                self.readExact(on: connection, count: length, allowCleanEOFAtStart: false) { bodyResult in
+                    completion(bodyResult.map { (kind, $0) })
                 }
             }
         }
     }
 
+    private final class ReadBuffer: @unchecked Sendable {
+        var data: Data
+        init(capacity: Int) { var d = Data(); d.reserveCapacity(capacity); self.data = d }
+    }
+
     private func readExact(
         on connection: NWConnection,
         count: Int,
-        accumulated: Data,
+        buffer: ReadBuffer? = nil,
         allowCleanEOFAtStart: Bool = false,
         completion: @escaping @Sendable (Result<Data, Error>) -> Void
     ) {
-        let remaining = count - accumulated.count
-        guard remaining > 0 else {
-            completion(.success(accumulated))
-            return
-        }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { [weak self] data, _, isComplete, error in
-            if let error {
-                completion(.failure(error))
+        let currentCount = buffer?.data.count ?? 0
+        let remaining = count - currentCount
+        guard remaining > 0 else { completion(.success(buffer?.data ?? Data())); return }
+        let minChunk = min(remaining, QUICFraming.receiveChunkBytes)
+        connection.receive(minimumIncompleteLength: minChunk, maximumLength: remaining) { [weak self] data, _, isComplete, error in
+            if let error { completion(.failure(error)); return }
+            if buffer == nil, let data, data.count == count {
+                completion(.success(data))
                 return
             }
-            var next = accumulated
-            if let data, !data.isEmpty {
-                next.append(data)
-            }
-            if next.count >= count {
-                completion(.success(next))
-                return
-            }
+            let box = buffer ?? ReadBuffer(capacity: count)
+            if let data, !data.isEmpty { box.data.append(data) }
+            if box.data.count >= count { completion(.success(box.data)); return }
             if isComplete {
-                if allowCleanEOFAtStart && next.isEmpty {
-                    completion(.failure(QUICReadError.cleanEOF))
-                } else {
-                    completion(.failure(WebSocketServerError.listenerFailed("Stream EOF")))
-                }
+                completion(.failure(allowCleanEOFAtStart && box.data.isEmpty ? QUICReadError.cleanEOF : WebSocketServerError.listenerFailed("Stream EOF")))
                 return
             }
-            self?.readExact(on: connection, count: count, accumulated: next, allowCleanEOFAtStart: false, completion: completion)
+            self?.readExact(on: connection, count: count, buffer: box, allowCleanEOFAtStart: false, completion: completion)
         }
     }
 }

@@ -2,22 +2,13 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-// MARK: - Taptic Engine Haptic Feedback Abstraction
+// MARK: - Taptic Engine Haptic Feedback
 
-public enum HapticStyle: Equatable, Sendable {
-    case light
-    case medium
-    case rigid
-    case soft
-    case selection
-    case success
-    case warning
-}
+public enum HapticStyle: Equatable, Sendable { case light, medium, rigid, soft, selection, success, warning }
 
 @MainActor
 public enum HapticFeedback {
-    public static var isEnabled: Bool = true
-
+    public static var isEnabled = true
     private static let lightGen = UIImpactFeedbackGenerator(style: .light)
     private static let mediumGen = UIImpactFeedbackGenerator(style: .medium)
     private static let rigidGen = UIImpactFeedbackGenerator(style: .rigid)
@@ -27,29 +18,19 @@ public enum HapticFeedback {
 
     public static func prepare() {
         guard isEnabled else { return }
-        lightGen.prepare()
-        mediumGen.prepare()
-        rigidGen.prepare()
-        selectionGen.prepare()
+        lightGen.prepare(); mediumGen.prepare(); rigidGen.prepare(); selectionGen.prepare()
     }
 
     public static func trigger(_ style: HapticStyle) {
         guard isEnabled else { return }
         switch style {
-        case .light:
-            lightGen.impactOccurred(intensity: 0.72)
-        case .medium:
-            mediumGen.impactOccurred(intensity: 0.85)
-        case .rigid:
-            rigidGen.impactOccurred(intensity: 0.92)
-        case .soft:
-            softGen.impactOccurred(intensity: 0.65)
-        case .selection:
-            selectionGen.selectionChanged()
-        case .success:
-            notificationGen.notificationOccurred(.success)
-        case .warning:
-            notificationGen.notificationOccurred(.warning)
+        case .light: lightGen.impactOccurred()
+        case .medium: mediumGen.impactOccurred()
+        case .rigid: rigidGen.impactOccurred()
+        case .soft: softGen.impactOccurred()
+        case .selection: selectionGen.selectionChanged()
+        case .success: notificationGen.notificationOccurred(.success)
+        case .warning: notificationGen.notificationOccurred(.warning)
         }
     }
 
@@ -66,11 +47,8 @@ public struct TouchSample: Equatable, Sendable {
     public let id: Int
     public let location: CGPoint
     public let timestamp: TimeInterval
-
     public init(id: Int, location: CGPoint, timestamp: TimeInterval) {
-        self.id = id
-        self.location = location
-        self.timestamp = timestamp
+        self.id = id; self.location = location; self.timestamp = timestamp
     }
 }
 
@@ -80,14 +58,7 @@ public enum GestureAction: Equatable, Sendable {
     case mouseUp(nx: Double, ny: Double, button: RemoteMouseButton)
     case click(nx: Double, ny: Double, button: RemoteMouseButton, clickCount: Int)
     case rightClick(nx: Double, ny: Double)
-    case scroll(
-        nx: Double,
-        ny: Double,
-        dx: Double,
-        dy: Double,
-        phase: RemoteScrollPhase,
-        momentumPhase: RemoteMomentumScrollPhase
-    )
+    case scroll(nx: Double, ny: Double, dx: Double, dy: Double, phase: RemoteScrollPhase, momentumPhase: RemoteMomentumScrollPhase)
     case hostAction(HostAction)
     case canvasPinch(scaleDelta: Double, center: CGPoint)
     case canvasPinchEnded
@@ -98,87 +69,50 @@ public enum GestureAction: Equatable, Sendable {
     case gestureBadge(String)
 }
 
-/// Pure, unit-testable state machine modeling native Apple MacBook Trackpad 1/2/3/4-finger gestures.
-///
-/// Supports:
-/// - **1-finger**: Velocity-accelerated trackpad pointer (or direct touch), tap = left click,
-///   fast double/triple tap = native `clickCount: 2/3`, double-tap-and-hold = drag.
-/// - **2-finger**: Tap = right click, drag = smooth scroll with authentic Apple `phase` + inertial
-///   `momentumPhase`, pinch = local canvas zoom (or Mac `zoomIn`/`zoomOut` toggle).
-/// - **3-finger**: Steady glide = Mac 3-finger drag (`mouseDown` -> `mouseMove` -> `mouseUp`);
-///   fast flick (or swipe when 3-finger drag is disabled) = Mission Control (up), App Exposé (down),
-///   Spaces (left/right).
-/// - **4-finger**: Pinch/grab inward = Launchpad, spread outward = Show Desktop,
-///   4-finger swipe = Mission Control / App Exposé / Spaces.
 public final class MacGestureEngine {
-    // MARK: Configuration
-
     public var sensitivity: Double = 1.25
-    public var naturalScroll: Bool = true
-    public var threeFingerDragEnabled: Bool = true
+    public var naturalScroll = true
+    public var threeFingerDragEnabled = true
     public var touchInputMode: TouchInputMode = .trackpad
-    public var isCanvasZoomed: Bool = false
-    /// Maps a view-space touch point into normalized Mac `[0, 1] × [0, 1]` coordinates for Direct Touch mode.
+    public var isCanvasZoomed = false
     public var directLocationMapper: ((CGPoint) -> CGPoint?)?
-    public var surfaceSize: CGSize = CGSize(width: 400, height: 300)
-
-    /// Current normalized Mac cursor location in `[0.0, 1.0]`.
-    public var cursor: CGPoint = CGPoint(x: 0.5, y: 0.5)
-
-    // MARK: Active Gesture Internal State
+    public var surfaceSize = CGSize(width: 400, height: 300)
+    public var cursor = CGPoint(x: 0.5, y: 0.5)
 
     private enum Mode: Equatable {
-        case idle
-        case singleFingerPending
-        case singleFingerMoving
-        case singleFingerDragging
-        case directScrolling
-        case directLongPressed
-        case heldDrag(anchor: Int)
-        case twoFingerPending
-        case twoFingerScrolling
-        case twoFingerPanning
-        case twoFingerPinching
-        case threeFingerPending
-        case threeFingerDragging
-        case threeFingerSwiped
-        case fourFingerPending
-        case fourFingerTriggered
+        case idle, singleFingerPending, singleFingerMoving, singleFingerDragging
+        case directScrolling, directLongPressed, heldDrag(anchor: Int)
+        case twoFingerPending, twoFingerScrolling, twoFingerPanning, twoFingerPinching
+        case threeFingerPending, threeFingerDragging, threeFingerSwiped
+        case fourFingerPending, fourFingerTriggered
     }
 
     private struct TrackedTouch {
         var id: Int
-        var startLocation: CGPoint
-        var currentLocation: CGPoint
-        var previousLocation: CGPoint
-        var startTime: TimeInterval
-        var lastTime: TimeInterval
+        var startLocation, currentLocation, previousLocation: CGPoint
+        var startTime, lastTime: TimeInterval
     }
 
     private var mode: Mode = .idle
     private var touches: [Int: TrackedTouch] = [:]
-    private var peakTouchCount: Int = 0
+    private var peakTouchCount = 0
     private var gestureStartTime: TimeInterval = 0
-    private var gestureStartCentroid: CGPoint = .zero
-    private var lastCentroid: CGPoint = .zero
-    private var lastFullThreeFingerCentroid: CGPoint = .zero
-    private var maxTouchMovement: Double = 0
-    private var gestureStartSpan: Double = 0
-    private var lastSpan: Double = 0
-    private var gestureStartRadius: Double = 0
-
-    // Double-tap / double-tap-hold detection
-    private var lastTapTime: TimeInterval = -10
-    private var lastTapLocation: CGPoint = .zero
-    private var consecutiveTapCount: Int = 0
-    private var armedDoubleTapDrag: Bool = false
-
-    // Two-finger inertial momentum state
-    private var scrollVelocity: CGPoint = .zero
-    private var lastScrollTime: TimeInterval = 0
+    private var gestureStartCentroid = CGPoint.zero, lastCentroid = CGPoint.zero, lastFullThreeFingerCentroid = CGPoint.zero
+    private var maxTouchMovement: Double = 0, gestureStartSpan: Double = 0, lastSpan: Double = 0, gestureStartRadius: Double = 0
+    private var lastTapTime: TimeInterval = -10, lastTapLocation = CGPoint.zero
+    private var consecutiveTapCount = 0, armedDoubleTapDrag = false
+    private var scrollVelocity = CGPoint.zero, lastScrollTime: TimeInterval = 0
+    private static let tapWindowSec: TimeInterval = 0.30
+    private static let tapSlopPt: Double = 10.0
+    private static let multiTapSlopPt: Double = 14.0
+    private static let doubleTapRadiusPt: Double = 28.0
+    private static let dragSlopPt: Double = 6.5
+    private static let pinchMinSpanPt: Double = 18.0
+    private static let swipeCommitPt: Double = 34.0
     private static let scrollPause: TimeInterval = 0.10
-    private var momentumActive: Bool = false
-    private var momentumBegun: Bool = false
+    private static let minFrameDt: TimeInterval = 0.004
+    private static let scrollGain: Double = 1.65
+    private var momentumActive = false, momentumBegun = false
 
     public var isMomentumActive: Bool { momentumActive }
     public var isDragging: Bool {
@@ -188,365 +122,177 @@ public final class MacGestureEngine {
         }
     }
 
-    /// Starts a MacBook-style hold-to-drag gesture in Trackpad mode, or fires a phone-style right-click in Direct Touch mode.
+    public init() {}
+
+    public func applyPreferences(_ prefs: UserPreferences) {
+        sensitivity = prefs.trackpadSensitivity; naturalScroll = prefs.naturalScroll
+    }
+
+    public func syncRemoteCursor(nx: Double, ny: Double) {
+        cursor = CGPoint(x: JustRemoteProtocol.clamp01(nx), y: JustRemoteProtocol.clamp01(ny))
+    }
+
     public func beginHoldDrag() -> [GestureAction] {
         guard mode == .singleFingerPending, let anchor = touches.keys.first else { return [] }
         if touchInputMode == .direct {
             guard let loc = touches[anchor]?.currentLocation else { return [] }
             let target = resolveDirectPoint(loc)
-            cursor = target
-            mode = .directLongPressed
-            consecutiveTapCount = 0
-            return [
-                .mouseMove(nx: target.x, ny: target.y),
-                .rightClick(nx: target.x, ny: target.y),
-                .haptic(.medium),
-                .visualRipple(nx: target.x, ny: target.y, isRightClick: true)
-            ]
+            cursor = target; mode = .directLongPressed; consecutiveTapCount = 0
+            return [.mouseMove(nx: target.x, ny: target.y), .rightClick(nx: target.x, ny: target.y),
+                    .haptic(.medium), .visualRipple(nx: target.x, ny: target.y, isRightClick: true)]
         }
         mode = .heldDrag(anchor: anchor)
         return [.mouseDown(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.medium)]
     }
 
-    public init() {}
-
-    public func applyPreferences(_ prefs: UserPreferences) {
-        sensitivity = prefs.trackpadSensitivity
-        naturalScroll = prefs.naturalScroll
-    }
-
-    public func syncRemoteCursor(nx: Double, ny: Double) {
-        cursor = CGPoint(x: clamp01(nx), y: clamp01(ny))
-    }
-
-    // MARK: - Touch Lifecycle Entry Points
+    // MARK: - Touch Lifecycle
 
     public func touchesBegan(_ incoming: [TouchSample]) -> [GestureAction] {
         var actions: [GestureAction] = []
-
-        // Any new touch immediately stops residual scroll inertia.
         if momentumActive {
-            momentumActive = false
-            momentumBegun = false
-            scrollVelocity = .zero
-            actions.append(.scroll(
-                nx: cursor.x, ny: cursor.y, dx: 0, dy: 0,
-                phase: .none, momentumPhase: .end
-            ))
+            momentumActive = false; momentumBegun = false; scrollVelocity = .zero
+            actions.append(.scroll(nx: cursor.x, ny: cursor.y, dx: 0, dy: 0, phase: .none, momentumPhase: .end))
         }
-
         let now = incoming.first?.timestamp ?? 0
-
-        // Committed 1-finger drag/long-press or mature 1-finger move/scroll: ignore stray palm/edge grazes
-        // so an accidental 2nd touch never aborts a drag or hijacks into pinch-zoom.
-        if mode == .singleFingerDragging || mode == .directLongPressed {
-            return actions
-        }
+        if mode == .singleFingerDragging || mode == .directLongPressed { return actions }
         if (mode == .singleFingerMoving || mode == .directScrolling),
-           touches.count == 1,
-           incoming.count == 1,
-           ((now - gestureStartTime) > 0.14 || maxTouchMovement > 24.0) {
-            return actions
-        }
+           touches.count == 1, incoming.count == 1, ((now - gestureStartTime) > 0.14 || maxTouchMovement > 24.0) { return actions }
 
         let wasEmpty = touches.isEmpty
-        for sample in incoming {
-            touches[sample.id] = TrackedTouch(
-                id: sample.id,
-                startLocation: sample.location,
-                currentLocation: sample.location,
-                previousLocation: sample.location,
-                startTime: sample.timestamp,
-                lastTime: sample.timestamp
-            )
+        for s in incoming {
+            touches[s.id] = TrackedTouch(id: s.id, startLocation: s.location, currentLocation: s.location,
+                                         previousLocation: s.location, startTime: s.timestamp, lastTime: s.timestamp)
         }
+        peakTouchCount = max(peakTouchCount, touches.count)
+        if case .heldDrag = mode { lastCentroid = currentCentroid(); return actions }
+        if wasEmpty { gestureStartTime = now; armedDoubleTapDrag = false }
 
-        let count = touches.count
-        peakTouchCount = max(peakTouchCount, count)
-
-        if case .heldDrag = mode {
-            // Keep anchor drag active while user adds/lifts a second dragging finger.
-            lastCentroid = currentCentroid()
-            return actions
-        }
-
-        if wasEmpty {
-            gestureStartTime = now
-            armedDoubleTapDrag = false
-        }
-
-        // Transition cleanly upward as additional fingers land within the multi-touch window.
         let centroid = currentCentroid()
-        switch count {
+        switch touches.count {
         case 1:
-            gestureStartCentroid = centroid
-            lastCentroid = centroid
-            maxTouchMovement = 0
-            // Check if this touch immediately follows a tap (for double-tap-and-hold drag).
-            if (now - lastTapTime) <= 0.28,
-               distance(centroid, lastTapLocation) <= 28.0 {
-                armedDoubleTapDrag = true
-            }
+            gestureStartCentroid = centroid; lastCentroid = centroid; maxTouchMovement = 0
+            if (now - lastTapTime) <= Self.tapWindowSec, distance(centroid, lastTapLocation) <= Self.doubleTapRadiusPt { armedDoubleTapDrag = true }
             mode = .singleFingerPending
-
         case 2:
-            if mode == .directScrolling {
-                actions.append(.scroll(
-                    nx: cursor.x, ny: cursor.y, dx: 0, dy: 0,
-                    phase: .cancelled, momentumPhase: .none
-                ))
-                scrollVelocity = .zero
-            }
-            armedDoubleTapDrag = false
-            gestureStartTime = now
-            gestureStartCentroid = centroid
-            lastCentroid = centroid
-            maxTouchMovement = 0
-            for key in touches.keys {
-                if var t = touches[key] {
-                    t.startLocation = t.currentLocation
-                    touches[key] = t
-                }
-            }
-            gestureStartSpan = currentTwoFingerSpan()
-            lastSpan = gestureStartSpan
+            cancelActiveScrollIfNeeded(in: &actions)
+            reanchorMultiTouch(now: now, centroid: centroid, resetTouchStarts: true)
+            gestureStartSpan = currentTwoFingerSpan(); lastSpan = gestureStartSpan
             mode = .twoFingerPending
-
         case 3:
-            if mode == .twoFingerScrolling || mode == .directScrolling {
-                actions.append(.scroll(
-                    nx: cursor.x, ny: cursor.y, dx: 0, dy: 0,
-                    phase: .cancelled, momentumPhase: .none
-                ))
-                scrollVelocity = .zero
-            }
-            armedDoubleTapDrag = false
-            gestureStartTime = now
-            gestureStartCentroid = centroid
-            lastCentroid = centroid
+            cancelActiveScrollIfNeeded(in: &actions)
+            reanchorMultiTouch(now: now, centroid: centroid, resetTouchStarts: true)
             lastFullThreeFingerCentroid = centroid
-            maxTouchMovement = 0
-            for key in touches.keys {
-                if var t = touches[key] {
-                    t.startLocation = t.currentLocation
-                    touches[key] = t
-                }
-            }
             mode = .threeFingerPending
-
         default:
-            if count >= 4 {
-                if mode == .threeFingerDragging {
-                    actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-                } else if mode == .twoFingerScrolling || mode == .directScrolling {
-                    actions.append(.scroll(
-                        nx: cursor.x, ny: cursor.y, dx: 0, dy: 0,
-                        phase: .cancelled, momentumPhase: .none
-                    ))
-                    scrollVelocity = .zero
-                }
-                armedDoubleTapDrag = false
-                gestureStartTime = now
-                gestureStartCentroid = centroid
-                lastCentroid = centroid
-                gestureStartRadius = currentMeanRadius(around: centroid)
-                mode = .fourFingerPending
-            }
+            if mode == .threeFingerDragging { actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left)) }
+            else { cancelActiveScrollIfNeeded(in: &actions) }
+            reanchorMultiTouch(now: now, centroid: centroid, resetTouchStarts: false)
+            gestureStartRadius = currentMeanRadius(around: centroid)
+            mode = .fourFingerPending
         }
-
         return actions
     }
 
     public func touchesMoved(_ incoming: [TouchSample]) -> [GestureAction] {
         guard !incoming.isEmpty else { return [] }
         var actions: [GestureAction] = []
-
-        var maxDt: TimeInterval = 0
-        var latestTime: TimeInterval = gestureStartTime
-        var matchedTracked = false
-        for sample in incoming {
-            guard var existing = touches[sample.id] else { continue }
-            matchedTracked = true
-            let dt = max(sample.timestamp - existing.lastTime, 0.001)
-            maxDt = max(maxDt, dt)
-            latestTime = max(latestTime, sample.timestamp)
-            existing.previousLocation = existing.currentLocation
-            existing.currentLocation = sample.location
-            existing.lastTime = sample.timestamp
-            touches[sample.id] = existing
-            maxTouchMovement = max(maxTouchMovement, distance(sample.location, existing.startLocation))
+        var maxDt: TimeInterval = 0, latestTime = gestureStartTime, matched = false
+        for s in incoming {
+            guard var t = touches[s.id] else { continue }
+            matched = true
+            maxDt = max(maxDt, max(s.timestamp - t.lastTime, 0.001))
+            latestTime = max(latestTime, s.timestamp)
+            t.previousLocation = t.currentLocation; t.currentLocation = s.location; t.lastTime = s.timestamp
+            touches[s.id] = t
+            maxTouchMovement = max(maxTouchMovement, distance(s.location, t.startLocation))
         }
-        guard matchedTracked else { return [] }
+        guard matched else { return [] }
 
         let dt = max(maxDt, 1.0 / 120.0)
         let centroid = currentCentroid()
-        if touches.count == 3 {
-            lastFullThreeFingerCentroid = centroid
-        }
+        if touches.count == 3 { lastFullThreeFingerCentroid = centroid }
         let delta = CGPoint(x: centroid.x - lastCentroid.x, y: centroid.y - lastCentroid.y)
-        let totalDisplacement = CGPoint(x: centroid.x - gestureStartCentroid.x, y: centroid.y - gestureStartCentroid.y)
-        let totalDist = hypot(totalDisplacement.x, totalDisplacement.y)
+        let totalDisp = CGPoint(x: centroid.x - gestureStartCentroid.x, y: centroid.y - gestureStartCentroid.y)
+        let totalDist = hypot(totalDisp.x, totalDisp.y)
 
         switch mode {
         case .singleFingerPending:
-            if totalDist > 6.5 {
-                if armedDoubleTapDrag {
-                    mode = .singleFingerDragging
-                    if touchInputMode == .direct {
-                        let startTarget = resolveDirectPoint(gestureStartCentroid)
-                        cursor = startTarget
-                        actions.append(.mouseMove(nx: startTarget.x, ny: startTarget.y))
-                        actions.append(.mouseDown(nx: startTarget.x, ny: startTarget.y, button: .left))
-                        actions.append(.haptic(.light))
-                        let nextTarget = resolveDirectPoint(centroid)
-                        cursor = nextTarget
-                        actions.append(.mouseMove(nx: nextTarget.x, ny: nextTarget.y))
-                    } else {
-                        actions.append(.mouseDown(nx: cursor.x, ny: cursor.y, button: .left))
-                        actions.append(.haptic(.light))
-                        movePointer(delta: delta, dt: dt, actions: &actions)
-                    }
-                } else if touchInputMode == .direct {
-                    // Phone-intuition Direct Touch: 1-finger drag scrolls smoothly at the touched location.
-                    let anchorPoint = resolveDirectPoint(gestureStartCentroid)
-                    cursor = anchorPoint
-                    mode = .directScrolling
-                    let (sdx, sdy) = computeScrollDelta(delta, direct: true)
-                    lastScrollTime = latestTime
-                    updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
-                    actions.append(.scroll(
-                        nx: cursor.x, ny: cursor.y,
-                        dx: sdx, dy: sdy,
-                        phase: .began, momentumPhase: .none
-                    ))
+            guard totalDist > Self.dragSlopPt else { break }
+            if armedDoubleTapDrag {
+                mode = .singleFingerDragging
+                if touchInputMode == .direct {
+                    let start = resolveDirectPoint(gestureStartCentroid), next = resolveDirectPoint(centroid)
+                    cursor = next
+                    actions += [.mouseMove(nx: start.x, ny: start.y), .mouseDown(nx: start.x, ny: start.y, button: .left),
+                                .haptic(.light), .mouseMove(nx: next.x, ny: next.y)]
                 } else {
-                    mode = .singleFingerMoving
+                    actions += [.mouseDown(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.light)]
                     movePointer(delta: delta, dt: dt, actions: &actions)
                 }
+            } else if touchInputMode == .direct {
+                cursor = resolveDirectPoint(gestureStartCentroid); mode = .directScrolling
+                emitScroll(delta: delta, direct: true, phase: .began, dt: dt, time: latestTime, actions: &actions)
+            } else {
+                mode = .singleFingerMoving
+                movePointer(delta: delta, dt: dt, actions: &actions)
             }
 
-        case .singleFingerMoving:
+        case .singleFingerMoving, .threeFingerDragging:
             movePointer(delta: delta, dt: dt, actions: &actions)
 
         case .singleFingerDragging:
             if touchInputMode == .direct {
-                let nextTarget = resolveDirectPoint(centroid)
-                cursor = nextTarget
-                actions.append(.mouseMove(nx: nextTarget.x, ny: nextTarget.y))
-            } else {
-                movePointer(delta: delta, dt: dt, actions: &actions)
-            }
+                cursor = resolveDirectPoint(centroid)
+                actions.append(.mouseMove(nx: cursor.x, ny: cursor.y))
+            } else { movePointer(delta: delta, dt: dt, actions: &actions) }
 
         case .directScrolling:
-            let (sdx, sdy) = computeScrollDelta(delta, direct: true)
-            if abs(sdx) > 0.01 || abs(sdy) > 0.01 {
-                lastScrollTime = latestTime
-                updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
-                actions.append(.scroll(
-                    nx: cursor.x, ny: cursor.y,
-                    dx: sdx, dy: sdy,
-                    phase: .changed, momentumPhase: .none
-                ))
-            }
-
-        case .directLongPressed:
-            break
+            emitScroll(delta: delta, direct: true, phase: .changed, dt: dt, time: latestTime, actions: &actions)
 
         case .heldDrag(let anchor):
-            // Drive the drag strictly from touches that moved in THIS event (prefer secondary finger over anchor)
-            // so a stationary finger's stale `previousLocation` can never cause phantom pointer jumps.
-            let incomingTracked = incoming.compactMap { touches[$0.id] }
-            let driver: TrackedTouch? = incomingTracked.first(where: { $0.id != anchor })
-                ?? incomingTracked.first(where: { $0.id == anchor })
-            if let driver {
-                let d = CGPoint(
-                    x: driver.currentLocation.x - driver.previousLocation.x,
-                    y: driver.currentLocation.y - driver.previousLocation.y
-                )
-                if abs(d.x) > 0.01 || abs(d.y) > 0.01 {
-                    movePointer(delta: d, dt: dt, actions: &actions)
-                }
+            let moved = incoming.compactMap { touches[$0.id] }
+            if let driver = moved.first(where: { $0.id != anchor }) ?? moved.first(where: { $0.id == anchor }) {
+                let d = CGPoint(x: driver.currentLocation.x - driver.previousLocation.x, y: driver.currentLocation.y - driver.previousLocation.y)
+                if abs(d.x) > 0.01 || abs(d.y) > 0.01 { movePointer(delta: d, dt: dt, actions: &actions) }
             }
 
         case .twoFingerPending:
             guard touches.count == 2 else { break }
             let pair = Array(touches.values)
-            let v0 = CGPoint(
-                x: pair[0].currentLocation.x - pair[0].startLocation.x,
-                y: pair[0].currentLocation.y - pair[0].startLocation.y
-            )
-            let v1 = CGPoint(
-                x: pair[1].currentLocation.x - pair[1].startLocation.x,
-                y: pair[1].currentLocation.y - pair[1].startLocation.y
-            )
-            let d0 = Double(hypot(v0.x, v0.y))
-            let d1 = Double(hypot(v1.x, v1.y))
+            let v0 = CGPoint(x: pair[0].currentLocation.x - pair[0].startLocation.x, y: pair[0].currentLocation.y - pair[0].startLocation.y)
+            let v1 = CGPoint(x: pair[1].currentLocation.x - pair[1].startLocation.x, y: pair[1].currentLocation.y - pair[1].startLocation.y)
+            let d0 = Double(hypot(v0.x, v0.y)), d1 = Double(hypot(v1.x, v1.y))
             let span = distance(pair[0].currentLocation, pair[1].currentLocation)
-            let spanDelta = span - gestureStartSpan
-            let absSpanDelta = abs(spanDelta)
-            let spanRatioDelta = gestureStartSpan > 1.0 ? (absSpanDelta / gestureStartSpan) : 0.0
-            let parallelDot: Double? = (d0 > 6.0 && d1 > 6.0)
-                ? Double(v0.x * v1.x + v0.y * v1.y) / (d0 * d1)
-                : nil
-            let isParallelMotion = (parallelDot ?? 0.0) > 0.55
-            let isOpposingMotion = (parallelDot ?? 0.0) < -0.25
-            let isZoomingInFromRest = !isCanvasZoomed && spanDelta > 0
-            let minPinchPt: Double = isZoomingInFromRest ? 26.0 : 18.0
-            let minPinchRatio: Double = isZoomingInFromRest ? 0.16 : 0.12
-            let radialAlignmentOK: Bool = {
-                if min(d0, d1) >= 6.0 { return true }
-                let maxMove = max(d0, d1)
-                return maxMove > 1.0 && (absSpanDelta / maxMove) >= 0.70
-            }()
+            let spanDelta = span - gestureStartSpan, absSpan = abs(spanDelta)
+            let spanRatio = gestureStartSpan > 1.0 ? absSpan / gestureStartSpan : 0
+            let dot: Double? = (d0 > 6.0 && d1 > 6.0) ? Double(v0.x * v1.x + v0.y * v1.y) / (d0 * d1) : nil
+            let zoomInFromRest = !isCanvasZoomed && spanDelta > 0
+            let radialOK = min(d0, d1) >= 6.0 || (max(d0, d1) > 1.0 && absSpan / max(d0, d1) >= 0.70)
 
-            if absSpanDelta >= minPinchPt
-                && spanRatioDelta >= minPinchRatio
-                && absSpanDelta >= totalDist * 1.15
-                && !isParallelMotion
-                && radialAlignmentOK {
+            if absSpan >= (zoomInFromRest ? Self.pinchMinSpanPt * 1.45 : Self.pinchMinSpanPt), spanRatio >= (zoomInFromRest ? 0.16 : 0.12),
+               absSpan >= totalDist * 1.15, (dot ?? 0) <= 0.55, radialOK {
                 mode = .twoFingerPinching
                 handlePinch(currentSpan: span, center: centroid, actions: &actions)
-            } else if totalDist >= 10.0
-                && absSpanDelta < max(16.0, totalDist * 0.60)
-                && !isOpposingMotion {
+            } else if totalDist >= Self.tapSlopPt, absSpan < max(Self.pinchMinSpanPt - 2.0, totalDist * 0.60), (dot ?? 0) >= -0.25 {
                 if touchInputMode == .direct && isCanvasZoomed {
-                    // When zoomed in during Direct Touch, 2-finger drag pans the zoomed canvas cleanly.
                     mode = .twoFingerPanning
                     actions.append(.canvasPan(dx: Double(delta.x), dy: Double(delta.y)))
                 } else {
-                    if touchInputMode == .direct {
-                        cursor = resolveDirectPoint(gestureStartCentroid)
-                    }
+                    if touchInputMode == .direct { cursor = resolveDirectPoint(gestureStartCentroid) }
                     mode = .twoFingerScrolling
-                    let (sdx, sdy) = computeScrollDelta(delta, direct: touchInputMode == .direct)
-                    lastScrollTime = latestTime
-                    updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
-                    actions.append(.scroll(
-                        nx: cursor.x, ny: cursor.y,
-                        dx: sdx, dy: sdy,
-                        phase: .began, momentumPhase: .none
-                    ))
+                    emitScroll(delta: delta, direct: touchInputMode == .direct, phase: .began, dt: dt, time: latestTime, actions: &actions)
                 }
             }
             lastSpan = span
 
         case .twoFingerPanning:
-            guard touches.count == 2 else { break }
-            if abs(delta.x) > 0.01 || abs(delta.y) > 0.01 {
+            if touches.count == 2, abs(delta.x) > 0.01 || abs(delta.y) > 0.01 {
                 actions.append(.canvasPan(dx: Double(delta.x), dy: Double(delta.y)))
             }
 
         case .twoFingerScrolling:
-            guard touches.count == 2 else { break }
-            let (sdx, sdy) = computeScrollDelta(delta, direct: touchInputMode == .direct)
-            if abs(sdx) > 0.01 || abs(sdy) > 0.01 {
-                lastScrollTime = latestTime
-                updateScrollVelocity(sdx: sdx, sdy: sdy, dt: dt)
-                actions.append(.scroll(
-                    nx: cursor.x, ny: cursor.y,
-                    dx: sdx, dy: sdy,
-                    phase: .changed, momentumPhase: .none
-                ))
+            if touches.count == 2 {
+                emitScroll(delta: delta, direct: touchInputMode == .direct, phase: .changed, dt: dt, time: latestTime, actions: &actions)
             }
 
         case .twoFingerPinching:
@@ -557,65 +303,39 @@ public final class MacGestureEngine {
 
         case .threeFingerPending:
             guard touches.count == 3 else { break }
-            let elapsed = max(latestTime - gestureStartTime, 0.008)
-            let speed = totalDist / elapsed
-
+            let elapsed = max(latestTime - gestureStartTime, 0.008), speed = totalDist / elapsed
             if !threeFingerDragEnabled {
-                if totalDist >= 34.0 {
-                    fireThreeFingerSwipe(dx: totalDisplacement.x, dy: totalDisplacement.y, actions: &actions)
-                    mode = .threeFingerSwiped
+                if totalDist >= Self.swipeCommitPt { fireThreeFingerSwipe(dx: totalDisp.x, dy: totalDisp.y, actions: &actions); mode = .threeFingerSwiped }
+            } else if totalDist >= Self.swipeCommitPt && speed >= 520.0 && elapsed <= 0.22 {
+                fireThreeFingerSwipe(dx: totalDisp.x, dy: totalDisp.y, actions: &actions); mode = .threeFingerSwiped
+            } else if totalDist >= Self.tapSlopPt + 2.0 && elapsed >= 0.085 && speed < 420.0 {
+                mode = .threeFingerDragging
+                if touchInputMode == .direct {
+                    cursor = resolveDirectPoint(gestureStartCentroid)
+                    actions.append(.mouseMove(nx: cursor.x, ny: cursor.y))
                 }
-            } else {
-                // Fast directional flick -> Mac Mission Control / App Exposé / Spaces!
-                if totalDist >= 36.0 && speed >= 520.0 && elapsed <= 0.22 {
-                    fireThreeFingerSwipe(dx: totalDisplacement.x, dy: totalDisplacement.y, actions: &actions)
-                    mode = .threeFingerSwiped
-                } else if totalDist >= 12.0 && elapsed >= 0.085 && speed < 420.0 {
-                    // Steady controlled 3-finger glide -> macOS Three-Finger Drag!
-                    mode = .threeFingerDragging
-                    if touchInputMode == .direct {
-                        let startTarget = resolveDirectPoint(gestureStartCentroid)
-                        cursor = startTarget
-                        actions.append(.mouseMove(nx: startTarget.x, ny: startTarget.y))
-                    }
-                    actions.append(.mouseDown(nx: cursor.x, ny: cursor.y, button: .left))
-                    actions.append(.haptic(.light))
-                    actions.append(.gestureBadge(L10n.tr("三指拖移", "Three-Finger Drag")))
-                    movePointer(delta: delta, dt: dt, actions: &actions)
-                }
+                actions += [.mouseDown(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.light),
+                            .gestureBadge(L10n.tr("三指拖移", "Three-Finger Drag"))]
+                movePointer(delta: delta, dt: dt, actions: &actions)
             }
-
-        case .threeFingerDragging:
-            movePointer(delta: delta, dt: dt, actions: &actions)
 
         case .fourFingerPending:
             guard touches.count >= 4 else { break }
-            let radius = currentMeanRadius(around: centroid)
-            let radiusDelta = radius - gestureStartRadius
-            let radiusRatio = gestureStartRadius > 1.0 ? (radius / gestureStartRadius) : 1.0
-
-            if radiusDelta <= -24.0 || (gestureStartRadius > 30.0 && radiusRatio <= 0.74) {
-                let action: HostAction = .launchpad
-                actions.append(.hostAction(action))
-                actions.append(.haptic(.rigid))
-                actions.append(.gestureBadge(action.displayName))
+            let radius = currentMeanRadius(around: centroid), dR = radius - gestureStartRadius
+            let ratio = gestureStartRadius > 1.0 ? radius / gestureStartRadius : 1.0
+            if dR <= -24.0 || (gestureStartRadius > 30.0 && ratio <= 0.74) {
+                actions += [.hostAction(.launchpad), .haptic(.rigid), .gestureBadge(HostAction.launchpad.displayName)]
                 mode = .fourFingerTriggered
-            } else if radiusDelta >= 24.0 || (gestureStartRadius > 30.0 && radiusRatio >= 1.28) {
-                let action: HostAction = .showDesktop
-                actions.append(.hostAction(action))
-                actions.append(.haptic(.rigid))
-                actions.append(.gestureBadge(action.displayName))
+            } else if dR >= 24.0 || (gestureStartRadius > 30.0 && ratio >= 1.28) {
+                actions += [.hostAction(.showDesktop), .haptic(.rigid), .gestureBadge(HostAction.showDesktop.displayName)]
                 mode = .fourFingerTriggered
-            } else if totalDist >= 46.0 && abs(radiusDelta) < 18.0 {
-                // 4-finger swipe fallback (identical to macOS when 3-finger drag is enabled)
-                fireThreeFingerSwipe(dx: totalDisplacement.x, dy: totalDisplacement.y, actions: &actions)
-                mode = .fourFingerTriggered
+            } else if totalDist >= 46.0 && abs(dR) < 18.0 {
+                fireThreeFingerSwipe(dx: totalDisp.x, dy: totalDisp.y, actions: &actions); mode = .fourFingerTriggered
             }
 
-        case .idle, .threeFingerSwiped, .fourFingerTriggered:
+        case .idle, .directLongPressed, .threeFingerSwiped, .fourFingerTriggered:
             break
         }
-
         lastCentroid = centroid
         return actions
     }
@@ -623,315 +343,177 @@ public final class MacGestureEngine {
     public func touchesEnded(_ ended: [TouchSample]) -> [GestureAction] {
         var actions: [GestureAction] = []
         let now = ended.first?.timestamp ?? gestureStartTime
-        for sample in ended {
-            if var existing = touches[sample.id] {
-                existing.currentLocation = sample.location
-                touches[sample.id] = existing
-                maxTouchMovement = max(maxTouchMovement, distance(sample.location, existing.startLocation))
+        for s in ended {
+            if var t = touches[s.id] {
+                t.currentLocation = s.location; touches[s.id] = t
+                maxTouchMovement = max(maxTouchMovement, distance(s.location, t.startLocation))
             }
         }
         let finalCentroid = currentCentroid()
-        if touches.count == 3 {
-            lastFullThreeFingerCentroid = finalCentroid
-        }
-
+        if touches.count == 3 { lastFullThreeFingerCentroid = finalCentroid }
         var removedAny = false
-        for sample in ended {
-            if touches.removeValue(forKey: sample.id) != nil {
-                removedAny = true
-            }
-        }
+        for s in ended where touches.removeValue(forKey: s.id) != nil { removedAny = true }
         guard removedAny else { return actions }
 
         if case .heldDrag(let anchor) = mode {
             if touches[anchor] == nil || touches.isEmpty {
-                actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-                actions.append(.haptic(.soft))
+                actions += [.mouseUp(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.soft)]
                 consecutiveTapCount = 0
-                if touches.isEmpty {
-                    resetGestureState()
-                } else {
-                    mode = .idle
-                    lastCentroid = currentCentroid()
-                }
-            } else {
-                lastCentroid = currentCentroid()
-            }
+                if touches.isEmpty { resetGestureState() } else { mode = .idle; lastCentroid = currentCentroid() }
+            } else { lastCentroid = currentCentroid() }
             return actions
         }
-
-        // Wait until all fingers have lifted to finalize single-gesture state cleanly.
-        guard touches.isEmpty else {
-            lastCentroid = currentCentroid()
-            return actions
-        }
+        guard touches.isEmpty else { lastCentroid = currentCentroid(); return actions }
 
         let elapsed = now - gestureStartTime
-        let totalDisplacement = CGPoint(
-            x: finalCentroid.x - gestureStartCentroid.x,
-            y: finalCentroid.y - gestureStartCentroid.y
-        )
-        let totalDist = hypot(totalDisplacement.x, totalDisplacement.y)
-
+        let totalDist = distance(finalCentroid, gestureStartCentroid)
         switch mode {
         case .singleFingerPending:
-            if peakTouchCount == 1 && elapsed <= 0.28 && totalDist <= 10.0 {
-                if (now - lastTapTime) <= 0.30 && distance(finalCentroid, lastTapLocation) <= 28.0 {
-                    consecutiveTapCount = min(consecutiveTapCount + 1, 3)
-                } else {
-                    consecutiveTapCount = 1
-                }
-                lastTapTime = now
-                lastTapLocation = finalCentroid
-
+            if peakTouchCount == 1 && elapsed <= Self.tapWindowSec && totalDist <= Self.tapSlopPt {
+                consecutiveTapCount = ((now - lastTapTime) <= Self.tapWindowSec && distance(finalCentroid, lastTapLocation) <= Self.doubleTapRadiusPt)
+                    ? min(consecutiveTapCount + 1, 3) : 1
+                lastTapTime = now; lastTapLocation = finalCentroid
                 if touchInputMode == .direct {
-                    let target = resolveDirectPoint(finalCentroid)
-                    cursor = target
-                    actions.append(.mouseMove(nx: target.x, ny: target.y))
+                    cursor = resolveDirectPoint(finalCentroid)
+                    actions.append(.mouseMove(nx: cursor.x, ny: cursor.y))
                 }
-                actions.append(.click(
-                    nx: cursor.x, ny: cursor.y,
-                    button: .left, clickCount: consecutiveTapCount
-                ))
-                actions.append(.haptic(consecutiveTapCount >= 2 ? .medium : .light))
-                actions.append(.visualRipple(nx: cursor.x, ny: cursor.y, isRightClick: false))
+                actions += [.click(nx: cursor.x, ny: cursor.y, button: .left, clickCount: consecutiveTapCount),
+                            .haptic(consecutiveTapCount >= 2 ? .medium : .light),
+                            .visualRipple(nx: cursor.x, ny: cursor.y, isRightClick: false)]
             }
-
         case .singleFingerDragging:
-            actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-            actions.append(.haptic(.soft))
+            actions += [.mouseUp(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.soft)]
             consecutiveTapCount = 0
-
         case .twoFingerPending:
-            if peakTouchCount == 2 && elapsed <= 0.30 && maxTouchMovement <= 14.0 {
+            if peakTouchCount == 2 && elapsed <= Self.tapWindowSec && maxTouchMovement <= Self.multiTapSlopPt {
                 if touchInputMode == .direct {
-                    let target = resolveDirectPoint(gestureStartCentroid)
-                    cursor = target
-                    actions.append(.mouseMove(nx: target.x, ny: target.y))
+                    cursor = resolveDirectPoint(gestureStartCentroid)
+                    actions.append(.mouseMove(nx: cursor.x, ny: cursor.y))
                 }
-                actions.append(.rightClick(nx: cursor.x, ny: cursor.y))
-                actions.append(.haptic(.medium))
-                actions.append(.visualRipple(nx: cursor.x, ny: cursor.y, isRightClick: true))
+                actions += [.rightClick(nx: cursor.x, ny: cursor.y), .haptic(.medium),
+                            .visualRipple(nx: cursor.x, ny: cursor.y, isRightClick: true)]
             }
-
         case .twoFingerScrolling, .directScrolling:
-            actions.append(.scroll(
-                nx: cursor.x, ny: cursor.y,
-                dx: 0, dy: 0,
-                phase: .ended, momentumPhase: .none
-            ))
-            let speed = hypot(scrollVelocity.x, scrollVelocity.y)
-            if speed >= 45.0 && (now - lastScrollTime) <= Self.scrollPause {
-                momentumActive = true
-                momentumBegun = false
-            } else {
-                scrollVelocity = .zero
-            }
-
+            actions.append(.scroll(nx: cursor.x, ny: cursor.y, dx: 0, dy: 0, phase: .ended, momentumPhase: .none))
+            if hypot(scrollVelocity.x, scrollVelocity.y) >= 45.0 && (now - lastScrollTime) <= Self.scrollPause {
+                momentumActive = true; momentumBegun = false
+            } else { scrollVelocity = .zero }
         case .threeFingerPending:
-            let threeDisp = CGPoint(
-                x: lastFullThreeFingerCentroid.x - gestureStartCentroid.x,
-                y: lastFullThreeFingerCentroid.y - gestureStartCentroid.y
-            )
-            let threeDist = hypot(threeDisp.x, threeDisp.y)
-            // If user lifted after a brisk 3-finger flick that crossed >= 30pt, still fire the swipe!
-            if threeDist >= 30.0 && elapsed <= 0.32 {
-                fireThreeFingerSwipe(dx: threeDisp.x, dy: threeDisp.y, actions: &actions)
-            } else if peakTouchCount == 3 && elapsed < 0.32 && maxTouchMovement < 14.0 {
-                // Clean 3-finger stationary tap anywhere -> toggle native keyboard!
-                actions.append(.toggleKeyboard)
-                actions.append(.haptic(.selection))
-            }
-
+            let d = CGPoint(x: lastFullThreeFingerCentroid.x - gestureStartCentroid.x, y: lastFullThreeFingerCentroid.y - gestureStartCentroid.y)
+            if hypot(d.x, d.y) >= Self.swipeCommitPt - 4.0 && elapsed <= Self.tapWindowSec { fireThreeFingerSwipe(dx: d.x, dy: d.y, actions: &actions) }
+            else if peakTouchCount == 3 && elapsed <= Self.tapWindowSec && maxTouchMovement < Self.multiTapSlopPt { actions += [.toggleKeyboard, .haptic(.selection)] }
         case .threeFingerDragging, .heldDrag:
-            actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-            actions.append(.haptic(.soft))
-
+            actions += [.mouseUp(nx: cursor.x, ny: cursor.y, button: .left), .haptic(.soft)]
         case .twoFingerPinching:
             actions.append(.canvasPinchEnded)
-
-        case .idle, .singleFingerMoving, .directLongPressed, .twoFingerPanning, .threeFingerSwiped, .fourFingerPending, .fourFingerTriggered:
-            break
+        default: break
         }
-
         resetGestureState()
         return actions
     }
 
     public func touchesCancelled(_ cancelled: [TouchSample]) -> [GestureAction] {
-        // Ignore system cancellations of untracked touches (e.g. a rejected palm graze)
-        // while keeping `cancelled.isEmpty` (`cancelInput()`) as a full reset.
-        if !cancelled.isEmpty, !cancelled.contains(where: { touches[$0.id] != nil }) {
-            return []
-        }
+        if !cancelled.isEmpty, !cancelled.contains(where: { touches[$0.id] != nil }) { return [] }
         var actions: [GestureAction] = []
-        if isDragging {
-            actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left))
-        } else if mode == .twoFingerScrolling || mode == .directScrolling {
-            actions.append(.scroll(
-                nx: cursor.x, ny: cursor.y,
-                dx: 0, dy: 0,
-                phase: .cancelled, momentumPhase: .none
-            ))
-        } else if mode == .twoFingerPinching {
-            actions.append(.canvasPinchEnded)
-        }
-        touches.removeAll()
-        momentumActive = false
-        momentumBegun = false
-        scrollVelocity = .zero
+        if isDragging { actions.append(.mouseUp(nx: cursor.x, ny: cursor.y, button: .left)) }
+        else if mode == .twoFingerPinching { actions.append(.canvasPinchEnded) }
+        else { cancelActiveScrollIfNeeded(in: &actions) }
+        touches.removeAll(); momentumActive = false; momentumBegun = false; scrollVelocity = .zero
         resetGestureState()
         return actions
     }
 
-    /// Advances macOS inertial scroll deceleration at 60–120Hz. Call from a display link while `isMomentumActive`.
     public func tickMomentum(dt: TimeInterval) -> [GestureAction] {
         guard momentumActive, dt > 0 else { return [] }
-
-        let dx = scrollVelocity.x * dt
-        let dy = scrollVelocity.y * dt
+        let dx = scrollVelocity.x * dt, dy = scrollVelocity.y * dt
         let decay = pow(0.92, dt / (1.0 / 60.0))
         scrollVelocity = CGPoint(x: scrollVelocity.x * decay, y: scrollVelocity.y * decay)
-
-        let remainingSpeed = hypot(scrollVelocity.x, scrollVelocity.y)
-        if remainingSpeed < 12.0 {
-            momentumActive = false
-            momentumBegun = false
-            scrollVelocity = .zero
-            return [
-                .scroll(
-                    nx: cursor.x, ny: cursor.y,
-                    dx: 0, dy: 0,
-                    phase: .none, momentumPhase: .end
-                )
-            ]
+        if hypot(scrollVelocity.x, scrollVelocity.y) < 12.0 {
+            momentumActive = false; momentumBegun = false; scrollVelocity = .zero
+            return [.scroll(nx: cursor.x, ny: cursor.y, dx: 0, dy: 0, phase: .none, momentumPhase: .end)]
         }
-
         let phase: RemoteMomentumScrollPhase = momentumBegun ? .continue : .begin
         momentumBegun = true
-        return [
-            .scroll(
-                nx: cursor.x, ny: cursor.y,
-                dx: dx, dy: dy,
-                phase: .none, momentumPhase: phase
-            )
-        ]
+        return [.scroll(nx: cursor.x, ny: cursor.y, dx: dx, dy: dy, phase: .none, momentumPhase: phase)]
     }
 
     // MARK: - Private Helpers
 
     private func resetGestureState() {
-        mode = .idle
-        peakTouchCount = 0
-        armedDoubleTapDrag = false
-        maxTouchMovement = 0
-        lastFullThreeFingerCentroid = .zero
+        mode = .idle; peakTouchCount = 0; armedDoubleTapDrag = false; maxTouchMovement = 0; lastFullThreeFingerCentroid = .zero
     }
 
-    private func movePointer(
-        delta: CGPoint,
-        dt: TimeInterval,
-        actions: inout [GestureAction]
-    ) {
-        let w = max(Double(surfaceSize.width), 200.0)
-        let h = max(Double(surfaceSize.height), 150.0)
-        let dist = hypot(Double(delta.x), Double(delta.y))
-        let speed = dist / max(dt, 0.004)
-        // Smooth Apple-like pointer acceleration curve: precision at low speed, swift across big displays.
-        let accel = 1.0 + min(speed / 850.0, 1.35)
-        let scale = sensitivity * accel
+    private func cancelActiveScrollIfNeeded(in actions: inout [GestureAction]) {
+        guard mode == .twoFingerScrolling || mode == .directScrolling else { return }
+        actions.append(.scroll(nx: cursor.x, ny: cursor.y, dx: 0, dy: 0, phase: .cancelled, momentumPhase: .none))
+        scrollVelocity = .zero
+    }
 
-        let dnx = (Double(delta.x) * scale) / w
-        let dny = (Double(delta.y) * scale) / h
+    private func reanchorMultiTouch(now: TimeInterval, centroid: CGPoint, resetTouchStarts: Bool) {
+        armedDoubleTapDrag = false; gestureStartTime = now; gestureStartCentroid = centroid; lastCentroid = centroid; maxTouchMovement = 0
+        if resetTouchStarts {
+            for k in touches.keys {
+                if var t = touches[k] { t.startLocation = t.currentLocation; touches[k] = t }
+            }
+        }
+    }
 
+    private func emitScroll(delta: CGPoint, direct: Bool, phase: RemoteScrollPhase, dt: TimeInterval, time: TimeInterval, actions: inout [GestureAction]) {
+        let sign: Double = (direct || naturalScroll) ? 1.0 : -1.0
+        let sdx = Double(delta.x) * Self.scrollGain * sign, sdy = Double(delta.y) * Self.scrollGain * sign
+        guard phase == .began || abs(sdx) > 0.01 || abs(sdy) > 0.01 else { return }
+        lastScrollTime = time
+        let denom = max(dt, Self.minFrameDt)
+        scrollVelocity = CGPoint(x: scrollVelocity.x * 0.65 + (sdx / denom) * 0.35, y: scrollVelocity.y * 0.65 + (sdy / denom) * 0.35)
+        actions.append(.scroll(nx: cursor.x, ny: cursor.y, dx: sdx, dy: sdy, phase: phase, momentumPhase: .none))
+    }
+
+    private func movePointer(delta: CGPoint, dt: TimeInterval, actions: inout [GestureAction]) {
+        let w = max(Double(surfaceSize.width), 200.0), h = max(Double(surfaceSize.height), 150.0)
+        let speed = hypot(Double(delta.x), Double(delta.y)) / max(dt, Self.minFrameDt)
+        let scale = sensitivity * (1.0 + min(speed / 850.0, 1.35))
         cursor = CGPoint(
-            x: clamp01(Double(cursor.x) + dnx),
-            y: clamp01(Double(cursor.y) + dny)
+            x: JustRemoteProtocol.clamp01(Double(cursor.x) + (Double(delta.x) * scale) / w),
+            y: JustRemoteProtocol.clamp01(Double(cursor.y) + (Double(delta.y) * scale) / h)
         )
         actions.append(.mouseMove(nx: cursor.x, ny: cursor.y))
     }
 
     private func resolveDirectPoint(_ location: CGPoint) -> CGPoint {
         if let mapped = directLocationMapper?(location) {
-            return CGPoint(x: clamp01(Double(mapped.x)), y: clamp01(Double(mapped.y)))
+            return CGPoint(x: JustRemoteProtocol.clamp01(Double(mapped.x)), y: JustRemoteProtocol.clamp01(Double(mapped.y)))
         }
-        let w = max(Double(surfaceSize.width), 1.0)
-        let h = max(Double(surfaceSize.height), 1.0)
-        return CGPoint(x: clamp01(Double(location.x) / w), y: clamp01(Double(location.y) / h))
-    }
-
-    private func computeScrollDelta(_ delta: CGPoint, direct: Bool = false) -> (Double, Double) {
-        // Direct Touch always follows glass/phone scrolling; Trackpad honors `naturalScroll`.
-        let sign: Double = (direct || naturalScroll) ? 1.0 : -1.0
-        let gain = 1.65
-        return (Double(delta.x) * gain * sign, Double(delta.y) * gain * sign)
-    }
-
-    private func updateScrollVelocity(sdx: Double, sdy: Double, dt: TimeInterval) {
-        let instVx = sdx / max(dt, 0.004)
-        let instVy = sdy / max(dt, 0.004)
-        let alpha = 0.35
-        scrollVelocity = CGPoint(
-            x: scrollVelocity.x * (1.0 - alpha) + instVx * alpha,
-            y: scrollVelocity.y * (1.0 - alpha) + instVy * alpha
-        )
+        return CGPoint(x: JustRemoteProtocol.clamp01(Double(location.x) / max(Double(surfaceSize.width), 1.0)),
+                       y: JustRemoteProtocol.clamp01(Double(location.y) / max(Double(surfaceSize.height), 1.0)))
     }
 
     private func handlePinch(currentSpan: Double, center: CGPoint, actions: inout [GestureAction]) {
         guard lastSpan > 1.0 else { return }
         let ratio = currentSpan / lastSpan
-        guard ratio.isFinite, ratio > 0 else { return }
-        actions.append(.canvasPinch(scaleDelta: ratio, center: center))
+        if ratio.isFinite, ratio > 0 { actions.append(.canvasPinch(scaleDelta: ratio, center: center)) }
     }
 
     private func fireThreeFingerSwipe(dx: CGFloat, dy: CGFloat, actions: inout [GestureAction]) {
-        let action: HostAction
-        if abs(dy) >= abs(dx) {
-            action = (dy < 0) ? .missionControl : .appExpose
-        } else {
-            let swipeLeft = dx < 0
-            if naturalScroll {
-                action = swipeLeft ? .spaceRight : .spaceLeft
-            } else {
-                action = swipeLeft ? .spaceLeft : .spaceRight
-            }
-        }
-        actions.append(.hostAction(action))
-        actions.append(.haptic(.rigid))
-        actions.append(.gestureBadge(action.displayName))
+        let action: HostAction = abs(dy) >= abs(dx)
+            ? (dy < 0 ? .missionControl : .appExpose)
+            : ((dx < 0) == naturalScroll ? .spaceRight : .spaceLeft)
+        actions += [.hostAction(action), .haptic(.rigid), .gestureBadge(action.displayName)]
     }
 
     private func currentCentroid() -> CGPoint {
         guard !touches.isEmpty else { return .zero }
-        var sx: CGFloat = 0
-        var sy: CGFloat = 0
-        for t in touches.values {
-            sx += t.currentLocation.x
-            sy += t.currentLocation.y
-        }
-        let n = CGFloat(touches.count)
-        return CGPoint(x: sx / n, y: sy / n)
+        let sum = touches.values.reduce(CGPoint.zero) { CGPoint(x: $0.x + $1.currentLocation.x, y: $0.y + $1.currentLocation.y) }
+        return CGPoint(x: sum.x / CGFloat(touches.count), y: sum.y / CGFloat(touches.count))
     }
 
     private func currentTwoFingerSpan() -> Double {
         let list = Array(touches.values)
-        guard list.count >= 2 else { return 0 }
-        return distance(list[0].currentLocation, list[1].currentLocation)
+        return list.count >= 2 ? distance(list[0].currentLocation, list[1].currentLocation) : 0
     }
 
     private func currentMeanRadius(around centroid: CGPoint) -> Double {
-        guard !touches.isEmpty else { return 0 }
-        let total = touches.values.reduce(0.0) { acc, t in
-            acc + distance(t.currentLocation, centroid)
-        }
-        return total / Double(touches.count)
+        touches.isEmpty ? 0 : touches.values.reduce(0.0) { $0 + distance($1.currentLocation, centroid) } / Double(touches.count)
     }
 
-    private func distance(_ a: CGPoint, _ b: CGPoint) -> Double {
-        Double(hypot(a.x - b.x, a.y - b.y))
-    }
-
-    private func clamp01(_ v: Double) -> Double {
-        JustRemoteProtocol.clamp01(v)
-    }
+    private func distance(_ a: CGPoint, _ b: CGPoint) -> Double { Double(hypot(a.x - b.x, a.y - b.y)) }
 }

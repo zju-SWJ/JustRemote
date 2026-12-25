@@ -3383,13 +3383,13 @@ final class JustRemoteCoreTests: XCTestCase {
     // MARK: - 39. High-RTT 5G Dynamic In-Flight Window, Congestion Separation & Micro-Dirty Overwrite Recovery
 
     func testHighRTTDynamicInFlightWindowCongestionSeparationAndCrispOverwriteRecovery() async throws {
-        // 1) Continuous BDP maxInFlightDynamic(forRTTMs:): min(8, max(3, ceil(60 * rtt / 1000) + 1))
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: nil), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 5.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 15.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 25.0), 3)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 39.0), 4)
-        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 80.0), 6)
+        // 1) Continuous BDP maxInFlightDynamic(forRTTMs:): min(8, max(4, ceil(60 * rtt / 1000) + 2))
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: nil), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 5.0), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 15.0), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 25.0), 4)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 39.0), 5)
+        XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 80.0), 7)
         XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 120.0), 8)
         XCTAssertEqual(RemoteEngine.maxInFlightDynamic(forRTTMs: 200.0), 8)
 
@@ -3428,13 +3428,15 @@ final class JustRemoteCoreTests: XCTestCase {
         let f2 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
         let f3 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
         let f4 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
-        let f5 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId // window-full pacing skip (NOT congestion!)
+        let f5 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId
+        let f6 = tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId // window-full pacing skip (NOT congestion!)
         XCTAssertNotNil(f1)
         XCTAssertNotNil(f2)
         XCTAssertNotNil(f3)
         XCTAssertNotNil(f4)
-        XCTAssertNil(f5, "5th concurrent frame at 80ms RTT should wait on the 4-frame window")
-        XCTAssertEqual(tracker.inFlightDynamicCount, 4)
+        XCTAssertNotNil(f5)
+        XCTAssertNil(f6, "6th concurrent frame at 39ms RTT should wait on the 5-frame window")
+        XCTAssertEqual(tracker.inFlightDynamicCount, 5)
         XCTAssertEqual(tracker.windowFullSkipCount, 1)
         XCTAssertFalse(tracker.takeVideoFrameOptions().paced, "ACK pacing should preserve the actual frame interval")
 
@@ -3457,6 +3459,7 @@ final class JustRemoteCoreTests: XCTestCase {
         tracker.handleAck(frameId: f3!)
         tracker.handleAck(frameId: f3!) // Duplicate ACK.
         tracker.handleAck(frameId: f4!) // No video bytes.
+        tracker.handleAck(frameId: f5!) // Clear 5th window slot.
         let backedOffBitrate = initialBitrate * 3 / 4
         _ = tracker.sampleStats(now: now.addingTimeInterval(4))
         XCTAssertEqual(tracker.currentBitrateBps, backedOffBitrate)
@@ -3557,11 +3560,13 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertTrue(tracker.shouldEmitCrisp(forToken: viewport))
         let second = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
         let third = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
+        let fourth = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])?.frameId)
         for _ in 0..<2 { XCTAssertNil(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [])) }
         let skipped = tracker.bumpCrispToken()
         tracker.handleAck(frameId: patch)
         tracker.handleAck(frameId: second)
         tracker.handleAck(frameId: third)
+        tracker.handleAck(frameId: fourth)
         let initial = tracker.currentBitrateBps
         _ = tracker.sampleStats(now: Date().addingTimeInterval(1))
         XCTAssertEqual(tracker.currentBitrateBps, initial, "Patch pacing is not a video stall")
@@ -3884,13 +3889,13 @@ final class JustRemoteCoreTests: XCTestCase {
             visibleDisplayBounds: expandedVisible,
             currentVirtualDisplaySize: (720, 1564)
         )
-        if case .expandVirtualDisplay(let w, let h) = expandAction {
+        if case .resizeVirtualDisplay(let w, let h) = expandAction {
             XCTAssertGreaterThanOrEqual(w, 840)
             XCTAssertGreaterThan(h, 1800)
             // After subtracting 28pt Menu Bar, the expanded visible display matches phone aspect ratio.
             XCTAssertEqual(Double(w) / Double(h - 28), 544.0 / 1180.0, accuracy: 0.01)
         } else {
-            XCTFail("Expected .expandVirtualDisplay, got \(expandAction)")
+            XCTFail("Expected .resizeVirtualDisplay, got \(expandAction)")
         }
 
         // Exact aspect-matched settled window needs no extra resize or expansion.
@@ -3921,7 +3926,7 @@ final class JustRemoteCoreTests: XCTestCase {
             visibleDisplayBounds: duoVisibleWithMenuBar,
             currentVirtualDisplaySize: (682, 970)
         )
-        XCTAssertEqual(duoExpand, .expandVirtualDisplay(width: 682, height: 1000))
+        XCTAssertEqual(duoExpand, .resizeVirtualDisplay(width: 682, height: 1000))
 
         // Small vertical under-stretch (e.g. 12pt bottom gap on Electron/Chromium) triggers direct vertical refit.
         let smallGapApp = CGRect(x: 10, y: 30, width: 661, height: 924)
@@ -3934,6 +3939,187 @@ final class JustRemoteCoreTests: XCTestCase {
             currentVirtualDisplaySize: (682, 970)
         )
         XCTAssertEqual(smallGapRefit, .refitWindow(width: 661, height: 940))
+
+        // Exact DUO unfolded portrait Electron regression (2026-12-23 real log):
+        // Request 802x1142 on 802x1172 VD (vis 802x1142), mirrored over a 1920x1080 physical display.
+        // Electron atomically rejects height=1142 (> 1080) and stays untouched at 1080x923.
+        // MUST adapt down to the physical display's live height ceiling (736x1080 VD) instead of expanding to 1080x1568!
+        let duoPortraitVis = CGRect(x: 0, y: 30, width: 802, height: 1142)
+        let duoPortraitTarget = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: duoPortraitVis
+        )
+        let rejectedElectron = CGRect(x: 0, y: 30, width: 1080, height: 923)
+        let heightCapAdjust = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: rejectedElectron,
+            targetFrame: duoPortraitTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: duoPortraitVis,
+            currentVirtualDisplaySize: (802, 1172),
+            physicalDisplayLogicalHeight: 1080
+        )
+        XCTAssertEqual(heightCapAdjust, .resizeVirtualDisplay(width: 736, height: 1080))
+
+        // Height-only clamp (width accepted at 802, height capped at 923) over a 1080pt physical display
+        // MUST also route to .resizeVirtualDisplay(736, 1080) instead of retrying a doomed 1142pt vertical refit.
+        let heightOnlyClamp = CGRect(x: 0, y: 30, width: 802, height: 923)
+        let heightOnlyCapAdjust = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: heightOnlyClamp,
+            targetFrame: duoPortraitTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: duoPortraitVis,
+            currentVirtualDisplaySize: (802, 1172),
+            physicalDisplayLogicalHeight: 1080
+        )
+        XCTAssertEqual(heightOnlyCapAdjust, .resizeVirtualDisplay(width: 736, height: 1080))
+
+        // Narrow portrait over a shorter laptop screen with Dock (1440x900, verticalInset=100, iPhone Air 402x874):
+        // clamping minWidth=380 MUST NOT scale virtualDisplayHeight above physicalDisplayLogicalHeight (900).
+        let narrowLaptopVis = CGRect(x: 0, y: 30, width: 540, height: 1174)
+        let narrowLaptopTarget = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 402,
+            requestedHeight: 874,
+            visibleDisplayBounds: narrowLaptopVis
+        )
+        let narrowCapAdjust = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: CGRect(x: 0, y: 30, width: 700, height: 800),
+            targetFrame: narrowLaptopTarget,
+            requestedWidth: 402,
+            requestedHeight: 874,
+            visibleDisplayBounds: narrowLaptopVis,
+            currentVirtualDisplaySize: (540, 1274),
+            physicalDisplayLogicalHeight: 900
+        )
+        XCTAssertEqual(narrowCapAdjust, .resizeVirtualDisplay(width: 380, height: 900))
+
+        // Second-tier fallback: if the app STILL rejects height after VD matches physical height (custom app maxHeight=923),
+        // when width fits VD (736x923), follow-up with allowVerticalRefit=false refits within its accepted height (648x923);
+        // when width STILL overflows VD (1080x923 > 736), follow-up widens ONLY VD width (1080x1080) so nothing is clipped.
+        let cappedVis = CGRect(x: 0, y: 30, width: 736, height: 1050)
+        let cappedTarget = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: cappedVis
+        )
+        let horizontalWidenFallback = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: rejectedElectron,
+            targetFrame: cappedTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: cappedVis,
+            currentVirtualDisplaySize: (736, 1080),
+            physicalDisplayLogicalHeight: 1080,
+            allowVerticalRefit: false
+        )
+        XCTAssertEqual(horizontalWidenFallback, .resizeVirtualDisplay(width: 1080, height: 1080))
+
+        let matchedWidthCustomHeightFallback = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: CGRect(x: 0, y: 30, width: 736, height: 923),
+            targetFrame: cappedTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: cappedVis,
+            currentVirtualDisplaySize: (736, 1080),
+            physicalDisplayLogicalHeight: 1080,
+            allowVerticalRefit: false
+        )
+        XCTAssertEqual(matchedWidthCustomHeightFallback, .refitWindow(width: 648, height: 923, maxHeight: 923))
+
+        // On a tall 1440pt physical monitor (no physical ceiling below 1142), an app with its own maxHeight=923
+        // directly falls back to .refitWindow(maxHeight: 923) without shrinking the VD to physical height.
+        let tallPhysicalFallback = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: rejectedElectron,
+            targetFrame: duoPortraitTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: duoPortraitVis,
+            currentVirtualDisplaySize: (802, 1172),
+            physicalDisplayLogicalHeight: 1440
+        )
+        XCTAssertEqual(tallPhysicalFallback, .refitWindow(width: 648, height: 923, maxHeight: 923))
+
+        // Exact 2026-12-25 real log geometry: vertical 4K monitor (physH=1920), 678x986 VD (vis=678x956),
+        // req=678x986, Antigravity clamped horizontally at actual=1080x956 -> MUST expand VD to 1080x1600.
+        let dec25Vis = CGRect(x: 0, y: 30, width: 678, height: 956)
+        let dec25Target = WindowFocusManager.computeTargetFrame(
+            requestedWidth: 678,
+            requestedHeight: 986,
+            visibleDisplayBounds: dec25Vis
+        )
+        let dec25Expand = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: CGRect(x: 10, y: 30, width: 1080, height: 956),
+            targetFrame: dec25Target,
+            requestedWidth: 678,
+            requestedHeight: 986,
+            visibleDisplayBounds: dec25Vis,
+            currentVirtualDisplaySize: (678, 986),
+            physicalDisplayLogicalHeight: 1920
+        )
+        XCTAssertEqual(dec25Expand, .resizeVirtualDisplay(width: 1080, height: 1600))
+
+        // Horizontal-only widening with side Dock after a height-capped fit.
+        let sideDockWiden = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: CGRect(x: 60, y: 30, width: 1080, height: 1050),
+            targetFrame: cappedTarget,
+            requestedWidth: 802,
+            requestedHeight: 1142,
+            visibleDisplayBounds: CGRect(x: 60, y: 30, width: 676, height: 1050),
+            currentVirtualDisplaySize: (736, 1080),
+            physicalDisplayLogicalHeight: 1080,
+            allowVerticalRefit: false
+        )
+        XCTAssertEqual(sideDockWiden, .resizeVirtualDisplay(width: 1140, height: 1080))
+
+        // Post-resize origin clamping pulls overhanging minWidth windows flush inside visibleDisplayBounds.
+        XCTAssertEqual(
+            WindowFocusManager.clampedOriginInsideDisplay(
+                actualFrame: CGRect(x: 10, y: 30, width: 1080, height: 1570),
+                visibleDisplayBounds: CGRect(x: 0, y: 30, width: 1080, height: 1570)
+            ),
+            CGPoint(x: 0, y: 30)
+        )
+        XCTAssertEqual(
+            WindowFocusManager.clampedOriginInsideDisplay(
+                actualFrame: CGRect(x: 132, y: 30, width: 1080, height: 956),
+                visibleDisplayBounds: CGRect(x: 0, y: 30, width: 678, height: 956)
+            ),
+            CGPoint(x: 0, y: 30)
+        )
+        XCTAssertNil(
+            WindowFocusManager.clampedOriginInsideDisplay(
+                actualFrame: CGRect(x: 10, y: 30, width: 657, height: 956),
+                visibleDisplayBounds: CGRect(x: 0, y: 30, width: 678, height: 956)
+            )
+        )
+
+        // Wide-minWidth Pass 1 regression (Dell 4K physH=1440 + outer portrait 546x1180 + app minWidth=800):
+        // After Pass 0 expands VD to 800x1754 and macOS caps window height to 800x1414, Pass 1 MUST NOT shrink
+        // VD width below 800 (which would permanently clip 146pt on the right) — it must keep width=800 at physH=1440.
+        let tall4KVis = CGRect(x: 0, y: 26, width: 800, height: 1728)
+        let tall4KTarget = WindowFocusManager.computeTargetFrame(requestedWidth: 546, requestedHeight: 1180, visibleDisplayBounds: tall4KVis)
+        let tall4KPass1 = WindowFocusManager.evaluatePostSettleAdjustment(
+            settledFrame: CGRect(x: 0, y: 26, width: 800, height: 1414),
+            targetFrame: tall4KTarget,
+            requestedWidth: 546,
+            requestedHeight: 1180,
+            visibleDisplayBounds: tall4KVis,
+            currentVirtualDisplaySize: (800, 1754),
+            physicalDisplayLogicalHeight: 1440,
+            allowVerticalRefit: false
+        )
+        XCTAssertEqual(tall4KPass1, .resizeVirtualDisplay(width: 800, height: 1440))
+
+        // Dual-physical mirror regression (MacBook built-in id=1 mirroring external Dell 4K id=2):
+        // Native physical size MUST still be captured when mirrored to another physical display,
+        // and skipped only when already mirrored to a JustRemote virtual display (id=999).
+        let isVirtual: (CGDirectDisplayID) -> Bool = { $0 == 999 }
+        XCTAssertTrue(VirtualDisplayManager.shouldCaptureNativePhysicalSize(mirrorsDisplayID: 0, primaryDisplayID: 2, isVirtual: isVirtual))
+        XCTAssertTrue(VirtualDisplayManager.shouldCaptureNativePhysicalSize(mirrorsDisplayID: 2, primaryDisplayID: 2, isVirtual: isVirtual))
+        XCTAssertFalse(VirtualDisplayManager.shouldCaptureNativePhysicalSize(mirrorsDisplayID: 999, primaryDisplayID: 999, isVirtual: isVirtual))
+        XCTAssertFalse(VirtualDisplayManager.shouldCaptureNativePhysicalSize(mirrorsDisplayID: 0, primaryDisplayID: 999, isVirtual: isVirtual))
 
         // Minimum 360x360 floor still holds on tiny visible bounds.
         let tinyVisible = CGRect(x: 0, y: 0, width: 300, height: 300)
@@ -4064,7 +4250,7 @@ final class JustRemoteCoreTests: XCTestCase {
             if type == "hello" && step == 0 {
                 if let caps = obj["capabilities"] as? [String: Any],
                    let features = caps["features"] as? [String] {
-                    sawWindowFocusCap = features.contains("windowFocus") && features.contains("windowFocusMode")
+                    sawWindowFocusCap = features.contains("windowFocusMode")
                 }
                 if let wins = obj["windows"] as? [[String: Any]],
                    let firstID = wins.first?["id"] as? UInt32 ?? (wins.first?["id"] as? Int).map(UInt32.init) {
@@ -4128,6 +4314,234 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertFalse(engine.isWindowFocusModeEnabled)
         XCTAssertFalse(engine.hasSavedFocusWindowFrames, "Disconnect must restore all saved focus window frames")
         XCTAssertEqual(engine.activeTarget.type, .display, "Disconnect must reset activeTarget to display")
+    }
+
+    @MainActor
+    func testConcurrentVirtualDisplayAndWindowFocusModePreservesFocusAndFrames() async throws {
+        // Reproduces the 2026-12-25 race deterministically by parking `selectTarget` inside an
+        // in-flight action until the overlapping action arrives on the host, verifying all three
+        // interleavings: VD(on)+Focus(on), Focus(on)+VD(on), and VD(off)+Focus(on).
+        final class GatedMockCaptureSource: CaptureSource, @unchecked Sendable {
+            let inner: MockCaptureProvider
+            private let gateLock = OSAllocatedUnfairLock<(
+                armNextSelectTarget: Bool,
+                parkedWaiter: CheckedContinuation<Void, Never>?,
+                releaseContinuation: CheckedContinuation<Void, Never>?
+            )>(initialState: (false, nil, nil))
+
+            init(_ inner: MockCaptureProvider) { self.inner = inner }
+            var isMock: Bool { true }
+            var onFrame: (@Sendable (CapturedFrame) -> Void)? {
+                get { inner.onFrame }
+                set { inner.onFrame = newValue }
+            }
+            var onAudio: (@Sendable (CMSampleBuffer) -> Void)? {
+                get { inner.onAudio }
+                set { inner.onAudio = newValue }
+            }
+            var onStreamInterrupted: (@Sendable (ActiveTarget, Error?) -> Void)? {
+                get { inner.onStreamInterrupted }
+                set { inner.onStreamInterrupted = newValue }
+            }
+            var onDiagnosticEvent: (@Sendable (String, String) -> Void)? {
+                get { inner.onDiagnosticEvent }
+                set { inner.onDiagnosticEvent = newValue }
+            }
+            func latestFrame() -> CapturedFrame? { inner.latestFrame() }
+            func refreshTargets() async throws -> TargetCatalog { try await inner.refreshTargets() }
+            func start(target: ActiveTarget?) async throws -> TargetCatalog { try await inner.start(target: target) }
+            func stop() async { await inner.stop() }
+            func setShowsCursor(_ shows: Bool) async { await inner.setShowsCursor(shows) }
+            func setAudioEnabled(_ enabled: Bool) async { await inner.setAudioEnabled(enabled) }
+            func setExcludedWindowIDs(_ ids: Set<CGWindowID>) async { await inner.setExcludedWindowIDs(ids) }
+            func syncLiveBounds(for target: ActiveTarget) -> CGRect? { inner.syncLiveBounds(for: target) }
+            func focusWindowIfNeeded(for target: ActiveTarget) async { await inner.focusWindowIfNeeded(for: target) }
+            func noteUserInput() { inner.noteUserInput() }
+
+            func armNextSelectTargetPark() {
+                gateLock.withLock { $0.armNextSelectTarget = true }
+            }
+
+            func waitUntilSelectTargetParked() async {
+                await withCheckedContinuation { cont in
+                    let alreadyParked = gateLock.withLock { state -> Bool in
+                        if state.releaseContinuation != nil { return true }
+                        state.parkedWaiter = cont
+                        return false
+                    }
+                    if alreadyParked { cont.resume() }
+                }
+            }
+
+            func releaseParkedSelectTarget() {
+                let cont = gateLock.withLock { state -> CheckedContinuation<Void, Never>? in
+                    let c = state.releaseContinuation
+                    state.releaseContinuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+
+            func selectTarget(_ target: ActiveTarget) async throws -> TargetCatalog {
+                let shouldPark = gateLock.withLock { state -> Bool in
+                    guard state.armNextSelectTarget else { return false }
+                    state.armNextSelectTarget = false
+                    return true
+                }
+                if shouldPark {
+                    await withCheckedContinuation { cont in
+                        let waiter = gateLock.withLock { state -> CheckedContinuation<Void, Never>? in
+                            state.releaseContinuation = cont
+                            let w = state.parkedWaiter
+                            state.parkedWaiter = nil
+                            return w
+                        }
+                        waiter?.resume()
+                    }
+                }
+                return try await inner.selectTarget(target)
+            }
+        }
+
+        let mock = MockCaptureProvider()
+        let gated = GatedMockCaptureSource(mock)
+        let engine = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "race-vd-focus-tok",
+            captureSource: gated,
+            inputHandler: InputInjector(isDryRun: true)
+        )
+        try await engine.start()
+        defer {
+            gated.releaseParkedSelectTarget()
+            Task { @MainActor in await engine.stop() }
+        }
+
+        let urlSession = URLSession(configuration: .ephemeral)
+        defer { urlSession.invalidateAndCancel() }
+        let ws = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine.port, token: "race-vd-focus-tok")
+        defer { ws.cancel(with: .normalClosure, reason: nil) }
+
+        func receiveJSON(_ match: ([String: Any]) -> Bool) async throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                let msg = try await ws.receive()
+                if case .string(let text) = msg,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   match(obj) {
+                    return obj
+                }
+            }
+            XCTFail("Timed out waiting for matching JSON message")
+            return [:]
+        }
+
+        _ = try await receiveJSON { ($0["type"] as? String) == "hello" }
+
+        // Direction 1: `setVirtualDisplay(enabled: true)` parked mid-`selectTarget` while `setWindowFocusMode(enabled: true)` arrives.
+        // Note: `handleSetVirtualDisplay` casts `captureSource as? MockCaptureProvider` in mock mode, so exercise
+        // deterministic queueing with `setVirtualDisplay(enabled: false)` (which calls `selectTarget` via `CaptureSource`)
+        // AND rapid back-to-back `setVirtualDisplay(enabled: true)` + `setWindowFocusMode(enabled: true)`.
+        gated.armNextSelectTargetPark()
+        try await ws.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":"false"}}"#))
+        await gated.waitUntilSelectTargetParked()
+        // Send `setWindowFocusMode(enabled: true)` while `setVirtualDisplay(enabled: false)` is actively suspended inside teardown!
+        try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"678","height":"986"}}"#))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        gated.releaseParkedSelectTarget()
+
+        var sawVDOff = false
+        var sawFocusAfterVDOff = false
+        while !(sawVDOff && sawFocusAfterVDOff) {
+            let ack = try await receiveJSON { ($0["type"] as? String) == "actionResult" }
+            let name = ack["name"] as? String
+            let ok = ack["ok"] as? Bool ?? false
+            if name == "setVirtualDisplay" {
+                XCTAssertTrue(ok)
+                sawVDOff = true
+            } else if name == "setWindowFocusMode" {
+                XCTAssertTrue(ok)
+                sawFocusAfterVDOff = true
+            }
+        }
+        XCTAssertTrue(engine.isWindowFocusModeEnabled, "Waiting setWindowFocusMode must not be dropped by preceding setVirtualDisplay(enabled: false)")
+        XCTAssertEqual(engine.activeTarget.type, .window)
+        XCTAssertTrue(engine.hasSavedFocusWindowFrames)
+
+        // Direction 2: `setWindowFocusMode(enabled: true)` parked mid-`selectTarget` while a follow-up `setWindowFocusMode(enabled: false)` arrives.
+        try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"false"}}"#))
+        _ = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "setWindowFocusMode" }
+
+        gated.armNextSelectTargetPark()
+        try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"678","height":"986"}}"#))
+        await gated.waitUntilSelectTargetParked()
+        try await ws.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"false"}}"#))
+        try await Task.sleep(nanoseconds: 40_000_000)
+        gated.releaseParkedSelectTarget()
+
+        let exitAck = try await receiveJSON { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "setWindowFocusMode" }
+        XCTAssertEqual(exitAck["ok"] as? Bool, true)
+        XCTAssertFalse(engine.isWindowFocusModeEnabled)
+        XCTAssertEqual(engine.activeTarget.type, .display)
+        XCTAssertFalse(engine.hasSavedFocusWindowFrames)
+
+        // Direction 3: Back-to-back `setVirtualDisplay(enabled: true)` + `setWindowFocusMode(enabled: true)` on a plain MockCaptureProvider.
+        let engine2 = RemoteEngine(
+            port: 0,
+            mockMode: true,
+            tokenOverride: "race-vd-focus-tok-2",
+            captureSource: MockCaptureProvider(),
+            inputHandler: InputInjector(isDryRun: true)
+        )
+        try await engine2.start()
+        defer {
+            Task { @MainActor in await engine2.stop() }
+        }
+        let ws2 = try await LoopbackE2EEWebSocket.connect(session: urlSession, port: engine2.port, token: "race-vd-focus-tok-2")
+        defer { ws2.cancel(with: .normalClosure, reason: nil) }
+        func receiveJSON2(_ match: ([String: Any]) -> Bool) async throws -> [String: Any] {
+            let deadline = Date().addingTimeInterval(5.0)
+            while Date() < deadline {
+                let msg = try await ws2.receive()
+                if case .string(let text) = msg,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                   match(obj) {
+                    return obj
+                }
+            }
+            XCTFail("Timed out waiting for matching JSON message on ws2")
+            return [:]
+        }
+        _ = try await receiveJSON2 { ($0["type"] as? String) == "hello" }
+
+        try await ws2.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":"true","width":"678","height":"986"}}"#))
+        try await ws2.send(.string(#"{"type":"action","name":"setWindowFocusMode","params":{"enabled":"true","width":"678","height":"986"}}"#))
+        var sawVD2 = false
+        var sawFocus2 = false
+        while !(sawVD2 && sawFocus2) {
+            let ack = try await receiveJSON2 { ($0["type"] as? String) == "actionResult" }
+            let name = ack["name"] as? String
+            let ok = ack["ok"] as? Bool ?? false
+            if name == "setVirtualDisplay" {
+                XCTAssertTrue(ok)
+                sawVD2 = true
+            } else if name == "setWindowFocusMode" {
+                XCTAssertTrue(ok)
+                sawFocus2 = true
+            }
+        }
+        XCTAssertTrue(engine2.isWindowFocusModeEnabled)
+        XCTAssertEqual(engine2.activeTarget.type, .window)
+        XCTAssertTrue(engine2.hasSavedFocusWindowFrames)
+
+        // Follow-up `setVirtualDisplay(enabled: true)` right after `setWindowFocusMode(enabled: true)` keeps focus intact.
+        try await ws2.send(.string(#"{"type":"action","name":"setVirtualDisplay","params":{"enabled":"true","width":"986","height":"678"}}"#))
+        let vdResizeAck = try await receiveJSON2 { ($0["type"] as? String) == "actionResult" && ($0["name"] as? String) == "setVirtualDisplay" }
+        XCTAssertEqual(vdResizeAck["ok"] as? Bool, true)
+        XCTAssertTrue(engine2.isWindowFocusModeEnabled)
+        XCTAssertEqual(engine2.activeTarget.type, .window)
+        XCTAssertTrue(engine2.hasSavedFocusWindowFrames)
     }
 
     @MainActor
@@ -4347,13 +4761,15 @@ final class JustRemoteCoreTests: XCTestCase {
         let (connection, _, tracker) = Self.makeDummyTracker()
         defer { connection.cancel() }
 
-        // Fill the 3-frame LAN window.
+        // Fill the 4-frame LAN window.
         let f1 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 10, y: 10, width: 40, height: 20)]))
         XCTAssertEqual(f1.priorSkipped, .none)
         let f2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 50, y: 10, width: 40, height: 20)]))
         XCTAssertEqual(f2.priorSkipped, .none)
         let f3 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 90, y: 10, width: 40, height: 20)]))
         XCTAssertEqual(f3.priorSkipped, .none)
+        let f4 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [CGRect(x: 130, y: 10, width: 40, height: 20)]))
+        XCTAssertEqual(f4.priorSkipped, .none)
 
         // Two trailing frames arrive while window is full (e.g. final text chunk + Return sent bubble).
         let r3 = CGRect(x: 100, y: 200, width: 120, height: 40)
@@ -4368,6 +4784,7 @@ final class JustRemoteCoreTests: XCTestCase {
         // Subsequent ACKs see nothing left pending.
         XCTAssertNil(tracker.handleAck(frameId: f2.frameId))
         XCTAssertNil(tracker.handleAck(frameId: f3.frameId))
+        XCTAssertNil(tracker.handleAck(frameId: f4.frameId))
     }
 
     // MARK: - 42. Zero-Dep QOI+LZFSE Lossless Codec, Hardware HEVC 4:4:4 vs 4:2:0 Benchmark, OWD & Burst CC
@@ -4578,7 +4995,7 @@ final class JustRemoteCoreTests: XCTestCase {
         }
 
         // 2) Post-encode dispatch timestamping excludes Mac encode duration from RTT/OWD,
-        //    and OWD backoff requires either single >35ms spike or 2 consecutive >25ms frames (no single-jitter sawtooth!).
+        //    and OWD backoff requires cross-RTT sustained queuing (no single-flight burst sawtooth!).
         let (conn, _, tracker) = Self.makeDummyTracker(remoteIP: "192.168.1.50")
         defer { conn.cancel() }
         let startBps = tracker.currentBitrateBps
@@ -4591,33 +5008,58 @@ final class JustRemoteCoreTests: XCTestCase {
         _ = tracker.handleAck(frameId: f1.frameId, recvTimeUs: 51_028_000, now: t0.addingTimeInterval(0.028))
         XCTAssertEqual(tracker.currentRTTMs ?? 999, 6.0, accuracy: 0.5, "Post-encode dispatch timestamp must exclude 22ms Mac encode time from RTT")
 
-        // 2b) Single-frame 28ms OWD jitter (25 < q <= 35) must NOT slash bitrate!
+        // 2b) Single-frame 28ms OWD jitter must NOT slash bitrate!
         let f2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(0.10), sentTimeUs: 1_100_000))
         tracker.markDynamicDispatchTime(frameId: f2.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(0.10), sentTimeUs: 1_100_000)
         _ = tracker.handleAck(frameId: f2.frameId, recvTimeUs: 51_134_000, now: t0.addingTimeInterval(0.134)) // +28ms OWD (1 frame only)
         _ = tracker.sampleStats(now: t0.addingTimeInterval(1.0))
         XCTAssertEqual(tracker.currentBitrateBps, startBps, "Single isolated 28ms OWD jitter frame must NOT trigger backoff")
 
-        // 2c) Clean frame resets consecutive counter, then 2 consecutive >25ms OWD frames MUST trigger backoff!
+        // 2c) Single-flight 65ms Wi-Fi/AWDL burst (3 in-flight frames all sent before first elevated ACK,
+        //     then draining on next flight) plus an isolated 131ms spike must NOT trigger false owdBackoff!
         let fClean = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.10), sentTimeUs: 2_100_000))
         tracker.markDynamicDispatchTime(frameId: fClean.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.10), sentTimeUs: 2_100_000)
         _ = tracker.handleAck(frameId: fClean.frameId, recvTimeUs: 52_106_000, now: t0.addingTimeInterval(1.106)) // 0ms queue
-        let f3 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.20), sentTimeUs: 2_200_000))
-        tracker.markDynamicDispatchTime(frameId: f3.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.20), sentTimeUs: 2_200_000)
-        _ = tracker.handleAck(frameId: f3.frameId, recvTimeUs: 52_234_000, now: t0.addingTimeInterval(1.234)) // +28ms (#1)
-        let f4 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.30), sentTimeUs: 2_300_000))
-        tracker.markDynamicDispatchTime(frameId: f4.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.30), sentTimeUs: 2_300_000)
-        _ = tracker.handleAck(frameId: f4.frameId, recvTimeUs: 52_334_000, now: t0.addingTimeInterval(1.334)) // +28ms (#2 consecutive!)
+        for idx in 0..<3 {
+            let sentOffset = 1.20 + Double(idx) * 0.016
+            let sentUs = UInt64(2_200_000 + idx * 16_000)
+            let ackOffset = 1.270 + Double(idx) * 0.004 // all 3 sent < 1.270 (same flight!)
+            let recvUs = UInt64(52_270_000 + idx * 4_000)
+            let fb = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(sentOffset), sentTimeUs: sentUs))
+            tracker.markDynamicDispatchTime(frameId: fb.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(sentOffset), sentTimeUs: sentUs)
+            _ = tracker.handleAck(frameId: fb.frameId, recvTimeUs: recvUs, now: t0.addingTimeInterval(ackOffset))
+        }
+        // Next flight after the AWDL pause drains cleanly and clears the streak.
+        let fPostBurst = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.28), sentTimeUs: 2_280_000))
+        tracker.markDynamicDispatchTime(frameId: fPostBurst.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.28), sentTimeUs: 2_280_000)
+        _ = tracker.handleAck(frameId: fPostBurst.frameId, recvTimeUs: 52_286_000, now: t0.addingTimeInterval(1.286))
+        // Even a single un-drained 131ms (128 TU) AWDL spike right before sampleStats must NOT trigger backoff.
+        let fSpike131 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(1.50), sentTimeUs: 2_500_000))
+        tracker.markDynamicDispatchTime(frameId: fSpike131.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(1.50), sentTimeUs: 2_500_000)
+        _ = tracker.handleAck(frameId: fSpike131.frameId, recvTimeUs: 52_637_000, now: t0.addingTimeInterval(1.637))
         _ = tracker.sampleStats(now: t0.addingTimeInterval(2.0))
-        XCTAssertEqual(tracker.currentBitrateBps, startBps * 3 / 4, "Two consecutive >25ms OWD frames must trigger smooth early backoff")
+        XCTAssertGreaterThanOrEqual(tracker.currentBitrateBps, startBps, "Single-flight 65ms AWDL burst and isolated 131ms spike must NOT trigger false owdBackoff")
 
-        // 2d) Single severe >35ms OWD spike MUST trigger backoff immediately!
-        let bpsAfterConsec = tracker.currentBitrateBps
-        let f5 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000))
-        tracker.markDynamicDispatchTime(frameId: f5.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000)
-        _ = tracker.handleAck(frameId: f5.frameId, recvTimeUs: 53_144_000, now: t0.addingTimeInterval(2.144)) // +38ms > 35ms
-        _ = tracker.sampleStats(now: t0.addingTimeInterval(3.0))
-        XCTAssertEqual(tracker.currentBitrateBps, bpsAfterConsec * 3 / 4, "Single >35ms OWD spike must trigger immediate backoff")
+        // 2d) Idle gap after fSpike131 (463ms) must NOT stitch onto fFlight1 alone; only when fFlight2
+        //     (sent promptly AFTER fFlight1's ACK, next RTT flight with no drain) is still queued does
+        //     sustained backoff fire, and a single stale elevated frame afterward must NOT double-cut!
+        let bpsBeforeSustained = tracker.currentBitrateBps
+        let fFlight1 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000))
+        tracker.markDynamicDispatchTime(frameId: fFlight1.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(2.10), sentTimeUs: 3_100_000)
+        _ = tracker.handleAck(frameId: fFlight1.frameId, recvTimeUs: 53_185_000, now: t0.addingTimeInterval(2.185)) // first elevated ACK at 2.185 (463ms after fSpike131!)
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(2.55))
+        XCTAssertEqual(tracker.currentBitrateBps, bpsBeforeSustained, "Elevated frame after an idle gap must start a fresh flight instead of pairing with a stale spike")
+        let fFlight2 = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(2.20), sentTimeUs: 3_200_000))
+        tracker.markDynamicDispatchTime(frameId: fFlight2.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(2.20), sentTimeUs: 3_200_000)
+        _ = tracker.handleAck(frameId: fFlight2.frameId, recvTimeUs: 53_285_000, now: t0.addingTimeInterval(2.65)) // sent 2.20 >= 2.185 (gap 15ms), still queued!
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(3.15))
+        XCTAssertEqual(tracker.currentBitrateBps, bpsBeforeSustained * 3 / 4, "Cross-RTT standing queue must trigger smooth early backoff")
+        let bpsAfterSustained = tracker.currentBitrateBps
+        let fStale = try XCTUnwrap(tracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(3.20), sentTimeUs: 4_200_000))
+        tracker.markDynamicDispatchTime(frameId: fStale.frameId, videoBytes: 120_000, now: t0.addingTimeInterval(3.20), sentTimeUs: 4_200_000)
+        _ = tracker.handleAck(frameId: fStale.frameId, recvTimeUs: 54_285_000, now: t0.addingTimeInterval(3.285))
+        _ = tracker.sampleStats(now: t0.addingTimeInterval(4.0))
+        XCTAssertEqual(tracker.currentBitrateBps, bpsAfterSustained, "Single stale elevated frame after backoff must NOT immediately double-cut next interval")
 
         // 2e) Healthy 9ms LAN with +60ms cross-device clock offset jump MUST re-anchor immediately (ZERO false owdBackoff!)
         let (lanConn, _, lanTracker) = Self.makeDummyTracker(remoteIP: "192.168.1.88")
@@ -4659,12 +5101,10 @@ final class JustRemoteCoreTests: XCTestCase {
         //     never drops below pixel-area adaptive legible floor (0.80 bps/px), DataRateLimits scales IDR burst
         //     headroom monotonically with pixel area (0.30 B/px), slow crisp budget tightens to <= 250 KB, and
         //     consecutive encode failures escalate HEVC 4:4:4 -> HEVC 4:2:0 -> H.264 once per rung (recovering >= 4 Mbps).
-        let lanThresh = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 10.0)
-        XCTAssertEqual(lanThresh.consecutive, 25.0, accuracy: 0.1)
-        XCTAssertEqual(lanThresh.singleFrame, 35.0, accuracy: 0.1)
-        let derpThresh = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 450.0)
-        XCTAssertEqual(derpThresh.consecutive, 67.5, accuracy: 0.1)
-        XCTAssertEqual(derpThresh.singleFrame, 112.5, accuracy: 0.1)
+        let lanThresh = AdaptiveLinkController.owdThresholdMs(forBaselineRTTMs: 10.0)
+        XCTAssertEqual(lanThresh, 25.0, accuracy: 0.1)
+        let derpThresh = AdaptiveLinkController.owdThresholdMs(forBaselineRTTMs: 450.0)
+        XCTAssertEqual(derpThresh, 67.5, accuracy: 0.1)
 
         // Pixel-area adaptive floor (0.80 bps/px) & IDR burst headroom (0.30 B/px) scale monotonically across resolutions
         let smallMin = HardwareVideoEncoder.minLegibleBitrateBps(width: 800, height: 600)
@@ -4731,14 +5171,15 @@ final class JustRemoteCoreTests: XCTestCase {
         // 3) Active 200ms burst delivery probes upward cleanly without idle-gap dilution
         let (derpConn, _, derpTracker) = Self.makeDummyTracker(remoteIP: "100.64.0.9", transportHint: "tailscale", tailscaleRelay: "derp")
         defer { derpConn.cancel() }
+        let derpT0 = Date()
         let derpStart = derpTracker.currentBitrateBps
-        let b1 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0, sentTimeUs: 2_000_000))
-        derpTracker.markDynamicDispatchTime(frameId: b1.frameId, videoBytes: 250_000, now: t0, sentTimeUs: 2_000_000)
-        _ = derpTracker.handleAck(frameId: b1.frameId, recvTimeUs: 52_000_000, now: t0.addingTimeInterval(0.08))
-        let b2 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: t0.addingTimeInterval(0.10), sentTimeUs: 2_100_000))
-        derpTracker.markDynamicDispatchTime(frameId: b2.frameId, videoBytes: 250_000, now: t0.addingTimeInterval(0.10), sentTimeUs: 2_100_000)
-        _ = derpTracker.handleAck(frameId: b2.frameId, recvTimeUs: 52_100_000, now: t0.addingTimeInterval(0.20))
-        _ = derpTracker.sampleStats(now: t0.addingTimeInterval(2.1))
+        let b1 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: derpT0, sentTimeUs: 2_000_000))
+        derpTracker.markDynamicDispatchTime(frameId: b1.frameId, videoBytes: 250_000, now: derpT0, sentTimeUs: 2_000_000)
+        _ = derpTracker.handleAck(frameId: b1.frameId, recvTimeUs: 52_000_000, now: derpT0.addingTimeInterval(0.08))
+        let b2 = try XCTUnwrap(derpTracker.reserveDynamicFrameWithSkipped(dirtyRects: [], now: derpT0.addingTimeInterval(0.10), sentTimeUs: 2_100_000))
+        derpTracker.markDynamicDispatchTime(frameId: b2.frameId, videoBytes: 250_000, now: derpT0.addingTimeInterval(0.10), sentTimeUs: 2_100_000)
+        _ = derpTracker.handleAck(frameId: b2.frameId, recvTimeUs: 52_100_000, now: derpT0.addingTimeInterval(0.20))
+        _ = derpTracker.sampleStats(now: derpT0.addingTimeInterval(2.1))
         XCTAssertGreaterThan(derpTracker.currentBitrateBps, derpStart, "200ms burst delivery rate must probe upward cleanly without idle-gap dilution")
 
         // 4) Fractional scroll remainder accumulator carries sub-pixel deltas smoothly
@@ -5042,13 +5483,15 @@ final class JustRemoteCoreTests: XCTestCase {
             QUICFraming.serverProof(pairingToken: token, clientNonce: auth.clientNonce, serverNonce: auth.serverNonce, certSHA256: quicInfo.certSHA256)
         )
 
-        let hello = try await client.readControlJSON(type: "hello")
-        XCTAssertEqual(hello["wireProtocol"] as? String, "quic")
-
+        // Send clientHello immediately after quicAuthOk (before Mac hello arrives) to reproduce the real LAN QUIC race.
         try await client.sendJSON([
             "type": "clientHello",
             "capabilities": ["webcodecs": true, "hevc": true, "crispQoiLzfse": true, "dirtyRects": true]
         ])
+
+        let hello = try await client.readControlJSON(type: "hello")
+        XCTAssertEqual(hello["wireProtocol"] as? String, "quic")
+
         try await client.sendJSON(["type": "requestCrisp"])
 
         let (vKind, vData) = try await client.readFrame(on: .video)
@@ -5060,6 +5503,7 @@ final class JustRemoteCoreTests: XCTestCase {
         let cUnpacked = try FrameCodec.unpack(cData)
         XCTAssertEqual(cUnpacked.header.frameType, .viewportCrisp)
         XCTAssertEqual(cUnpacked.header.encoding, .qoiLzfse)
+        XCTAssertTrue(engine.diagnosticLog.formattedSnapshot().contains("[caps]"), "Early QUIC clientHello must be applied and logged")
 
         // 5) Intentional host disconnect MUST deliver explicit `quicClose` (1008) on Control stream 0x01
         let activeClientID = try XCTUnwrap(engine.connectedClients.first?.id)
@@ -5310,7 +5754,14 @@ final class JustRemoteCoreTests: XCTestCase {
             (bottomInput, .inactive, .click, CGPoint(x: 93, y: 640), nil, editableState, "click within 8pt edge tolerance"),
             (bottomInput, .inactive, .click, CGPoint(x: 88, y: 640), nil, .none, "click 12pt outside edge must not trigger"),
             (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXWebArea", isEnabled: true), editableState, "compact focused input tolerates opaque AXWebArea hit"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true, frame: CGRect(x: 120, y: 630, width: 256, height: 18)), editableState, "compact focused input tolerates inline AXStaticText placeholder/text hit"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, frame: CGRect(x: 105, y: 620, width: 742, height: 24)), editableState, "compact focused input tolerates nested layout AXGroup hit"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true, isEditable: false), .none, "compact focused input still vetoes explicit isEditable=false static text"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: false), .none, "compact focused input still vetoes disabled static text"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXGroup", isEnabled: true, isEditable: false), .none, "compact focused input still vetoes explicit isEditable=false group"),
             (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), .none, "compact focused input vetoes explicit AXButton hit"),
+            (bottomInput, .inactive, .click, CGPoint(x: 400, y: 640), AXFocusedElementSnapshot(role: "AXPopUpButton", isEnabled: true), .none, "compact focused input vetoes explicit AXPopUpButton hit"),
+            (AXFocusedElementSnapshot(role: "AXTextArea", isEnabled: true, isEditable: true, isValueSettable: true, frame: CGRect(x: 0, y: 40, width: 500, height: 860)), .inactive, .click, CGPoint(x: 200, y: 300), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true), .none, "portrait full-pane focused frame vetoes non-editable static text hit"),
             (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), nil, .none, "nil hit inside large focused frame must not trigger"),
             (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), AXFocusedElementSnapshot(role: "AXButton", isEnabled: true), .none, "button hit inside large focused frame must not trigger"),
             (largeEditor, .inactive, .click, CGPoint(x: 400, y: 300), AXFocusedElementSnapshot(role: "AXStaticText", isEnabled: true), .none, "non-editable static text hit inside large focused frame must not trigger"),
@@ -5351,6 +5802,33 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertFalse(dedupe.shouldEmit(secureState, trigger: .poll))
         XCTAssertTrue(dedupe.shouldEmit(.none, trigger: .click))
         XCTAssertFalse(dedupe.shouldEmit(.none, trigger: .click))
+
+        // 3b) Delayed first-click focus commit: initial probe returns .none, follow-up retry sees editable -> emits click
+        let delayedAttempts = OSAllocatedUnfairLock(initialState: 0)
+        let delayedEmitted = OSAllocatedUnfairLock<[InputFocusMessage]>(initialState: [])
+        let delayedProbe = InputFocusProbe(isMock: true) { trigger, _ in
+            guard trigger == .click else { return .none }
+            let attempt = delayedAttempts.withLock { n -> Int in
+                n += 1
+                return n
+            }
+            return attempt == 1 ? .none : editableState
+        }
+        delayedProbe.scheduleClickProbe(
+            delayMs: 15,
+            retryDelayMs: 25,
+            clickPoint: CGPoint(x: 400, y: 640),
+            shouldContinue: { true },
+            onEmit: { msg in
+                delayedEmitted.withLock { $0.append(msg) }
+            }
+        )
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(delayedAttempts.withLock { $0 }, 2)
+        XCTAssertEqual(delayedEmitted.withLock { $0 }, [
+            InputFocusMessage(editable: false, secure: false, trigger: .click),
+            InputFocusMessage(editable: true, secure: false, trigger: .click)
+        ])
 
         // 4) Live mock RemoteEngine end-to-end: click (50ms debounce), re-tap, drag ignore, and 750ms poll transition
         let probeState = OSAllocatedUnfairLock(initialState: editableState)
@@ -6116,6 +6594,65 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertEqual(unpackedCrisp.header.encoding, .jpeg)
         XCTAssertFalse(unpackedCrisp.header.flags.contains(.retinaNativeCrop), "Downscaled JPEG fallback must not claim retinaNativeCrop")
 
+        // Desktop-sized (>1440px) high-entropy JPEG fallback must never downscale below 1440px long edge (e.g. blurry 885x622).
+        let deskW = 2284, deskH = 1604
+        var deskPB: CVPixelBuffer?
+        XCTAssertEqual(
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                deskW,
+                deskH,
+                kCVPixelFormatType_32BGRA,
+                [kCVPixelBufferCGImageCompatibilityKey: true, kCVPixelBufferCGBitmapContextCompatibilityKey: true] as CFDictionary,
+                &deskPB
+            ),
+            kCVReturnSuccess
+        )
+        let unwrappedDeskPB = try XCTUnwrap(deskPB)
+        CVPixelBufferLockBaseAddress(unwrappedDeskPB, [])
+        if let base = CVPixelBufferGetBaseAddress(unwrappedDeskPB) {
+            let bpr = CVPixelBufferGetBytesPerRow(unwrappedDeskPB)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            var rng: UInt64 = 0xCAFE_BABE_1234_5678
+            for y in 0..<deskH {
+                let row = ptr + y * bpr
+                for x in 0..<deskW {
+                    rng = rng &* 6364136223846793005 &+ 1442695040888963407
+                    row[x * 4 + 0] = UInt8(truncatingIfNeeded: rng >> 24)
+                    row[x * 4 + 1] = UInt8(truncatingIfNeeded: rng >> 32)
+                    row[x * 4 + 2] = UInt8(truncatingIfNeeded: rng >> 40)
+                    row[x * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(unwrappedDeskPB, [])
+        let deskFrame = CapturedFrame(
+            image: nil,
+            pixelBuffer: unwrappedDeskPB,
+            nativeWidth: deskW,
+            nativeHeight: deskH,
+            target: ActiveTarget(type: .window, id: 1),
+            logicalBounds: CGRect(x: 0, y: 0, width: deskW / 2, height: deskH / 2),
+            dirtyRects: [],
+            timestampMs: 1235
+        )
+        let deskCrisp = try XCTUnwrap(codec.encodeViewportCrisp(
+            frame: deskFrame,
+            frameId: 13,
+            viewport: .full,
+            maxLongEdge: 1600,
+            minLongEdge: 1440,
+            pngByteBudget: 120_000,
+            jpegFallbackQuality: 0.86,
+            forced: false,
+            preferQOILZFSE: true
+        ))
+        let unpackedDesk = try FrameCodec.unpack(deskCrisp)
+        XCTAssertEqual(unpackedDesk.header.encoding, .jpeg)
+        let deskImgSrc = try XCTUnwrap(CGImageSourceCreateWithData(unpackedDesk.payload as CFData, nil))
+        let deskDecoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(deskImgSrc, 0, nil))
+        XCTAssertGreaterThanOrEqual(max(deskDecoded.width, deskDecoded.height), 1440, "Crisp JPEG fallback must never downscale below videoMaxLongEdge")
+
         // 7) RemoteEngine.formatStatusSummary consistency
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: true, clientCount: 0, isChinese: true), "已暂停")
         XCTAssertEqual(RemoteEngine.formatStatusSummary(isRunning: false, isPaused: false, clientCount: 0, isChinese: false), "Stopped")
@@ -6198,14 +6735,14 @@ final class JustRemoteCoreTests: XCTestCase {
         _ = jTracker.sampleStats(now: baseT.addingTimeInterval(0.8))
         XCTAssertGreaterThanOrEqual(jTracker.currentBitrateBps, bpsBeforeOverlap, "Drained single-frame spike must not trigger owdBackoff")
 
-        // RFC 3550 jitter scaling raises OWD thresholds naturally without magic transport tables.
-        let jitteredThresholds = AdaptiveLinkController.owdThresholdsMs(forBaselineRTTMs: 95.0, owdJitterMs: 22.0)
-        XCTAssertEqual(jitteredThresholds.consecutive, 77.0, accuracy: 0.01)
-        XCTAssertEqual(jitteredThresholds.singleFrame, 110.0, accuracy: 0.01)
+        // RFC 3550 jitter scaling raises OWD threshold naturally without magic transport tables.
+        let jitteredThreshold = AdaptiveLinkController.owdThresholdMs(forBaselineRTTMs: 95.0, owdJitterMs: 22.0)
+        XCTAssertEqual(jitteredThreshold, 77.0, accuracy: 0.01)
 
-        // Post-backoff crispAck damping: no jump during 2s cooldown, then capped at +20% AIMD step.
+        // Post-backoff crispAck damping: no jump during 2s cooldown, retraces at +50% up to recoveryTargetBps,
+        // and probes conservatively at +20% above recoveryTargetBps.
         var link = AdaptiveLinkController(hint: .tailscaleDERP)
-        link.recordImmediateDrop() // 6M -> 4.5M
+        link.recordImmediateDrop() // 6M -> 4.5M (recoveryTargetBps = 6M)
         let backedOff = link.bitrateBps
         link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
         XCTAssertEqual(link.bitrateBps, backedOff, "crispAck during 2s post-backoff cooldown must not spike bitrate")
@@ -6213,7 +6750,11 @@ final class JustRemoteCoreTests: XCTestCase {
         link.update(droppedFrames: 0, queueSaturated: false, rttMs: 90.0, elapsedSeconds: 0.5, deliveredVideoBps: 0)
         link.update(droppedFrames: 0, queueSaturated: false, rttMs: 90.0, elapsedSeconds: 2.5, deliveredVideoBps: 0)
         link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
-        XCTAssertEqual(link.bitrateBps, backedOff + max(1, backedOff / 5), "Post-backoff crispAck must cap ramp-up to +20% AIMD step")
+        XCTAssertEqual(link.bitrateBps, 6_000_000, "Post-backoff crispAck below recoveryTargetBps must retrace cleanly up to recoveryTargetBps")
+        // Next crispAck after another 2.5s cooldown probes conservatively at +20% above recoveryTargetBps.
+        link.update(droppedFrames: 0, queueSaturated: false, rttMs: 90.0, elapsedSeconds: 2.5, deliveredVideoBps: 0)
+        link.recordMeasuredTransfer(bps: 20_000_000, rttMs: 60.0)
+        XCTAssertEqual(link.bitrateBps, 7_200_000, "Post-recovery crispAck must cap probing to +20% AIMD step")
 
         // Floor-locked backoff & application-limited idle video (e.g. 187 kbps hover P-frames on 5G) must not trap crispAck recovery.
         var floorLink = AdaptiveLinkController(hint: .tailscaleDERP)
@@ -6286,6 +6827,35 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertTrue(store.listRecords().isEmpty)
     }
 
+    func testASTMagicNumbersAndFunctionRegistry() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // JustRemoteCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .deletingLastPathComponent() // repo root
+        let scriptURL = repoRoot.appendingPathComponent("scripts/ast_audit.py")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scriptURL.path), "Missing AST audit script at \(scriptURL.path)")
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = ["-B", scriptURL.path, "--check"]
+        proc.currentDirectoryURL = repoRoot
+        let outPipe = Pipe(), errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        try proc.run()
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        XCTAssertEqual(
+            proc.terminationStatus, 0,
+            "AST magic-number / function-registry gate failed!\nSTDOUT:\n\(stdout)\nSTDERR:\n\(stderr)"
+        )
+    }
+
     // MARK: - Shared Test Helpers
 
     private static func makeDummyTracker(
@@ -6295,7 +6865,7 @@ final class JustRemoteCoreTests: XCTestCase {
         initialQuality: QualityMode = .auto
     ) -> (NWConnection, WebSocketClientSession, ClientStreamTracker) {
         let conn = NWConnection(host: "127.0.0.1", port: 9, using: .tcp)
-        let session = WebSocketClientSession(connection: conn, queue: .main, remoteIP: remoteIP, transportHint: transportHint, onClosed: { _ in })
+        let session = WebSocketClientSession(connection: conn, remoteIP: remoteIP, transportHint: transportHint, onClosed: { _ in })
         return (conn, session, ClientStreamTracker(session: session, initialQuality: initialQuality, tailscaleRelay: tailscaleRelay))
     }
 

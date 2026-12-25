@@ -9,11 +9,11 @@ enum JustDesignTokens {
     static let cornerRadiusMedium: CGFloat = 12
 
     static func snappy(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0.0)
+        reduceMotion ? nil : .snappy
     }
 
     static func quick(reduceMotion: Bool) -> Animation? {
-        reduceMotion ? nil : .easeOut(duration: 0.14)
+        reduceMotion ? nil : .easeOut
     }
 }
 
@@ -48,7 +48,7 @@ struct JustControlCenterSymbolBadge: View {
                     .opacity(isActive ? 1.0 : 0.65)
             } else {
                 Image(systemName: systemImage)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(isActive ? tint : .secondary)
                     .contentTransition(.symbolEffect(.replace))

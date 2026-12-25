@@ -151,14 +151,7 @@ public final class AuthStore: @unchecked Sendable {
     }
 
     public static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
-        let a = Array(lhs.utf8)
-        let b = Array(rhs.utf8)
-        guard a.count == b.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<a.count {
-            diff |= a[i] ^ b[i]
-        }
-        return diff == 0
+        E2EESession.constantTimeEqual(Data(lhs.utf8), Data(rhs.utf8))
     }
 
     private static func loadToken(from url: URL) -> String? {

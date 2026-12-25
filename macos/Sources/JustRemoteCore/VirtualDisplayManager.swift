@@ -9,29 +9,27 @@ import os
 /// and virtual microphone default input on `NSApplication.willTerminateNotification`, `SIGTERM`, and `SIGINT`.
 public enum ProcessFailSafe {
     private struct State {
-        var observerInstalled: Bool = false
-        var signalsInstalled: Bool = false
-        var externalSignalOwner: Bool = false
+        var observerInstalled = false
+        var signalsInstalled = false
+        var externalSignalOwner = false
     }
     private static let stateLock = OSAllocatedUnfairLock(initialState: State())
     private static let signalSourcesLock = OSAllocatedUnfairLock<[DispatchSourceSignal]>(initialState: [])
 
     /// Lets CLI modes (e.g. `--headless`) own `SIGTERM`/`SIGINT` graceful shutdown without competing signal sources.
     public static func deferSignalsToCaller() {
-        let existing = stateLock.withLock { state -> Bool in
+        let hadSignals = stateLock.withLock { state -> Bool in
             state.externalSignalOwner = true
             let had = state.signalsInstalled
             state.signalsInstalled = false
             return had
         }
-        if existing {
-            let sources = signalSourcesLock.withLock { list -> [DispatchSourceSignal] in
-                let copy = list
-                list.removeAll()
-                return copy
-            }
-            sources.forEach { $0.cancel() }
+        guard hadSignals else { return }
+        let sources = signalSourcesLock.withLock { list -> [DispatchSourceSignal] in
+            defer { list.removeAll() }
+            return list
         }
+        sources.forEach { $0.cancel() }
     }
 
     public static func installIfNeeded() {
@@ -48,26 +46,22 @@ public enum ProcessFailSafe {
                 forName: NSApplication.willTerminateNotification,
                 object: nil,
                 queue: .main
-            ) { _ in
-                restoreAll()
-            }
+            ) { _ in restoreAll() }
         }
 
         if needSignals {
-            var sources: [DispatchSourceSignal] = []
-            for sig in [SIGTERM, SIGINT] {
+            let sources = [SIGTERM, SIGINT].map { sig -> DispatchSourceSignal in
                 signal(sig, SIG_IGN)
-                let src = DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive))
+                let src = DispatchSource.makeSignalSource(signal: sig, queue: .global(qos: .userInteractive))
                 src.setEventHandler { @Sendable in
                     restoreAll()
                     signal(sig, SIG_DFL)
                     raise(sig)
                 }
                 src.resume()
-                sources.append(src)
+                return src
             }
-            let installed = sources
-            signalSourcesLock.withLock { $0 = installed }
+            signalSourcesLock.withLock { $0 = sources }
         }
     }
 
@@ -80,9 +74,8 @@ public enum ProcessFailSafe {
 }
 
 /// Manages an on-demand 2× Retina HiDPI adaptive virtual display matching iPhone / iPhone Duo's exact viewport aspect ratio.
-/// Mirrors the active physical display onto the virtual master (BetterDisplay / Ferry technique) with explicit HiDPI
-/// `CGConfigureDisplayWithDisplayMode` pinning so macOS atomically brings the real Menu Bar, working Dock, and all open
-/// windows into the exact requested aspect ratio — and 100% cleanly reverts on disable, disconnect, app quit, or `SIGTERM`/`SIGINT`.
+/// Mirrors the active physical display onto the virtual master with explicit 2× HiDPI mode pinning,
+/// and cleanly restores the physical display on disable, disconnect, app quit, or `SIGTERM`/`SIGINT`.
 @MainActor
 public final class VirtualDisplayManager {
     public struct ActiveSpec: Sendable, Equatable {
@@ -98,58 +91,40 @@ public final class VirtualDisplayManager {
     public nonisolated static let displayName: String = "JustRemote · iPhone Duo"
     public nonisolated static let virtualDisplayVendorID: UInt32 = 0x4A52 // "JR"
 
-    /// Process-wide fail-safe registry of mirrored physical display IDs so `ProcessFailSafe`
-    /// can always un-mirror physical monitors even during abrupt shutdown.
     private nonisolated static let activeMirrorsLock = OSAllocatedUnfairLock<Set<CGDirectDisplayID>>(initialState: [])
 
     private var display: CGVirtualDisplay?
     private let callbackQueue = DispatchQueue(label: "com.sunwujie.justremote.virtual-display", qos: .utility)
     private let mirroredPhysicalLock = OSAllocatedUnfairLock<(virtualID: CGDirectDisplayID, physicalID: CGDirectDisplayID)?>(initialState: nil)
+    private var physicalLogicalSizes: [CGDirectDisplayID: (width: Int, height: Int)] = [:]
     public private(set) var activeSpec: ActiveSpec?
 
-    public init() {
-        ProcessFailSafe.installIfNeeded()
-    }
+    public init() { ProcessFailSafe.installIfNeeded() }
 
     deinit {
         if let pair = mirroredPhysicalLock.withLock({ state -> (virtualID: CGDirectDisplayID, physicalID: CGDirectDisplayID)? in
-            let current = state
-            state = nil
-            return current
+            defer { state = nil }
+            return state
         }) {
             Self.unmirrorPhysicalDisplay(pair.physicalID)
         }
     }
 
-    public var isActive: Bool {
-        display != nil && activeSpec != nil
-    }
-
-    public struct PinnedModeSummary: Sendable, Equatable {
-        public let logicalW: Int
-        public let logicalH: Int
-        public let pixelW: Int
-        public let pixelH: Int
-        public let isHiDPI: Bool
-    }
-
-    private let pinnedModeLock = OSAllocatedUnfairLock<PinnedModeSummary?>(initialState: nil)
-
-    public var lastPinnedModeSummary: PinnedModeSummary? {
-        pinnedModeLock.withLock { $0 }
-    }
+    public var isActive: Bool { display != nil && activeSpec != nil }
 
     public var mirroredPhysicalDisplayID: CGDirectDisplayID? {
         mirroredPhysicalLock.withLock { $0?.physicalID }
     }
 
-    /// True if CoreGraphics confirms the active virtual display is currently mirrored with its physical display
-    /// (guaranteeing macOS shows the real desktop, icons, and windows instead of an empty extended screen).
+    /// Last observed native unmirrored logical size of the currently mirrored physical display.
+    public var mirroredPhysicalLogicalSize: (width: Int, height: Int)? {
+        mirroredPhysicalDisplayID.flatMap { physicalLogicalSizes[$0] }
+    }
+
+    /// True if CoreGraphics confirms the active virtual display is currently mirrored with its physical display.
     public var isMirrorConfirmed: Bool {
-        guard let vdID = activeSpec?.displayID,
-              vdID != 0,
-              let physicalID = mirroredPhysicalDisplayID,
-              physicalID != 0 else {
+        guard let vdID = activeSpec?.displayID, vdID != 0,
+              let physicalID = mirroredPhysicalDisplayID, physicalID != 0 else {
             return false
         }
         return Self.isMirrorRelationshipActive(physicalID: physicalID, virtualID: vdID)
@@ -159,19 +134,28 @@ public final class VirtualDisplayManager {
         displayID != 0 && CGDisplayVendorNumber(displayID) == virtualDisplayVendorID
     }
 
+    /// True when `physicalDisplayID` is not currently mirroring a JustRemote virtual display,
+    /// so its current logical bounds reflect the native physical monitor height (even if two physical displays mirror each other).
+    public nonisolated static func shouldCaptureNativePhysicalSize(
+        mirrorsDisplayID: CGDirectDisplayID,
+        primaryDisplayID: CGDirectDisplayID,
+        isVirtual: (CGDirectDisplayID) -> Bool = isVirtualDisplay
+    ) -> Bool {
+        !isVirtual(mirrorsDisplayID) && !isVirtual(primaryDisplayID)
+    }
+
     public nonisolated static func isMirrorRelationshipActive(
         physicalID: CGDirectDisplayID,
         virtualID: CGDirectDisplayID
     ) -> Bool {
-        guard physicalID != 0, virtualID != 0, physicalID != virtualID else { return false }
-        guard CGDisplayIsInMirrorSet(virtualID) != 0 else { return false }
+        guard physicalID != 0, virtualID != 0, physicalID != virtualID,
+              CGDisplayIsInMirrorSet(virtualID) != 0 else { return false }
         return CGDisplayMirrorsDisplay(physicalID) == virtualID
             || CGDisplayPrimaryDisplay(physicalID) == virtualID
             || CGDisplayMirrorsDisplay(virtualID) == physicalID
     }
 
-    /// Resolves a real online physical display ID to mirror onto the virtual display, strictly excluding
-    /// JustRemote's own virtual displays so orientation flips or concurrent resizes never self-target.
+    /// Resolves a real online physical display ID to mirror onto the virtual display, excluding JustRemote's own virtual displays.
     public nonisolated static func resolvePhysicalDisplayID(
         preferred: CGDirectDisplayID?,
         onlineDisplays: [CGDirectDisplayID]? = nil,
@@ -184,124 +168,86 @@ public final class VirtualDisplayManager {
             displays = onlineDisplays
         } else {
             var count: UInt32 = 0
-            guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
-                return nil
-            }
+            guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
             var buffer = [CGDirectDisplayID](repeating: 0, count: Int(count))
-            guard CGGetOnlineDisplayList(count, &buffer, &count) == .success else {
-                return nil
-            }
+            guard CGGetOnlineDisplayList(count, &buffer, &count) == .success else { return nil }
             displays = Array(buffer.prefix(Int(count)))
         }
 
         let physical = displays.filter { $0 != 0 && !isVirtual($0) }
         guard !physical.isEmpty else { return nil }
-        if let preferred, preferred != 0, physical.contains(preferred) {
-            return preferred
-        }
-        if mainDisplayID != 0, physical.contains(mainDisplayID) {
-            return mainDisplayID
-        }
-        if let builtin = physical.first(where: isBuiltin) {
-            return builtin
-        }
-        return physical.first
+        if let preferred, preferred != 0, physical.contains(preferred) { return preferred }
+        if mainDisplayID != 0, physical.contains(mainDisplayID) { return mainDisplayID }
+        return physical.first(where: isBuiltin) ?? physical.first
     }
 
-    /// Emergency fail-safe: un-mirrors every physical display ever mirrored by this process.
     public nonisolated static func emergencyRestoreAllMirrors() {
         let physicalIDs = activeMirrorsLock.withLock { ids -> Set<CGDirectDisplayID> in
-            let copy = ids
-            ids.removeAll()
-            return copy
+            defer { ids.removeAll() }
+            return ids
         }
-        for physicalID in physicalIDs {
-            unmirrorPhysicalDisplay(physicalID)
-        }
+        physicalIDs.forEach(unmirrorPhysicalDisplay)
     }
 
     /// Clamps requested logical dimensions into `[380, 1920]` while preserving aspect ratio and even 2-pixel alignment.
     public nonisolated static func clampLogicalSize(width: Int, height: Int) -> (width: Int, height: Int) {
-        let rawW = Double(max(1, width))
-        let rawH = Double(max(1, height))
-        var scale = 1.0
+        var w = Double(max(1, width))
+        var h = Double(max(1, height))
+        let maxLimit = Double(maxLogicalDimension)
+        let minLimit = Double(minLogicalDimension)
 
-        let maxSide = max(rawW, rawH)
-        if maxSide > Double(maxLogicalDimension) {
-            scale = Double(maxLogicalDimension) / maxSide
+        let maxSide = max(w, h)
+        if maxSide > maxLimit {
+            let s = maxLimit / maxSide
+            w *= s; h *= s
         }
-        var w = rawW * scale
-        var h = rawH * scale
-
         let minSide = min(w, h)
-        if minSide < Double(minLogicalDimension) {
-            let up = Double(minLogicalDimension) / minSide
-            w *= up
-            h *= up
-            // Re-cap if extreme aspect ratio pushed long side past maxLogicalDimension
+        if minSide < minLimit {
+            let up = minLimit / minSide
+            w *= up; h *= up
             let newMax = max(w, h)
-            if newMax > Double(maxLogicalDimension) {
-                let down = Double(maxLogicalDimension) / newMax
-                w *= down
-                h *= down
+            if newMax > maxLimit {
+                let down = maxLimit / newMax
+                w *= down; h *= down
             }
         }
-
-        let clampedW = max(minLogicalDimension, min(maxLogicalDimension, Int(w.rounded()) & ~1))
-        let clampedH = max(minLogicalDimension, min(maxLogicalDimension, Int(h.rounded()) & ~1))
-        return (clampedW, clampedH)
+        return (
+            max(minLogicalDimension, min(maxLogicalDimension, Int(w.rounded()) & ~1)),
+            max(minLogicalDimension, min(maxLogicalDimension, Int(h.rounded()) & ~1))
+        )
     }
 
     /// Creates (or dynamically resizes without recreation) a 2× Retina HiDPI virtual display.
-    /// Returns `(spec, wasNewlyCreated)` or `nil` if creation failed.
     public func enableOrResize(logicalWidth: Int, logicalHeight: Int) -> (spec: ActiveSpec, created: Bool)? {
         let clamped = Self.clampLogicalSize(width: logicalWidth, height: logicalHeight)
-        let pixelW = clamped.width * 2
-        let pixelH = clamped.height * 2
+        if let existing = activeSpec, display != nil,
+           existing.logicalWidth == clamped.width, existing.logicalHeight == clamped.height {
+            return (existing, false)
+        }
 
-        // Idempotent fast path: avoid touching WindowServer if exact logical size is already active.
-        if let existingSpec = activeSpec,
-           display != nil,
-           existingSpec.logicalWidth == clamped.width,
-           existingSpec.logicalHeight == clamped.height {
-            return (existingSpec, false)
+        // Recreate on Landscape <-> Portrait flip so `sizeInMillimeters` matches orientation for true 2× HiDPI.
+        if let old = activeSpec, (old.logicalWidth >= old.logicalHeight) != (clamped.width >= clamped.height) {
+            disable(preservePhysicalSizeCache: true)
         }
 
         let createdNow: Bool
         let targetDisplay: CGVirtualDisplay
-
-        // If orientation flipped (Landscape <-> Portrait), recreate CGVirtualDisplay cleanly so
-        // `descriptor.sizeInMillimeters` matches the new aspect ratio and macOS generates true 2× HiDPI modes!
-        let orientationFlipped: Bool = {
-            guard let old = activeSpec else { return false }
-            let oldLandscape = old.logicalWidth >= old.logicalHeight
-            let newLandscape = clamped.width >= clamped.height
-            return oldLandscape != newLandscape
-        }()
-        if orientationFlipped {
-            disable()
-        }
-
         if let existing = display {
             targetDisplay = existing
             createdNow = false
         } else {
-            guard NSClassFromString("CGVirtualDisplay") != nil else {
-                return nil
-            }
+            guard NSClassFromString("CGVirtualDisplay") != nil else { return nil }
             let descriptor = CGVirtualDisplayDescriptor()
             descriptor.name = Self.displayName
             descriptor.vendorID = Self.virtualDisplayVendorID
             descriptor.productID = 0x0100
             descriptor.serialNum = 0x20260001
-            // Proportional physical dimensions ensure macOS preserves exact 1:1 square pixels for any aspect ratio.
             descriptor.sizeInMillimeters = CGSize(
                 width: max(80.0, Double(clamped.width) * 0.14),
                 height: max(80.0, Double(clamped.height) * 0.14)
             )
             descriptor.maxPixelsWide = 3840
             descriptor.maxPixelsHigh = 3840
-            // Standard sRGB / D65 color primaries
             descriptor.redPrimary = CGPoint(x: 0.6400, y: 0.3300)
             descriptor.greenPrimary = CGPoint(x: 0.3000, y: 0.6000)
             descriptor.bluePrimary = CGPoint(x: 0.1500, y: 0.0600)
@@ -309,10 +255,7 @@ public final class VirtualDisplayManager {
             descriptor.queue = callbackQueue
             let physicalLock = mirroredPhysicalLock
             descriptor.terminationHandler = { terminatedDisplay, _ in
-                guard let terminatedID = (terminatedDisplay as? CGVirtualDisplay)?.displayID,
-                      terminatedID != 0 else {
-                    return
-                }
+                guard let terminatedID = (terminatedDisplay as? CGVirtualDisplay)?.displayID, terminatedID != 0 else { return }
                 if let physicalID = physicalLock.withLock({ pair -> CGDirectDisplayID? in
                     guard let current = pair, current.virtualID == terminatedID else { return nil }
                     pair = nil
@@ -321,30 +264,18 @@ public final class VirtualDisplayManager {
                     Self.unmirrorPhysicalDisplay(physicalID)
                 }
             }
-
-            guard let created = CGVirtualDisplay(descriptor: descriptor), created.displayID != 0 else {
-                return nil
-            }
-            self.display = created
+            guard let created = CGVirtualDisplay(descriptor: descriptor), created.displayID != 0 else { return nil }
+            display = created
             targetDisplay = created
             createdNow = true
         }
 
-        // CRITICAL: With `hiDPI = 1`, `CGVirtualDisplayMode(width:height:)` takes LOGICAL POINTS (not raw pixels);
-        // macOS automatically backs it with a 2× Retina framebuffer (`pixelW × pixelH`, capped by `maxPixelsWide/High`).
-        // Passing ONLY the exact logical mode guarantees zero blurry 1× or mismatched aspect-ratio fallback!
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = 1
         settings.rotation = 0
-        settings.modes = [
-            CGVirtualDisplayMode(width: UInt(clamped.width), height: UInt(clamped.height), refreshRate: 60.0)
-        ]
-
+        settings.modes = [CGVirtualDisplayMode(width: UInt(clamped.width), height: UInt(clamped.height), refreshRate: 60.0)]
         guard targetDisplay.apply(settings) else {
-            if createdNow {
-                self.display = nil
-                self.activeSpec = nil
-            }
+            if createdNow { display = nil; activeSpec = nil }
             return nil
         }
 
@@ -352,198 +283,132 @@ public final class VirtualDisplayManager {
             displayID: targetDisplay.displayID,
             logicalWidth: clamped.width,
             logicalHeight: clamped.height,
-            pixelWidth: pixelW,
-            pixelHeight: pixelH
+            pixelWidth: clamped.width * 2,
+            pixelHeight: clamped.height * 2
         )
-        self.activeSpec = spec
+        activeSpec = spec
         return (spec, createdNow)
     }
 
-    /// Atomically pins `vdID` to the exact requested 2× HiDPI mode AND mirrors `physicalDisplayID` onto `vdID`
-    /// (`vdID` = mirror master) using `.forSession` display configuration so macOS brings the real Menu Bar,
-    /// working Dock, and all open windows into the exact iPhone/Duo aspect ratio (never letterboxed to 16:9!).
-    /// Re-verifies & re-pins 2× HiDPI AFTER mirroring attaches so macOS's mirror negotiator never downgrades Portrait to 1×!
+    /// Atomically pins `vdID` to the exact 2× HiDPI mode and mirrors `physicalDisplayID` onto `vdID`.
     @discardableResult
     public func attachMirrorAndPinHiDPIMode(
         physicalDisplayID: CGDirectDisplayID,
         requireHiDPI: Bool = false
     ) -> Bool {
-        guard let spec = activeSpec,
-              spec.displayID != 0,
-              physicalDisplayID != 0,
-              physicalDisplayID != spec.displayID,
-              !Self.isVirtualDisplay(physicalDisplayID) else {
-            return false
-        }
+        guard let spec = activeSpec, spec.displayID != 0,
+              physicalDisplayID != 0, physicalDisplayID != spec.displayID,
+              !Self.isVirtualDisplay(physicalDisplayID) else { return false }
         let vdID = spec.displayID
 
-        // If we were previously mirroring a DIFFERENT physical display, un-mirror it cleanly first.
-        if let previousPhysical = mirroredPhysicalLock.withLock({ $0?.physicalID }),
-           previousPhysical != physicalDisplayID {
-            Self.unmirrorPhysicalDisplay(previousPhysical)
+        if physicalLogicalSizes[physicalDisplayID] == nil,
+           Self.shouldCaptureNativePhysicalSize(
+               mirrorsDisplayID: CGDisplayMirrorsDisplay(physicalDisplayID),
+               primaryDisplayID: CGDisplayPrimaryDisplay(physicalDisplayID)
+           ) {
+            let b = CGDisplayBounds(physicalDisplayID)
+            let w = Int(b.width.rounded()), h = Int(b.height.rounded())
+            if w > 0 && h > 0 { physicalLogicalSizes[physicalDisplayID] = (w, h) }
+        }
+        if let prev = mirroredPhysicalLock.withLock({ $0?.physicalID }), prev != physicalDisplayID {
+            Self.unmirrorPhysicalDisplay(prev)
         }
 
-        let exactHiDPIMode = Self.findBestHiDPIMode(
-            for: vdID,
-            logicalWidth: spec.logicalWidth,
-            logicalHeight: spec.logicalHeight,
-            pixelWidth: spec.pixelWidth,
-            pixelHeight: spec.pixelHeight,
-            requireHiDPI: requireHiDPI
-        )
-        if requireHiDPI && exactHiDPIMode == nil {
-            return false
-        }
+        let exactMode = Self.findBestHiDPIMode(for: vdID, spec: spec, requireHiDPI: requireHiDPI)
+        if requireHiDPI && exactMode == nil { return false }
 
-        var configRef: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            return false
+        let attached = Self.withDisplayConfig { config in
+            if let exactMode { _ = CGConfigureDisplayWithDisplayMode(config, vdID, exactMode, nil) }
+            return CGConfigureDisplayMirrorOfDisplay(config, physicalDisplayID, vdID) == .success
         }
+        guard attached else { return false }
 
-        if let mode = exactHiDPIMode {
-            _ = CGConfigureDisplayWithDisplayMode(config, vdID, mode, nil)
-        }
-        guard CGConfigureDisplayMirrorOfDisplay(config, physicalDisplayID, vdID) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return false
-        }
-        guard CGCompleteDisplayConfiguration(config, .forSession) == .success else {
-            return false
-        }
-        // Register mirror immediately after commit so any early return below never leaks physical display restore.
         mirroredPhysicalLock.withLock { $0 = (virtualID: vdID, physicalID: physicalDisplayID) }
         _ = Self.activeMirrorsLock.withLock { $0.insert(physicalDisplayID) }
 
-        // Post-mirror mode & HiDPI enforcement: when mirroring a Landscape physical panel onto a Portrait
-        // or freshly resized virtual display, macOS WindowServer can momentarily leave the mirror set at
-        // stale logical dimensions or 1× unless we explicitly re-pin the exact 2× HiDPI mode!
-        if let mode = exactHiDPIMode,
-           let liveMode = CGDisplayCopyDisplayMode(vdID),
-           (liveMode.width != spec.logicalWidth
-                || liveMode.height != spec.logicalHeight
-                || liveMode.pixelWidth < spec.pixelWidth
-                || liveMode.pixelHeight < spec.pixelHeight) {
-            var repinConfigRef: CGDisplayConfigRef?
-            if CGBeginDisplayConfiguration(&repinConfigRef) == .success, let repinConfig = repinConfigRef {
-                if CGConfigureDisplayWithDisplayMode(repinConfig, vdID, mode, nil) == .success {
-                    _ = CGCompleteDisplayConfiguration(repinConfig, .forSession)
-                } else {
-                    CGCancelDisplayConfiguration(repinConfig)
-                }
-            }
+        // Re-pin exact 2× HiDPI if macOS mirror negotiator downgraded logical/pixel mode.
+        if let exactMode, let live = CGDisplayCopyDisplayMode(vdID),
+           (live.width != spec.logicalWidth || live.height != spec.logicalHeight
+                || live.pixelWidth < spec.pixelWidth || live.pixelHeight < spec.pixelHeight) {
+            _ = Self.withDisplayConfig { CGConfigureDisplayWithDisplayMode($0, vdID, exactMode, nil) == .success }
         }
 
-        func rollbackMirror() {
+        func rollback() {
             mirroredPhysicalLock.withLock { if $0?.virtualID == vdID { $0 = nil } }
             Self.unmirrorPhysicalDisplay(physicalDisplayID)
         }
 
         guard Self.isMirrorRelationshipActive(physicalID: physicalDisplayID, virtualID: vdID) else {
-            rollbackMirror()
+            rollback()
             return false
         }
-
-        if let liveMode = CGDisplayCopyDisplayMode(vdID) {
-            let logicalMatches = abs(liveMode.width - spec.logicalWidth) <= 4
-                && abs(liveMode.height - spec.logicalHeight) <= 4
-            let hiDPIMatches = liveMode.pixelWidth >= spec.pixelWidth - 4
-                && liveMode.pixelHeight >= spec.pixelHeight - 4
-            if requireHiDPI && (!logicalMatches || !hiDPIMatches) {
-                rollbackMirror()
+        if requireHiDPI {
+            guard let live = CGDisplayCopyDisplayMode(vdID),
+                  abs(live.width - spec.logicalWidth) <= 4,
+                  abs(live.height - spec.logicalHeight) <= 4,
+                  live.pixelWidth >= spec.pixelWidth - 4,
+                  live.pixelHeight >= spec.pixelHeight - 4 else {
+                rollback()
                 return false
             }
-            let summary = PinnedModeSummary(
-                logicalW: liveMode.width,
-                logicalH: liveMode.height,
-                pixelW: liveMode.pixelWidth,
-                pixelH: liveMode.pixelHeight,
-                isHiDPI: liveMode.pixelWidth > liveMode.width && liveMode.pixelHeight > liveMode.height
-            )
-            pinnedModeLock.withLock { $0 = summary }
-        } else if requireHiDPI {
-            rollbackMirror()
-            return false
         }
-
         return true
     }
 
-    /// Queries the live rendered logical + pixel dimensions of the active virtual display directly from CoreGraphics.
     public func liveDimensions() -> (logicalWidth: Int, logicalHeight: Int, pixelWidth: Int, pixelHeight: Int)? {
         guard let vdID = activeSpec?.displayID, vdID != 0 else { return nil }
-        let bounds = CGDisplayBounds(vdID)
-        let mode = CGDisplayCopyDisplayMode(vdID)
-        let lw = max(1, Int(bounds.width.rounded()))
-        let lh = max(1, Int(bounds.height.rounded()))
-        let pw = max(lw, mode?.pixelWidth ?? lw)
-        let ph = max(lh, mode?.pixelHeight ?? lh)
-        return (lw, lh, pw, ph)
+        let m = MacOSWindowing.displayMetrics(for: vdID, fallbackPixelWidth: 1, fallbackPixelHeight: 1)
+        return (m.logicalW, m.logicalH, m.pixelW, m.pixelH)
     }
 
-    /// Un-mirrors the physical display first, then destroys the virtual display so macOS snaps cleanly back to native Retina.
-    public func disable() {
+    public func disable(preservePhysicalSizeCache: Bool = false) {
         if let pair = mirroredPhysicalLock.withLock({ state -> (virtualID: CGDirectDisplayID, physicalID: CGDirectDisplayID)? in
-            let current = state
-            state = nil
-            return current
+            defer { state = nil }
+            return state
         }) {
             Self.unmirrorPhysicalDisplay(pair.physicalID)
         }
         display = nil
         activeSpec = nil
-        pinnedModeLock.withLock { $0 = nil }
+        if !preservePhysicalSizeCache { physicalLogicalSizes.removeAll() }
+    }
+
+    private nonisolated static func withDisplayConfig(_ configure: (CGDisplayConfigRef) -> Bool) -> Bool {
+        var configRef: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else { return false }
+        guard configure(config) else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
     }
 
     private nonisolated static func findBestHiDPIMode(
         for displayID: CGDirectDisplayID,
-        logicalWidth: Int,
-        logicalHeight: Int,
-        pixelWidth: Int,
-        pixelHeight: Int,
-        requireHiDPI: Bool = false
+        spec: ActiveSpec,
+        requireHiDPI: Bool
     ) -> CGDisplayMode? {
-        let options: [CFString: Any] = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any]
-        guard let modes = CGDisplayCopyAllDisplayModes(displayID, options as CFDictionary) as? [CGDisplayMode],
-              !modes.isEmpty else {
-            return nil
+        let opts: [CFString: Any] = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any]
+        guard let modes = CGDisplayCopyAllDisplayModes(displayID, opts as CFDictionary) as? [CGDisplayMode],
+              !modes.isEmpty else { return nil }
+
+        func rank(_ m: CGDisplayMode) -> Int {
+            let isHiDPI = m.pixelWidth > m.width && m.pixelHeight > m.height
+            if m.width == spec.logicalWidth && m.height == spec.logicalHeight {
+                if m.pixelWidth == spec.pixelWidth && m.pixelHeight == spec.pixelHeight { return 4 }
+                if isHiDPI { return 3 }
+            }
+            if requireHiDPI { return 0 }
+            if m.pixelWidth == spec.pixelWidth && m.pixelHeight == spec.pixelHeight { return 2 }
+            return 1
         }
-        // 1. Exact 2× HiDPI match (logical == clamped && pixel == 2× clamped)
-        if let exact = modes.first(where: {
-            $0.width == logicalWidth && $0.height == logicalHeight &&
-            $0.pixelWidth == pixelWidth && $0.pixelHeight == pixelHeight
-        }) {
-            return exact
-        }
-        // 2. Any HiDPI mode matching logical dimensions
-        if let hiDPILogical = modes.first(where: {
-            $0.width == logicalWidth && $0.height == logicalHeight &&
-            $0.pixelWidth > $0.width && $0.pixelHeight > $0.height
-        }) {
-            return hiDPILogical
-        }
-        if requireHiDPI {
-            return nil
-        }
-        // 3. Exact pixel match
-        if let pixelMatch = modes.first(where: {
-            $0.pixelWidth == pixelWidth && $0.pixelHeight == pixelHeight
-        }) {
-            return pixelMatch
-        }
-        return modes.first
+        guard let best = modes.max(by: { rank($0) < rank($1) }), rank(best) > 0 else { return nil }
+        return best
     }
 
     private nonisolated static func unmirrorPhysicalDisplay(_ physicalID: CGDirectDisplayID) {
         guard physicalID != 0 else { return }
         _ = activeMirrorsLock.withLock { $0.remove(physicalID) }
-        var configRef: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&configRef) == .success, let config = configRef else {
-            return
-        }
-        if CGConfigureDisplayMirrorOfDisplay(config, physicalID, kCGNullDirectDisplay) == .success {
-            CGCompleteDisplayConfiguration(config, .forSession)
-        } else {
-            CGCancelDisplayConfiguration(config)
-        }
+        _ = withDisplayConfig { CGConfigureDisplayMirrorOfDisplay($0, physicalID, kCGNullDirectDisplay) == .success }
     }
 }

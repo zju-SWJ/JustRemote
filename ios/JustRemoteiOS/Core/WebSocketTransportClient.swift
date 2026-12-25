@@ -4,7 +4,6 @@ import os
 
 // MARK: - Unified Encrypted Transport Abstraction (`QUICTransportClient` + `WebSocketTransportClient`)
 
-/// Shared disconnect / rejection cause emitted by both QUIC and WebSocket transports.
 public enum TransportDisconnectCause: Sendable, Equatable {
     case transport(String)
     case authRejected(code: String, message: String)
@@ -14,16 +13,15 @@ public enum TransportDisconnectCause: Sendable, Equatable {
 
     var logReason: String {
         switch self {
-        case .transport(let reason): return reason
-        case .authRejected(let code, _): return "auth_\(code)"
-        case .serverClosed(let code, _): return "closed_\(code)"
-        case .fatalHandshake(let reason): return "handshake_\(reason)"
-        case .networkError(let reason): return "nw_\(reason)"
+        case .transport(let r): return r
+        case .authRejected(let c, _): return "auth_\(c)"
+        case .serverClosed(let c, _): return "closed_\(c)"
+        case .fatalHandshake(let r): return "handshake_\(r)"
+        case .networkError(let r): return "nw_\(r)"
         }
     }
 }
 
-/// Thin 5-member encrypted transport protocol shared by QUIC (`TLS 1.3`) and WebSocket (`v1.3 E2EE`).
 public protocol RemoteTransportClient: AnyObject, Sendable {
     var wireProtocol: String { get }
     func start()
@@ -32,7 +30,37 @@ public protocol RemoteTransportClient: AnyObject, Sendable {
     func cancel()
 }
 
-// MARK: - Protocol v1.3 Encrypted WebSocket Transport (`NWConnection` + `Curve25519` + `AES-256-GCM`)
+/// Bounded drop-oldest FIFO queue for upstream 20 ms mic audio packets (`maxPending = 12` -> 240 ms).
+public struct AudioFrameSendQueue: Sendable {
+    public let maxPending: Int
+    public private(set) var inFlight = false
+    public private(set) var pending: [Data] = []
+    public private(set) var droppedCount = 0
+
+    public init(maxPending: Int = QUICTransportClient.maxPendingAudioFrames) {
+        self.maxPending = max(1, maxPending)
+        self.pending.reserveCapacity(self.maxPending + 1)
+    }
+
+    public mutating func enqueue(_ packet: Data) -> Data? {
+        if !inFlight { inFlight = true; return packet }
+        pending.append(packet)
+        if pending.count > maxPending {
+            let overflow = pending.count - maxPending
+            pending.removeFirst(overflow); droppedCount += overflow
+        }
+        return nil
+    }
+
+    public mutating func completeInFlight() -> Data? {
+        guard !pending.isEmpty else { inFlight = false; return nil }
+        return pending.removeFirst()
+    }
+
+    public mutating func reset() { inFlight = false; pending.removeAll(keepingCapacity: true) }
+}
+
+// MARK: - Protocol v1.3 Encrypted WebSocket Transport
 
 public final class WebSocketTransportClient: RemoteTransportClient, @unchecked Sendable {
     public var wireProtocol: String { "ws" }
@@ -49,7 +77,6 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
     private let pairingToken: String
     private let queue: DispatchQueue
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
-
     private let onAuthenticated: @Sendable (WebSocketTransportClient) -> Void
     private let onTextMessage: @Sendable (String) -> Void
     private let onBinaryFrame: @Sendable (Data, QUICStreamRole, UInt64) -> Void
@@ -57,8 +84,7 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
     private let onDisconnected: @Sendable (WebSocketTransportClient, TransportDisconnectCause) -> Void
 
     public init(
-        url: URL,
-        pairingToken: String,
+        url: URL, pairingToken: String,
         queue: DispatchQueue = DispatchQueue(label: "com.sunwujie.justremote.ios.ws", qos: .userInteractive),
         onAuthenticated: @escaping @Sendable (WebSocketTransportClient) -> Void,
         onTextMessage: @escaping @Sendable (String) -> Void,
@@ -66,57 +92,37 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
         onNetworkActivity: @escaping @Sendable () -> Void,
         onDisconnected: @escaping @Sendable (WebSocketTransportClient, TransportDisconnectCause) -> Void
     ) {
-        self.url = url
-        self.pairingToken = pairingToken
-        self.queue = queue
-        self.onAuthenticated = onAuthenticated
-        self.onTextMessage = onTextMessage
-        self.onBinaryFrame = onBinaryFrame
-        self.onNetworkActivity = onNetworkActivity
-        self.onDisconnected = onDisconnected
+        self.url = url; self.pairingToken = pairingToken; self.queue = queue
+        self.onAuthenticated = onAuthenticated; self.onTextMessage = onTextMessage
+        self.onBinaryFrame = onBinaryFrame; self.onNetworkActivity = onNetworkActivity; self.onDisconnected = onDisconnected
     }
 
-    /// Builds Apple-native `Network.framework` WebSocket parameters with `TCP_NODELAY` (no Nagle coalescing
-    /// on 40B mouse/scroll/key events) and `.interactiveVideo` WMM `AC_VI` QoS priority.
     public static func makeParameters(isTLS: Bool) -> NWParameters {
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.noDelay = true
-        tcpOptions.disableAckStretching = true
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 10
-        tcpOptions.keepaliveInterval = 5
-        tcpOptions.keepaliveCount = 3
-        tcpOptions.connectionTimeout = 8
-
-        let params = NWParameters(tls: isTLS ? NWProtocolTLS.Options() : nil, tcp: tcpOptions)
-        params.serviceClass = .interactiveVideo
-        params.expiredDNSBehavior = .allow
-
-        let wsOptions = NWProtocolWebSocket.Options()
-        wsOptions.autoReplyPing = true
-        wsOptions.maximumMessageSize = 16 * 1024 * 1024
-        params.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true; tcp.disableAckStretching = true; tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 10; tcp.keepaliveInterval = 5; tcp.keepaliveCount = 3; tcp.connectionTimeout = 8
+        let params = NWParameters(tls: isTLS ? NWProtocolTLS.Options() : nil, tcp: tcp)
+        params.serviceClass = .interactiveVideo; params.expiredDNSBehavior = .allow
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = true; ws.maximumMessageSize = 16 * 1024 * 1024
+        params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         return params
     }
 
-    /// Builds the v1.3 WebSocket URL (`ws(s)://<host>/ws?v=1.3&transport=...`) with zero plaintext token in URL.
     public static func makeURL(baseURL: String, transportHint: String) -> URL? {
-        guard var components = URLComponents(string: baseURL) else { return nil }
-        let scheme = components.scheme?.lowercased() ?? "http"
-        components.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
-        components.path = "/ws"
-        components.queryItems = [
-            URLQueryItem(name: "v", value: "1.3"),
-            URLQueryItem(name: "transport", value: transportHint)
-        ]
-        return components.url
+        guard var comps = URLComponents(string: baseURL) else { return nil }
+        let scheme = comps.scheme?.lowercased() ?? "http"
+        comps.scheme = (scheme == "https" || scheme == "wss") ? "wss" : "ws"
+        comps.path = "/ws"
+        comps.queryItems = [URLQueryItem(name: "v", value: "1.3"), URLQueryItem(name: "transport", value: transportHint)]
+        return comps.url
     }
 
     public static func closeCodeNumber(_ code: NWProtocolWebSocket.CloseCode?) -> UInt16 {
         switch code {
-        case .protocolCode(let proto): return proto.rawValue
-        case .privateCode(let priv): return priv
-        case .applicationCode(let app): return app
+        case .protocolCode(let c): return c.rawValue
+        case .privateCode(let c): return c
+        case .applicationCode(let c): return c
         case .none: return 0
         @unknown default: return 0
         }
@@ -124,139 +130,71 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
 
     public static func describeNWError(_ error: NWError) -> String {
         switch error {
-        case .posix(let code):
-            switch code {
-            case .ETIMEDOUT:
-                return L10n.tr("连接超时", "Connection timed out")
-            case .ECONNREFUSED, .EHOSTUNREACH, .EHOSTDOWN:
-                return L10n.tr("无法访问 Mac", "Cannot reach Mac")
-            case .ENETUNREACH, .ENETDOWN:
-                return L10n.tr("无网络连接", "No network connection")
-            default:
-                break
-            }
-        case .dns:
+        case .posix(.ETIMEDOUT): return L10n.tr("连接超时", "Connection timed out")
+        case .posix(.ECONNREFUSED), .posix(.EHOSTUNREACH), .posix(.EHOSTDOWN), .dns:
             return L10n.tr("无法访问 Mac", "Cannot reach Mac")
-        default:
-            break
+        case .posix(.ENETUNREACH), .posix(.ENETDOWN): return L10n.tr("无网络连接", "No network connection")
+        default: return L10n.tr("连接已中断", "Connection interrupted")
         }
-        return L10n.tr("连接已中断", "Connection interrupted")
     }
 
     public func start() {
-        let isTLS = (url.scheme?.lowercased() == "wss")
-        let connection = NWConnection(to: .url(url), using: Self.makeParameters(isTLS: isTLS))
-        let stored = stateLock.withLock { state -> Bool in
-            guard !state.isCancelled else { return false }
-            state.connection = connection
-            return true
+        let conn = NWConnection(to: .url(url), using: Self.makeParameters(isTLS: url.scheme?.lowercased() == "wss"))
+        guard stateLock.withLock({ guard !$0.isCancelled else { return false }; $0.connection = conn; return true }) else {
+            conn.cancel(); return
         }
-        guard stored else {
-            connection.cancel()
-            return
-        }
-
-        connection.stateUpdateHandler = { [weak self] state in
+        conn.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
-            case .ready:
-                self.receiveNextMessage(on: connection)
-            case .waiting(let error):
-                // Fail fast only on explicit port refusal; let transient Local Network prompts / Tailscale wake settle.
-                if case .posix(.ECONNREFUSED) = error {
-                    self.failAndClose(.networkError(Self.describeNWError(error)))
-                }
-            case .failed(let error):
-                self.failAndClose(.networkError(Self.describeNWError(error)))
-            case .cancelled:
-                break
-            default:
-                break
+            case .ready: self.receiveNextMessage(on: conn)
+            case .waiting(let err): if case .posix(.ECONNREFUSED) = err { self.terminateWS(.networkError(Self.describeNWError(err))) }
+            case .failed(let err): self.terminateWS(.networkError(Self.describeNWError(err)))
+            default: break
             }
         }
-        connection.start(queue: queue)
+        conn.start(queue: queue)
     }
 
     public func sendControlJSON(_ json: String, completion: (@Sendable () -> Void)? = nil) {
-        let target = stateLock.withLock { state -> (NWConnection, E2EESession)? in
-            guard !state.isCancelled, let conn = state.connection, let e2ee = state.e2ee else { return nil }
-            return (conn, e2ee)
+        guard let (conn, e2ee) = stateLock.withLock({ !$0.isCancelled ? ($0.connection, $0.e2ee) as? (NWConnection, E2EESession) : nil }) else {
+            completion?(); return
         }
-        guard let (conn, e2ee) = target else {
-            completion?()
-            return
-        }
-        do {
-            try sendSealed(opcode: .jsonText, plaintext: Data(json.utf8), e2ee: e2ee, on: conn, id: "jr-e2ee") { _ in
-                completion?()
-            }
-        } catch {
-            completion?()
-        }
+        do { try sendSealed(opcode: .jsonText, plaintext: Data(json.utf8), e2ee: e2ee, on: conn, id: "jr-e2ee") { _ in completion?() } }
+        catch { completion?() }
     }
 
     public func sendAudioBinary(_ payload: Data) {
-        let immediate = stateLock.withLock { state -> (Data, NWConnection, E2EESession)? in
-            guard !state.isCancelled, let conn = state.connection, let e2ee = state.e2ee else { return nil }
-            guard let packet = state.audioSendQueue.enqueue(payload) else { return nil }
-            return (packet, conn, e2ee)
+        let target: (Data, NWConnection, E2EESession)? = stateLock.withLock { s in
+            guard !s.isCancelled, let c = s.connection, let e = s.e2ee, let p = s.audioSendQueue.enqueue(payload) else { return nil }
+            return (p, c, e)
         }
-        if let (packet, conn, e2ee) = immediate {
-            flushAudioFrame(packet, e2ee: e2ee, on: conn)
-        }
+        if let (p, c, e) = target { flushWSAudio(p, e2ee: e, on: c) }
     }
 
-    public func cancel() {
-        _ = cancelAndClaimShutdown()
-    }
+    public func cancel() { _ = closeWS() }
 
-    // MARK: - Private Encrypted Send & Receive Loops
-
-    private func sendSealed(
-        opcode: E2EEInnerOpcode,
-        plaintext: Data,
-        e2ee: E2EESession,
-        on conn: NWConnection,
-        id: String,
-        completion: @escaping @Sendable (NWError?) -> Void
-    ) throws {
-        try e2ee.send(opcode: opcode, plaintext: plaintext) { envelope in
-            let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
-            let ctx = NWConnection.ContentContext(identifier: id, metadata: [meta])
-            conn.send(content: envelope, contentContext: ctx, isComplete: true, completion: .contentProcessed(completion))
+    private func sendSealed(opcode: E2EEInnerOpcode, plaintext: Data, e2ee: E2EESession,
+                            on conn: NWConnection, id: String, completion: @escaping @Sendable (NWError?) -> Void) throws {
+        try e2ee.send(opcode: opcode, plaintext: plaintext) { env in
+            let ctx = NWConnection.ContentContext(identifier: id, metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
+            conn.send(content: env, contentContext: ctx, isComplete: true, completion: .contentProcessed(completion))
         }
     }
 
-    private func flushAudioFrame(_ payload: Data, e2ee: E2EESession, on conn: NWConnection) {
+    private func flushWSAudio(_ payload: Data, e2ee: E2EESession, on conn: NWConnection) {
         do {
             try sendSealed(opcode: .binaryFrame, plaintext: payload, e2ee: e2ee, on: conn, id: "jr-mic") { [weak self] error in
                 guard let self else { return }
-                if error != nil {
-                    self.stateLock.withLock { $0.audioSendQueue.reset() }
-                    return
+                if error != nil { self.stateLock.withLock { $0.audioSendQueue.reset() }; return }
+                let next: (Data, NWConnection, E2EESession)? = self.stateLock.withLock { s in
+                    guard !s.isCancelled, let c = s.connection, let e = s.e2ee else { s.audioSendQueue.reset(); return nil }
+                    return s.audioSendQueue.completeInFlight().map { ($0, c, e) }
                 }
-                let next = self.stateLock.withLock { state -> (Data, NWConnection, E2EESession)? in
-                    guard !state.isCancelled, let c = state.connection, let e = state.e2ee else {
-                        state.audioSendQueue.reset()
-                        return nil
-                    }
-                    guard let item = state.audioSendQueue.completeInFlight() else { return nil }
-                    return (item, c, e)
-                }
-                if let (nextPayload, nextConn, nextE2EE) = next {
-                    self.flushAudioFrame(nextPayload, e2ee: nextE2EE, on: nextConn)
-                }
+                if let (p, c, e) = next { self.flushWSAudio(p, e2ee: e, on: c) }
             }
         } catch {
             stateLock.withLock { $0.audioSendQueue.reset() }
         }
-    }
-
-    private func sendPlaintextHandshake<T: Encodable>(_ message: T, on conn: NWConnection) {
-        guard let json = ClientMessageEncoder.encodeJSON(message) else { return }
-        let meta = NWProtocolWebSocket.Metadata(opcode: .text)
-        let ctx = NWConnection.ContentContext(identifier: "jr-handshake", metadata: [meta])
-        conn.send(content: Data(json.utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
     }
 
     private func receiveNextMessage(on conn: NWConnection) {
@@ -264,74 +202,48 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
             guard let self else { return }
             let wsMeta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
             let opcode = wsMeta?.opcode
-            let closeCode = wsMeta?.closeCode
-
             if opcode == .close {
-                let reason = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                self.failAndClose(.serverClosed(code: Self.closeCodeNumber(closeCode), reason: reason))
+                self.terminateWS(.serverClosed(code: Self.closeCodeNumber(wsMeta?.closeCode), reason: data.flatMap { String(data: $0, encoding: .utf8) } ?? ""))
                 return
             }
-
-            if let error {
-                self.failAndClose(.networkError(Self.describeNWError(error)))
-                return
-            }
-
+            if let error { self.terminateWS(.networkError(Self.describeNWError(error))); return }
             if opcode == .ping || opcode == .pong {
                 self.onNetworkActivity()
-                if !self.stateLock.withLock({ $0.isCancelled }) {
-                    self.receiveNextMessage(on: conn)
-                }
+                if !self.stateLock.withLock({ $0.isCancelled }) { self.receiveNextMessage(on: conn) }
                 return
             }
+            guard let payload = data else { self.terminateWS(.networkError(L10n.tr("连接已中断", "Connection interrupted"))); return }
+            let snap = self.stateLock.withLock { ($0.isCancelled, $0.e2ee) }
+            guard !snap.0 else { return }
 
-            guard let payload = data else {
-                self.failAndClose(.networkError(L10n.tr("连接已中断", "Connection interrupted")))
-                return
-            }
-
-            let snapshot = self.stateLock.withLock { state -> (cancelled: Bool, e2ee: E2EESession?) in
-                (state.isCancelled, state.e2ee)
-            }
-            guard !snapshot.cancelled else { return }
-
-            if let e2ee = snapshot.e2ee {
+            if let e2ee = snap.1 {
                 if opcode == .binary {
-                    let recvTimeUs = DispatchTime.now().uptimeNanoseconds / 1_000
+                    let recvUs = DispatchTime.now().uptimeNanoseconds / 1_000
                     do {
-                        let (innerOpcode, plaintext) = try e2ee.open(envelope: payload)
-                        self.onNetworkActivity()
-                        self.receiveNextMessage(on: conn)
-                        switch innerOpcode {
-                        case .textJSON:
-                            if let text = String(data: plaintext, encoding: .utf8) {
-                                self.onTextMessage(text)
-                            }
-                        case .binaryJR:
-                            self.onBinaryFrame(plaintext, .video, recvTimeUs)
+                        let (innerOp, plain) = try e2ee.open(envelope: payload)
+                        self.onNetworkActivity(); self.receiveNextMessage(on: conn)
+                        switch innerOp {
+                        case .textJSON: if let text = String(data: plain, encoding: .utf8) { self.onTextMessage(text) }
+                        case .binaryJR: self.onBinaryFrame(plain, .video, recvUs)
                         }
                     } catch {
-                        self.failAndClose(.networkError(L10n.tr("端到端加密校验失败，连接已重置", "Couldn’t verify the encrypted message. The connection was reset.")))
+                        self.terminateWS(.networkError(L10n.tr("端到端加密校验失败，连接已重置", "Couldn’t verify the encrypted message. The connection was reset.")))
                     }
                 } else if opcode == .text {
-                    self.failAndClose(.networkError(L10n.tr("检测到未加密报文，已中断连接", "Disconnected after receiving an unencrypted message.")))
+                    self.terminateWS(.networkError(L10n.tr("检测到未加密报文，已中断连接", "Disconnected after receiving an unencrypted message.")))
                 } else {
                     self.receiveNextMessage(on: conn)
                 }
                 return
             }
 
-            // Pre-auth handshake runs strictly serially on `wsQueue` before re-arming receive so `authOk`
-            // installs `state.e2ee` strictly before the first post-auth encrypted frame is read.
             if opcode == .text, let text = String(data: payload, encoding: .utf8) {
                 self.handleHandshakeText(text, on: conn)
             } else if opcode == .binary {
-                self.failAndClose(.networkError(L10n.tr("握手阶段收到非法二进制数据", "Received invalid data while establishing the connection.")))
+                self.terminateWS(.networkError(L10n.tr("握手阶段收到非法二进制数据", "Received invalid data while establishing the connection.")))
                 return
             }
-            if !self.stateLock.withLock({ $0.isCancelled }) {
-                self.receiveNextMessage(on: conn)
-            }
+            if !self.stateLock.withLock({ $0.isCancelled }) { self.receiveNextMessage(on: conn) }
         }
     }
 
@@ -340,69 +252,48 @@ public final class WebSocketTransportClient: RemoteTransportClient, @unchecked S
         switch message {
         case .authChallenge(let challenge):
             do {
-                let result = try E2EESession.beginClientHandshake(
-                    challenge: challenge,
-                    pairingToken: pairingToken
-                )
-                stateLock.withLock { $0.pendingE2EE = result.session }
-                sendPlaintextHandshake(result.responseMessage, on: conn)
+                let res = try E2EESession.beginClientHandshake(challenge: challenge, pairingToken: pairingToken)
+                stateLock.withLock { $0.pendingE2EE = res.session }
+                if let json = ClientMessageEncoder.encodeJSON(res.responseMessage) {
+                    let ctx = NWConnection.ContentContext(identifier: "jr-handshake", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+                    conn.send(content: Data(json.utf8), contentContext: ctx, isComplete: true, completion: .contentProcessed { _ in })
+                }
             } catch {
-                failAndClose(.fatalHandshake(L10n.tr("端到端加密握手初始化失败", "Couldn’t start an encrypted connection.")))
+                terminateWS(.fatalHandshake(L10n.tr("端到端加密握手初始化失败", "Couldn’t start an encrypted connection.")))
             }
-
         case .authOk(let ok):
             guard let pending = stateLock.withLock({ $0.pendingE2EE }) else {
-                failAndClose(.fatalHandshake(L10n.tr("无效的加密握手状态", "Unexpected state during encrypted connection setup.")))
-                return
+                terminateWS(.fatalHandshake(L10n.tr("无效的加密握手状态", "Unexpected state during encrypted connection setup."))); return
             }
             do {
                 try pending.verifyServerProof(ok.serverProof)
-                let activated = stateLock.withLock { state -> Bool in
-                    guard !state.isCancelled else { return false }
-                    state.pendingE2EE = nil
-                    state.e2ee = pending
-                    return true
+                let activated = stateLock.withLock { s -> Bool in
+                    guard !s.isCancelled else { return false }; s.pendingE2EE = nil; s.e2ee = pending; return true
                 }
-                if activated {
-                    onNetworkActivity()
-                    onAuthenticated(self)
-                }
+                if activated { onNetworkActivity(); onAuthenticated(self) }
             } catch {
-                failAndClose(.fatalHandshake(L10n.tr("服务端身份校验失败，请重新配对", "Couldn’t verify your Mac. Pair it again.")))
+                terminateWS(.fatalHandshake(L10n.tr("服务端身份校验失败，请重新配对", "Couldn’t verify your Mac. Pair it again.")))
             }
-
         case .error(let err):
-            if err.code == "unauthorized" || err.code == "rate_limited" {
-                failAndClose(.authRejected(code: err.code, message: err.message))
-            } else {
-                onTextMessage(text)
-            }
-
+            if err.code == "unauthorized" || err.code == "rate_limited" { terminateWS(.authRejected(code: err.code, message: err.message)) }
+            else { onTextMessage(text) }
         default:
-            failAndClose(.fatalHandshake(L10n.tr("服务端未启用 v1.3 端到端加密协议", "Your Mac doesn’t support the v1.3 encrypted connection. Update JustRemote on your Mac.")))
+            terminateWS(.fatalHandshake(L10n.tr("服务端未启用 v1.3 端到端加密协议", "Your Mac doesn’t support the v1.3 encrypted connection. Update JustRemote on your Mac.")))
         }
     }
 
     @discardableResult
-    private func cancelAndClaimShutdown() -> Bool {
-        let (claimed, conn) = stateLock.withLock { state -> (Bool, NWConnection?) in
-            if state.isCancelled { return (false, nil) }
-            state.isCancelled = true
-            let c = state.connection
-            state.connection = nil
-            state.pendingE2EE = nil
-            state.e2ee = nil
-            state.audioSendQueue.reset()
+    private func closeWS() -> Bool {
+        let (claimed, conn) = stateLock.withLock { s -> (Bool, NWConnection?) in
+            guard !s.isCancelled else { return (false, nil) }
+            s.isCancelled = true; let c = s.connection; s.connection = nil; s.pendingE2EE = nil; s.e2ee = nil; s.audioSendQueue.reset()
             return (true, c)
         }
-        conn?.stateUpdateHandler = nil
-        conn?.cancel()
+        conn?.stateUpdateHandler = nil; conn?.cancel()
         return claimed
     }
 
-    private func failAndClose(_ cause: TransportDisconnectCause) {
-        if cancelAndClaimShutdown() {
-            onDisconnected(self, cause)
-        }
+    private func terminateWS(_ cause: TransportDisconnectCause) {
+        if closeWS() { onDisconnected(self, cause) }
     }
 }

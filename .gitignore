@@ -40,3 +40,5 @@ ios/Local.xcconfig
 *.swp
 *.swo
 *~
+__pycache__/
+*.pyc

@@ -140,6 +140,6 @@ private struct RootContentView: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.22), value: client.connectionState.isActiveOrConnecting)
+        .animation(.easeInOut, value: client.connectionState.isActiveOrConnecting)
     }
 }

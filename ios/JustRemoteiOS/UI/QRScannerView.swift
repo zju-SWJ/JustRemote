@@ -178,9 +178,9 @@ struct QRScannerSheetView: View {
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(foreground)
-                .frame(width: 44, height: 44)
+                .frame(width: JustUI.touchTarget, height: JustUI.touchTarget)
                 .adaptiveGlass(in: Circle(), interactive: true)
         }
         .accessibilityLabel(accessibilityLabel)

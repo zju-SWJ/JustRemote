@@ -8,10 +8,11 @@ import Security
 public enum QUICFraming {
     public static let alpn: String = "justremote-quic-v1"
     public static let maxPayloadBytes: Int = 16_000_000
+    public static let receiveChunkBytes: Int = 65_536
     public static let headerSize: Int = 5
-    public static let headerBytes: Int = 5
+    public static let headerBytes: Int = headerSize
 
-    public enum StreamRole: UInt8, Sendable, CaseIterable, Equatable {
+    public enum StreamRole: UInt8, Sendable, CaseIterable, Equatable, Hashable {
         case control = 0x01
         case video = 0x02
         case crisp = 0x03
@@ -26,7 +27,6 @@ public enum QUICFraming {
         public static let binaryFrame: Self = .binaryJR
     }
 
-    /// Encodes the 5-byte stream frame header: `[4-byte BE UInt32 payloadLength][1-byte kind]`.
     public static func encodeHeader(kind: FrameKind, payloadLength: Int) -> Data {
         var hdr = Data(count: headerSize)
         let len = UInt32(clamping: max(0, payloadLength))
@@ -44,6 +44,13 @@ public enum QUICFraming {
         return out
     }
 
+    public static func encodeJSONFrame<T: Encodable>(_ message: T) -> Data? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let payload = try? enc.encode(message) else { return nil }
+        return encodeFrame(kind: .textJSON, payload: payload)
+    }
+
     public static func decodeHeader(_ data: Data) -> (length: Int, kind: FrameKind)? {
         guard data.count >= headerSize else { return nil }
         return data.withUnsafeBytes { raw in
@@ -59,45 +66,22 @@ public enum QUICFraming {
     }
 
     private static func hmacHex(pairingToken: String, message: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: deriveTokenKey(pairingToken))
-        return hexEncode(mac)
+        hexEncode(HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: deriveTokenKey(pairingToken)))
     }
 
-    /// Client HMAC proof binding the pairing token to both nonces and the pinned TLS 1.3 certificate SHA-256.
-    public static func clientProof(
-        pairingToken: String,
-        serverNonce: String,
-        clientNonce: String,
-        certSHA256: String
-    ) -> String {
+    public static func clientProof(pairingToken: String, serverNonce: String, clientNonce: String, certSHA256: String) -> String {
         hmacHex(pairingToken: pairingToken, message: "jr-quic-v1|\(serverNonce)|\(clientNonce)|\(certSHA256.lowercased())")
     }
 
-    public static func computeClientProof(
-        pairingToken: String,
-        serverNonce: String,
-        clientNonce: String,
-        certSHA256: String
-    ) -> String {
+    public static func computeClientProof(pairingToken: String, serverNonce: String, clientNonce: String, certSHA256: String) -> String {
         clientProof(pairingToken: pairingToken, serverNonce: serverNonce, clientNonce: clientNonce, certSHA256: certSHA256)
     }
 
-    /// Server HMAC proof confirming host possession of the pairing token for the pinned certificate.
-    public static func serverProof(
-        pairingToken: String,
-        clientNonce: String,
-        serverNonce: String,
-        certSHA256: String
-    ) -> String {
+    public static func serverProof(pairingToken: String, clientNonce: String, serverNonce: String, certSHA256: String) -> String {
         hmacHex(pairingToken: pairingToken, message: "jr-quic-v1-srv|\(clientNonce)|\(serverNonce)|\(certSHA256.lowercased())")
     }
 
-    public static func computeServerProof(
-        pairingToken: String,
-        clientNonce: String,
-        serverNonce: String,
-        certSHA256: String
-    ) -> String {
+    public static func computeServerProof(pairingToken: String, clientNonce: String, serverNonce: String, certSHA256: String) -> String {
         serverProof(pairingToken: pairingToken, clientNonce: clientNonce, serverNonce: serverNonce, certSHA256: certSHA256)
     }
 
@@ -112,11 +96,8 @@ public enum QUICFraming {
     }
 
     public static func isValidCertSHA256Hex(_ hex: String) -> Bool {
-        guard hex.count == 64 else { return false }
-        return hex.unicodeScalars.allSatisfy { scalar in
-            (scalar >= "0" && scalar <= "9")
-                || (scalar >= "a" && scalar <= "f")
-                || (scalar >= "A" && scalar <= "F")
+        hex.count == 64 && hex.unicodeScalars.allSatisfy {
+            ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") || ($0 >= "A" && $0 <= "F")
         }
     }
 
@@ -128,14 +109,15 @@ public enum QUICFraming {
     }
 
     public static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
-        let ab = Array(a.utf8)
-        let bb = Array(b.utf8)
-        guard ab.count == bb.count, !ab.isEmpty else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<ab.count {
-            diff |= ab[i] ^ bb[i]
-        }
-        return diff == 0
+        let ad = Data(a.utf8), bd = Data(b.utf8)
+        return !ad.isEmpty && E2EESession.constantTimeEqual(ad, bd)
+    }
+
+    /// Shared RTT-adaptive inter-chunk pacing for 512 KiB file transfers (used by both macOS and iOS).
+    public static func fileChunkPacingNanoseconds(rttMs: Double?, queueSaturated: Bool = false) -> UInt64 {
+        if queueSaturated { return 15_000_000 }
+        let rtt = (rttMs?.isFinite == true && (rttMs ?? -1) >= 0) ? (rttMs ?? 12.0) : 12.0
+        return UInt64((min(12.0, max(2.0, rtt * 0.12)) * 1_000_000.0).rounded())
     }
 
     private static let hexChars: [Character] = Array("0123456789abcdef")
@@ -149,11 +131,8 @@ public struct QUICChallengeMessage: Codable, Sendable, Equatable {
     public let type: String
     public let nonce: String
     public let certSHA256: String
-
     public init(type: String = "quicChallenge", nonce: String, certSHA256: String) {
-        self.type = type
-        self.nonce = nonce
-        self.certSHA256 = certSHA256
+        self.type = type; self.nonce = nonce; self.certSHA256 = certSHA256
     }
 }
 
@@ -161,23 +140,17 @@ public struct QUICAuthMessage: Codable, Sendable, Equatable {
     public let type: String
     public let clientNonce: String
     public let proof: String
-    public let transportHint: String
-
+    public let transportHint: String?
     public init(clientNonce: String, proof: String, transportHint: String) {
-        self.type = "quicAuth"
-        self.clientNonce = clientNonce
-        self.proof = proof
-        self.transportHint = transportHint
+        self.type = "quicAuth"; self.clientNonce = clientNonce; self.proof = proof; self.transportHint = transportHint
     }
 }
 
 public struct QUICAuthOkMessage: Codable, Sendable, Equatable {
     public let type: String
     public let serverProof: String
-
     public init(type: String = "quicAuthOk", serverProof: String) {
-        self.type = type
-        self.serverProof = serverProof
+        self.type = type; self.serverProof = serverProof
     }
 }
 
@@ -185,11 +158,8 @@ public struct QUICAuthErrorMessage: Codable, Sendable, Equatable {
     public let type: String
     public let code: Int
     public let reason: String
-
     public init(type: String = "quicAuthError", code: Int, reason: String) {
-        self.type = type
-        self.code = code
-        self.reason = reason
+        self.type = type; self.code = code; self.reason = reason
     }
 }
 
@@ -197,10 +167,7 @@ public struct QUICCloseMessage: Codable, Sendable, Equatable {
     public let type: String
     public let code: UInt16
     public let reason: String
-
     public init(type: String = "quicClose", code: UInt16, reason: String) {
-        self.type = type
-        self.code = code
-        self.reason = reason
+        self.type = type; self.code = code; self.reason = reason
     }
 }
