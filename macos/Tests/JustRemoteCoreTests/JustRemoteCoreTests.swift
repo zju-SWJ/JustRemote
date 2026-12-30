@@ -1749,10 +1749,261 @@ final class JustRemoteCoreTests: XCTestCase {
         // Dry-run MacAudioMuter never touches real Mac speaker hardware
         let muter = MacAudioMuter(isDryRun: true)
         XCTAssertFalse(muter.isMutedByEngine)
-        muter.muteIfNeeded()
+        XCTAssertEqual(muter.muteIfNeeded(), .dryRun)
+        XCTAssertEqual(muter.muteIfNeeded(), .alreadyMuted)
         XCTAssertTrue(muter.isMutedByEngine)
         muter.restoreIfNeeded()
         XCTAssertFalse(muter.isMutedByEngine)
+    }
+
+    private final class FakeAudioOutputBackend: MacAudioOutputBackend, @unchecked Sendable {
+        struct Device {
+            var id: AudioDeviceID
+            var uid: String
+            var transport: String
+            var isBuiltIn: Bool
+            var isHidden: Bool = false
+            var hasOutputChannels: Bool = true
+            var muteValues: [AudioObjectPropertyElement: UInt32] = [:]
+            var muteSettable: Set<AudioObjectPropertyElement> = []
+            var volumeValues: [AudioObjectPropertyElement: Float32] = [:]
+            var volumeSettable: Set<AudioObjectPropertyElement> = []
+        }
+
+        private let lock = NSLock()
+        var devices: [Device]
+        var defaultOutID: AudioDeviceID?
+        var defaultSysOutID: AudioDeviceID?
+        var operations: [String] = []
+        var observer: (@Sendable () -> Void)?
+        var observerCancelCount = 0
+
+        init(devices: [Device], defaultOutID: AudioDeviceID?, defaultSysOutID: AudioDeviceID?) {
+            self.devices = devices
+            self.defaultOutID = defaultOutID
+            self.defaultSysOutID = defaultSysOutID
+        }
+
+        func startObservingDefaultOutputChanges(_ handler: @escaping @Sendable () -> Void) -> (@Sendable () -> Void)? {
+            lock.withLock { observer = handler }
+            return { [weak self] in
+                self?.lock.withLock {
+                    self?.observer = nil
+                    self?.observerCancelCount += 1
+                }
+            }
+        }
+
+        func simulateExternalSwitch(defaultOut: AudioDeviceID, defaultSysOut: AudioDeviceID? = nil) {
+            let handler: (@Sendable () -> Void)? = lock.withLock {
+                defaultOutID = defaultOut
+                if let defaultSysOut { defaultSysOutID = defaultSysOut }
+                return observer
+            }
+            handler?()
+        }
+
+        func defaultOutputDeviceID() -> AudioDeviceID? { lock.withLock { defaultOutID } }
+        func defaultSystemOutputDeviceID() -> AudioDeviceID? { lock.withLock { defaultSysOutID } }
+
+        func setDefaultOutputDevice(id: AudioDeviceID) -> Bool {
+            lock.withLock {
+                guard devices.contains(where: { $0.id == id }) else { return false }
+                defaultOutID = id
+                operations.append("setDefaultOut(\(id))")
+                return true
+            }
+        }
+
+        func setDefaultSystemOutputDevice(id: AudioDeviceID) -> Bool {
+            lock.withLock {
+                guard devices.contains(where: { $0.id == id }) else { return false }
+                defaultSysOutID = id
+                operations.append("setDefaultSysOut(\(id))")
+                return true
+            }
+        }
+
+        func outputDevices() -> [AudioOutputDeviceDescriptor] {
+            lock.withLock {
+                devices.map {
+                    AudioOutputDeviceDescriptor(
+                        id: $0.id, uid: $0.uid, transport: $0.transport,
+                        isBuiltIn: $0.isBuiltIn, isHidden: $0.isHidden, hasOutputChannels: $0.hasOutputChannels
+                    )
+                }
+            }
+        }
+
+        func deviceUID(for id: AudioDeviceID) -> String? { lock.withLock { devices.first { $0.id == id }?.uid } }
+        func deviceID(forUID uid: String) -> AudioDeviceID? { lock.withLock { devices.first { $0.uid == uid }?.id } }
+        func transportLabel(for id: AudioDeviceID) -> String { lock.withLock { devices.first { $0.id == id }?.transport ?? "unknown" } }
+
+        func isMuteSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
+            lock.withLock { devices.first { $0.id == deviceID }?.muteSettable.contains(element) ?? false }
+        }
+        func getMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> UInt32? {
+            lock.withLock { devices.first { $0.id == deviceID }?.muteValues[element] }
+        }
+        func setMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: UInt32) -> Bool {
+            lock.withLock {
+                guard let i = devices.firstIndex(where: { $0.id == deviceID }), devices[i].muteSettable.contains(element) else { return false }
+                devices[i].muteValues[element] = value
+                operations.append("setMute(\(deviceID),\(element),\(value))")
+                return true
+            }
+        }
+
+        func isVolumeSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
+            lock.withLock { devices.first { $0.id == deviceID }?.volumeSettable.contains(element) ?? false }
+        }
+        func getVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Float32? {
+            lock.withLock { devices.first { $0.id == deviceID }?.volumeValues[element] }
+        }
+        func setVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: Float32) -> Bool {
+            lock.withLock {
+                guard let i = devices.firstIndex(where: { $0.id == deviceID }), devices[i].volumeSettable.contains(element) else { return false }
+                devices[i].volumeValues[element] = value
+                operations.append("setVolume(\(deviceID),\(element),\(value))")
+                return true
+            }
+        }
+    }
+
+    func testMacAudioMuterRedirectsUnmuteableExternalMonitorAndRestoresInZeroLeakOrder() {
+        let monitor = FakeAudioOutputBackend.Device(
+            id: 88, uid: "DELL-S2725QC-UID", transport: "displayPort", isBuiltIn: false
+        )
+        let micSink = FakeAudioOutputBackend.Device(
+            id: 86, uid: CoreAudioVirtualMicBackend.sinkDeviceUID, transport: "virtual", isBuiltIn: false,
+            isHidden: false, hasOutputChannels: true, muteValues: [0: 0], muteSettable: [0]
+        )
+        let usbDac = FakeAudioOutputBackend.Device(
+            id: 92, uid: "USB-DAC-UID", transport: "usb", isBuiltIn: false,
+            muteValues: [0: 0], muteSettable: [0]
+        )
+        let builtIn = FakeAudioOutputBackend.Device(
+            id: 71, uid: "BuiltInSpeakerDevice", transport: "builtIn", isBuiltIn: true,
+            muteValues: [0: 0], muteSettable: [0]
+        )
+        let backend = FakeAudioOutputBackend(
+            devices: [monitor, micSink, usbDac, builtIn], defaultOutID: 88, defaultSysOutID: 88
+        )
+        let muter = MacAudioMuter(isDryRun: false, backend: backend)
+
+        // Mute must pre-mute built-in speaker BEFORE switching default & system outputs away from DisplayPort monitor
+        XCTAssertEqual(muter.muteIfNeeded(), .redirected(fromTransport: "displayPort", toTransport: "builtIn"))
+        XCTAssertTrue(muter.isMutedByEngine)
+        XCTAssertEqual(backend.defaultOutID, 71)
+        XCTAssertEqual(backend.defaultSysOutID, 71)
+        XCTAssertEqual(backend.getMute(deviceID: 71, element: 0), 1)
+        XCTAssertEqual(backend.operations, ["setMute(71,0,1)", "setDefaultOut(71)", "setDefaultSysOut(71)"])
+
+        // Second call while still redirected is a no-op
+        XCTAssertEqual(muter.muteIfNeeded(), .alreadyMuted)
+
+        // Simulate DisplayPort AudioDeviceID changing after display wake (UID stays stable)
+        backend.devices[0].id = 188
+        backend.operations.removeAll()
+
+        // Restore must switch default outputs back to monitor FIRST, then unmute built-in speaker (zero leak)
+        muter.restoreIfNeeded()
+        XCTAssertFalse(muter.isMutedByEngine)
+        XCTAssertEqual(backend.defaultOutID, 188)
+        XCTAssertEqual(backend.defaultSysOutID, 188)
+        XCTAssertEqual(backend.getMute(deviceID: 71, element: 0), 0)
+        XCTAssertEqual(backend.operations, ["setDefaultOut(188)", "setDefaultSysOut(188)", "setMute(71,0,0)"])
+    }
+
+    func testMacAudioMuterPerChannelControlsMuteBothChannelsAndHandleDrift() {
+        // Device with per-channel [1, 2] mute controls (verifies no || short-circuit skipping channel 2)
+        let stereoDAC = FakeAudioOutputBackend.Device(
+            id: 50, uid: "STEREO-DAC", transport: "usb", isBuiltIn: false,
+            muteValues: [1: 0, 2: 0], muteSettable: [1, 2]
+        )
+        let monitor = FakeAudioOutputBackend.Device(
+            id: 88, uid: "HDMI-MON", transport: "hdmi", isBuiltIn: false
+        )
+        let builtIn = FakeAudioOutputBackend.Device(
+            id: 71, uid: "BuiltInSpeakerDevice", transport: "builtIn", isBuiltIn: true,
+            volumeValues: [1: 0.4, 2: 0.6], volumeSettable: [1, 2]
+        )
+        let backend = FakeAudioOutputBackend(
+            devices: [stereoDAC, monitor, builtIn], defaultOutID: 50, defaultSysOutID: 71
+        )
+        let muter = MacAudioMuter(isDryRun: false, backend: backend)
+
+        XCTAssertEqual(muter.muteIfNeeded(), .direct(transport: "usb"))
+        XCTAssertEqual(backend.getMute(deviceID: 50, element: 1), 1)
+        XCTAssertEqual(backend.getMute(deviceID: 50, element: 2), 1)
+
+        // Simulate OS switching default output to unmuteable HDMI monitor mid-session
+        backend.defaultOutID = 88
+        XCTAssertEqual(muter.muteIfNeeded(), .redirected(fromTransport: "hdmi", toTransport: "builtIn"))
+        // Old stereo DAC must have been restored cleanly, and built-in volume zeroed on BOTH channels
+        XCTAssertEqual(backend.getMute(deviceID: 50, element: 1), 0)
+        XCTAssertEqual(backend.getMute(deviceID: 50, element: 2), 0)
+        XCTAssertEqual(backend.defaultOutID, 71)
+        XCTAssertEqual(backend.getVolume(deviceID: 71, element: 1), 0.0)
+        XCTAssertEqual(backend.getVolume(deviceID: 71, element: 2), 0.0)
+
+        // Restore must NOT overwrite defaultSysOutID (which was already 71, not 88)
+        muter.restoreIfNeeded()
+        XCTAssertEqual(backend.defaultOutID, 88)
+        XCTAssertEqual(backend.defaultSysOutID, 71)
+        XCTAssertEqual(backend.getVolume(deviceID: 71, element: 1), 0.4)
+        XCTAssertEqual(backend.getVolume(deviceID: 71, element: 2), 0.6)
+
+        // No muteable fallback available -> fails gracefully without muting
+        let soloMonitorBackend = FakeAudioOutputBackend(devices: [monitor], defaultOutID: 88, defaultSysOutID: 88)
+        let soloMuter = MacAudioMuter(isDryRun: false, backend: soloMonitorBackend)
+        XCTAssertEqual(soloMuter.muteIfNeeded(), .unavailable(transport: "hdmi"))
+        XCTAssertFalse(soloMuter.isMutedByEngine)
+    }
+
+    func testMacAudioMuterObserverReRedirectsMidSessionMonitorSwitchAndMigratesToAirPods() {
+        let monitor = FakeAudioOutputBackend.Device(
+            id: 88, uid: "DELL-S2725QC-UID", transport: "displayPort", isBuiltIn: false
+        )
+        let builtIn = FakeAudioOutputBackend.Device(
+            id: 71, uid: "BuiltInSpeakerDevice", transport: "builtIn", isBuiltIn: true,
+            muteValues: [0: 0], muteSettable: [0]
+        )
+        let airPods = FakeAudioOutputBackend.Device(
+            id: 95, uid: "AIRPODS-UID", transport: "bluetooth", isBuiltIn: false,
+            muteValues: [0: 0], muteSettable: [0]
+        )
+        let backend = FakeAudioOutputBackend(
+            devices: [monitor, builtIn, airPods], defaultOutID: 88, defaultSysOutID: 88
+        )
+        let muter = MacAudioMuter(isDryRun: false, backend: backend)
+
+        // Initial mute redirects DELL monitor -> muted built-in speaker and installs observer
+        XCTAssertEqual(muter.muteIfNeeded(), .redirected(fromTransport: "displayPort", toTransport: "builtIn"))
+        XCTAssertNotNil(backend.observer)
+        backend.operations.removeAll()
+
+        // Mid-session user/OS switches default output to DELL monitor in Control Center ->
+        // observer immediately snaps back to already-muted built-in speaker WITHOUT unmuting it
+        backend.simulateExternalSwitch(defaultOut: 88, defaultSysOut: 88)
+        XCTAssertEqual(backend.defaultOutID, 71)
+        XCTAssertEqual(backend.defaultSysOutID, 71)
+        XCTAssertEqual(backend.getMute(deviceID: 71, element: 0), 1)
+        XCTAssertEqual(backend.operations, ["setDefaultOut(71)", "setDefaultSysOut(71)"])
+
+        // Mid-session user plugs in AirPods (hardware-muteable) -> migrates mute to AirPods and restores built-in speaker
+        backend.operations.removeAll()
+        backend.simulateExternalSwitch(defaultOut: 95)
+        XCTAssertEqual(backend.defaultOutID, 95)
+        XCTAssertEqual(backend.getMute(deviceID: 95, element: 0), 1)
+        XCTAssertEqual(backend.getMute(deviceID: 71, element: 0), 0)
+
+        // Restore unregisters observer first, then unmutes AirPods without switching away
+        muter.restoreIfNeeded()
+        XCTAssertNil(backend.observer)
+        XCTAssertEqual(backend.observerCancelCount, 1)
+        XCTAssertEqual(backend.defaultOutID, 95)
+        XCTAssertEqual(backend.getMute(deviceID: 95, element: 0), 0)
     }
 
     // MARK: - 20. Protocol v1.4 Privacy Curtain Input Filter (`JRMT` Tag & Fail-Safe Emergency Unlock)

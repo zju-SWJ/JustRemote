@@ -1065,9 +1065,26 @@ public final class RemoteEngine: ObservableObject {
         broadcastPrivacyState(enabled: isPrivacyModeEnabled, reason: reason)
     }
 
+    private nonisolated func logAudioMuteOutcome(_ outcome: MacAudioMuter.MuteOutcome) {
+        switch outcome {
+        case .direct(let transport):
+            diagnosticLog.recordMilestone("audio", "mute=direct transport=\(transport)")
+        case .redirected(let fromTransport, let toTransport):
+            diagnosticLog.recordMilestone("audio", "mute=redirect from=\(fromTransport) to=\(toTransport)")
+        case .unavailable(let transport):
+            diagnosticLog.recordMilestone("audio", "mute=unavailable transport=\(transport)")
+        case .alreadyMuted, .dryRun:
+            break
+        }
+    }
+
     private func syncMacSpeakerMuteState() {
         let shouldMute = isRunning && !connectedClients.isEmpty && (isPrivacyModeEnabled || (isAudioEnabled && audioMutesMac))
-        if shouldMute { audioMuter.muteIfNeeded() } else { audioMuter.restoreIfNeeded() }
+        if shouldMute {
+            logAudioMuteOutcome(audioMuter.muteIfNeeded())
+        } else {
+            audioMuter.restoreIfNeeded()
+        }
     }
 
     public func triggerLocalPrivacyEmergencyUnlock() { privacyCurtain.simulateLocalEmergencyUnlock() }
@@ -1115,6 +1132,7 @@ public final class RemoteEngine: ObservableObject {
         captureSource.onAudio = { [weak self] in self?.handleCapturedAudio($0) }
         captureSource.onStreamInterrupted = { [weak self] t, _ in Task { @MainActor [weak self] in await self?.handleStreamInterrupted(target: t) } }
         captureSource.onDiagnosticEvent = { [weak self] c, d in self?.diagnosticLog.recordMilestone(c, d) }
+        audioMuter.onOutcome = { [weak self] outcome in self?.logAudioMuteOutcome(outcome) }
         privacyCurtain.onCurtainWindowIDsChanged = { [weak self] ids in
             Task { @MainActor [weak self] in
                 guard let self, self.isPrivacyModeEnabled else { return }

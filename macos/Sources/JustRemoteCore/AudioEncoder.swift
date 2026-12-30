@@ -198,6 +198,15 @@ enum CoreAudioProperty {
         }
     }
 
+    static func isSettable(objectID: AudioObjectID, selector: AudioObjectPropertySelector,
+                           scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                           element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        guard AudioObjectHasProperty(objectID, &address) else { return false }
+        var isSettable: DarwinBoolean = false
+        return AudioObjectIsPropertySettable(objectID, &address, &isSettable) == noErr && isSettable.boolValue
+    }
+
     @discardableResult
     static func set<T>(objectID: AudioObjectID, selector: AudioObjectPropertySelector,
                        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
@@ -205,10 +214,8 @@ enum CoreAudioProperty {
                        value: T, requireSettableCheck: Bool = false) -> Bool {
         var mutable = value
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
-        if requireSettableCheck {
-            guard AudioObjectHasProperty(objectID, &address) else { return false }
-            var isSettable: DarwinBoolean = false
-            guard AudioObjectIsPropertySettable(objectID, &address, &isSettable) == noErr, isSettable.boolValue else { return false }
+        if requireSettableCheck, !isSettable(objectID: objectID, selector: selector, scope: scope, element: element) {
+            return false
         }
         return withUnsafePointer(to: &mutable) {
             AudioObjectSetPropertyData(objectID, &address, 0, nil, UInt32(MemoryLayout<T>.size), $0) == noErr
@@ -219,6 +226,46 @@ enum CoreAudioProperty {
         guard let id: AudioDeviceID = get(objectID: AudioObjectID(kAudioObjectSystemObject), selector: selector),
               id != kAudioObjectUnknown else { return nil }
         return id
+    }
+
+    static func allDeviceIDs() -> [AudioDeviceID] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
+              dataSize >= UInt32(MemoryLayout<AudioDeviceID>.size) else { return [] }
+        var devices = [AudioDeviceID](repeating: kAudioObjectUnknown, count: Int(dataSize) / MemoryLayout<AudioDeviceID>.size)
+        guard devices.withUnsafeMutableBufferPointer({
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, $0.baseAddress!)
+        }) == noErr else { return [] }
+        return devices.filter { $0 != kAudioObjectUnknown }
+    }
+
+    static func hasChannels(deviceID: AudioDeviceID, scope: AudioObjectPropertyScope) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                                 mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return false }
+        return withUnsafeTemporaryAllocation(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment) { raw in
+            guard let ptr = raw.baseAddress, AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr) == noErr else { return false }
+            return UnsafeMutableAudioBufferListPointer(ptr.assumingMemoryBound(to: AudioBufferList.self)).contains { $0.mNumberChannels > 0 }
+        }
+    }
+
+    static func transportLabel(for deviceID: AudioDeviceID) -> String {
+        guard let transport: UInt32 = get(objectID: deviceID, selector: kAudioDevicePropertyTransportType) else { return "unknown" }
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn: return "builtIn"
+        case kAudioDeviceTransportTypeDisplayPort: return "displayPort"
+        case kAudioDeviceTransportTypeHDMI: return "hdmi"
+        case kAudioDeviceTransportTypeUSB: return "usb"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "bluetooth"
+        case kAudioDeviceTransportTypeAirPlay: return "airPlay"
+        case kAudioDeviceTransportTypeVirtual: return "virtual"
+        case kAudioDeviceTransportTypeAggregate: return "aggregate"
+        default: return "other"
+        }
     }
 
     static func copyDeviceUID(for deviceID: AudioDeviceID) -> String? {
@@ -244,90 +291,403 @@ enum CoreAudioProperty {
     }
 }
 
+public struct AudioOutputDeviceDescriptor: Sendable, Equatable {
+    public let id: AudioDeviceID
+    public let uid: String
+    public let transport: String
+    public let isBuiltIn: Bool
+    public let isHidden: Bool
+    public let hasOutputChannels: Bool
+
+    public init(id: AudioDeviceID, uid: String, transport: String, isBuiltIn: Bool, isHidden: Bool, hasOutputChannels: Bool) {
+        self.id = id; self.uid = uid; self.transport = transport
+        self.isBuiltIn = isBuiltIn; self.isHidden = isHidden; self.hasOutputChannels = hasOutputChannels
+    }
+}
+
+public protocol MacAudioOutputBackend: AnyObject, Sendable {
+    func defaultOutputDeviceID() -> AudioDeviceID?
+    func defaultSystemOutputDeviceID() -> AudioDeviceID?
+    @discardableResult func setDefaultOutputDevice(id: AudioDeviceID) -> Bool
+    @discardableResult func setDefaultSystemOutputDevice(id: AudioDeviceID) -> Bool
+    func outputDevices() -> [AudioOutputDeviceDescriptor]
+    func deviceUID(for id: AudioDeviceID) -> String?
+    func deviceID(forUID uid: String) -> AudioDeviceID?
+    func transportLabel(for id: AudioDeviceID) -> String
+    func isMuteSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool
+    func getMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> UInt32?
+    @discardableResult func setMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: UInt32) -> Bool
+    func isVolumeSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool
+    func getVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Float32?
+    @discardableResult func setVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: Float32) -> Bool
+    func startObservingDefaultOutputChanges(_ handler: @escaping @Sendable () -> Void) -> (@Sendable () -> Void)?
+}
+
+public extension MacAudioOutputBackend {
+    func startObservingDefaultOutputChanges(_ handler: @escaping @Sendable () -> Void) -> (@Sendable () -> Void)? { nil }
+}
+
+public final class CoreAudioOutputBackend: MacAudioOutputBackend, @unchecked Sendable {
+    private let observerQueue = DispatchQueue(label: "com.sunwujie.justremote.audio-muter-observer", qos: .utility)
+
+    public init() {}
+
+    public func defaultOutputDeviceID() -> AudioDeviceID? {
+        CoreAudioProperty.defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    public func defaultSystemOutputDeviceID() -> AudioDeviceID? {
+        CoreAudioProperty.defaultDeviceID(selector: kAudioHardwarePropertyDefaultSystemOutputDevice)
+    }
+
+    @discardableResult
+    public func setDefaultOutputDevice(id: AudioDeviceID) -> Bool {
+        CoreAudioProperty.set(objectID: AudioObjectID(kAudioObjectSystemObject),
+                              selector: kAudioHardwarePropertyDefaultOutputDevice, value: id)
+    }
+
+    @discardableResult
+    public func setDefaultSystemOutputDevice(id: AudioDeviceID) -> Bool {
+        CoreAudioProperty.set(objectID: AudioObjectID(kAudioObjectSystemObject),
+                              selector: kAudioHardwarePropertyDefaultSystemOutputDevice, value: id)
+    }
+
+    public func outputDevices() -> [AudioOutputDeviceDescriptor] {
+        CoreAudioProperty.allDeviceIDs().compactMap { devID in
+            guard let uid = CoreAudioProperty.copyDeviceUID(for: devID) else { return nil }
+            let isHidden = (CoreAudioProperty.get(objectID: devID, selector: kAudioDevicePropertyIsHidden) as UInt32? ?? 0) != 0
+            let transport: UInt32? = CoreAudioProperty.get(objectID: devID, selector: kAudioDevicePropertyTransportType)
+            return AudioOutputDeviceDescriptor(
+                id: devID, uid: uid, transport: CoreAudioProperty.transportLabel(for: devID),
+                isBuiltIn: transport == kAudioDeviceTransportTypeBuiltIn, isHidden: isHidden,
+                hasOutputChannels: CoreAudioProperty.hasChannels(deviceID: devID, scope: kAudioDevicePropertyScopeOutput)
+            )
+        }
+    }
+
+    public func deviceUID(for id: AudioDeviceID) -> String? { CoreAudioProperty.copyDeviceUID(for: id) }
+
+    public func deviceID(forUID uid: String) -> AudioDeviceID? {
+        let id = CoreAudioProperty.translateUIDToDeviceID(uid)
+        return id == kAudioObjectUnknown ? nil : id
+    }
+
+    public func transportLabel(for id: AudioDeviceID) -> String { CoreAudioProperty.transportLabel(for: id) }
+
+    public func isMuteSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
+        CoreAudioProperty.isSettable(objectID: deviceID, selector: kAudioDevicePropertyMute,
+                                     scope: kAudioDevicePropertyScopeOutput, element: element)
+    }
+
+    public func getMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> UInt32? {
+        CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyMute,
+                              scope: kAudioDevicePropertyScopeOutput, element: element)
+    }
+
+    @discardableResult
+    public func setMute(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: UInt32) -> Bool {
+        CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyMute,
+                              scope: kAudioDevicePropertyScopeOutput, element: element, value: value, requireSettableCheck: true)
+    }
+
+    public func isVolumeSettable(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Bool {
+        CoreAudioProperty.isSettable(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar,
+                                     scope: kAudioDevicePropertyScopeOutput, element: element)
+    }
+
+    public func getVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement) -> Float32? {
+        CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar,
+                              scope: kAudioDevicePropertyScopeOutput, element: element)
+    }
+
+    @discardableResult
+    public func setVolume(deviceID: AudioDeviceID, element: AudioObjectPropertyElement, value: Float32) -> Bool {
+        CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar,
+                              scope: kAudioDevicePropertyScopeOutput, element: element, value: value, requireSettableCheck: true)
+    }
+
+    private final class ListenerBlockBox: @unchecked Sendable {
+        let block: AudioObjectPropertyListenerBlock
+        init(_ block: @escaping AudioObjectPropertyListenerBlock) { self.block = block }
+    }
+
+    public func startObservingDefaultOutputChanges(_ handler: @escaping @Sendable () -> Void) -> (@Sendable () -> Void)? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let box = ListenerBlockBox { _, _ in handler() }
+        guard AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, observerQueue, box.block) == noErr else {
+            return nil
+        }
+        let queue = observerQueue
+        return {
+            var removeAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &removeAddress, queue, box.block)
+        }
+    }
+}
+
 public final class MacAudioMuter: @unchecked Sendable {
+    public enum MuteOutcome: Sendable, Equatable {
+        case direct(transport: String)
+        case redirected(fromTransport: String, toTransport: String)
+        case alreadyMuted
+        case unavailable(transport: String)
+        case dryRun
+    }
+
     private enum SavedControl: Sendable {
         case mute(elements: [AudioObjectPropertyElement], previous: [UInt32])
         case volume(elements: [AudioObjectPropertyElement], previous: [Float32])
     }
-    private struct State {
-        var didMute = false
-        var savedDeviceID: AudioDeviceID = kAudioObjectUnknown
-        var savedControl: SavedControl?
+
+    private struct RestoreRecord: Sendable {
+        let mutedDeviceID: AudioDeviceID
+        let mutedDeviceUID: String?
+        let savedControl: SavedControl
+        let redirectedFromOutputID: AudioDeviceID?
+        let redirectedFromOutputUID: String?
+        let redirectedSystemOutput: Bool
     }
 
-    private static let processMutedDevicesLock = OSAllocatedUnfairLock<[AudioDeviceID: SavedControl]>(initialState: [:])
-    private let isDryRun: Bool
-    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private struct State {
+        var didMute = false
+        var record: RestoreRecord?
+        var cancelObserver: (@Sendable () -> Void)?
+        var onOutcome: (@Sendable (MuteOutcome) -> Void)?
+    }
 
-    public init(isDryRun: Bool = false) {
+    private static let processMutedRecordsLock = OSAllocatedUnfairLock<[UUID: (RestoreRecord, any MacAudioOutputBackend)]>(initialState: [:])
+    private let instanceID = UUID()
+    private let isDryRun: Bool
+    private let backend: any MacAudioOutputBackend
+    private let registerFailSafe: Bool
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let operationLock = NSLock()
+
+    public var onOutcome: (@Sendable (MuteOutcome) -> Void)? {
+        get { lock.withLock { $0.onOutcome } }
+        set { lock.withLock { $0.onOutcome = newValue } }
+    }
+
+    public init(isDryRun: Bool = false, backend: any MacAudioOutputBackend = CoreAudioOutputBackend()) {
         self.isDryRun = isDryRun
-        if !isDryRun { ProcessFailSafe.installIfNeeded() }
+        self.backend = backend
+        self.registerFailSafe = !isDryRun && (backend is CoreAudioOutputBackend)
+        if registerFailSafe { ProcessFailSafe.installIfNeeded() }
     }
     deinit { restoreIfNeeded() }
 
     public static func emergencyRestoreAllMutedDevices() {
-        let saved = processMutedDevicesLock.withLock { map -> [AudioDeviceID: SavedControl] in
-            let copy = map; map.removeAll(); return copy
+        let saved = processMutedRecordsLock.withLock { map -> [(RestoreRecord, any MacAudioOutputBackend)] in
+            let copy = Array(map.values); map.removeAll(); return copy
         }
-        for (id, ctrl) in saved where id != kAudioObjectUnknown { restoreControl(deviceID: id, control: ctrl) }
+        for (record, backend) in saved { restoreRecord(record, backend: backend) }
     }
 
     public var isMutedByEngine: Bool { lock.withLock { $0.didMute } }
 
-    public func muteIfNeeded() {
-        if isDryRun { lock.withLock { $0.didMute = true }; return }
-        guard !lock.withLock({ $0.didMute }),
-              let deviceID = CoreAudioProperty.defaultDeviceID(selector: kAudioHardwarePropertyDefaultOutputDevice),
-              let savedControl = Self.applySilentControl(deviceID: deviceID) else { return }
-        lock.withLock { $0.didMute = true; $0.savedDeviceID = deviceID; $0.savedControl = savedControl }
-        Self.processMutedDevicesLock.withLock { $0[deviceID] = savedControl }
+    @discardableResult
+    public func muteIfNeeded() -> MuteOutcome {
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        return muteIfNeededLocked()
     }
 
     public func restoreIfNeeded() {
-        let saved: (AudioDeviceID, SavedControl?)? = lock.withLock { s in
-            guard s.didMute else { return nil }
-            let pair = (s.savedDeviceID, s.savedControl)
-            s.didMute = false; s.savedDeviceID = kAudioObjectUnknown; s.savedControl = nil
-            return pair
-        }
-        guard !isDryRun, let (deviceID, control) = saved, deviceID != kAudioObjectUnknown else { return }
-        Self.processMutedDevicesLock.withLock { _ = $0.removeValue(forKey: deviceID) }
-        if let control { Self.restoreControl(deviceID: deviceID, control: control) }
+        operationLock.lock()
+        defer { operationLock.unlock() }
+        restoreIfNeededLocked()
     }
 
-    private static func applySilentControl(deviceID: AudioDeviceID) -> SavedControl? {
+    private func muteIfNeededLocked() -> MuteOutcome {
+        if isDryRun {
+            let already = lock.withLock { s -> Bool in defer { s.didMute = true }; return s.didMute }
+            return already ? .alreadyMuted : .dryRun
+        }
+        if let existing = lock.withLock({ $0.didMute ? $0.record : nil }) {
+            let expectedID = existing.mutedDeviceUID.flatMap { backend.deviceID(forUID: $0) } ?? existing.mutedDeviceID
+            if backend.defaultOutputDeviceID() == expectedID { return .alreadyMuted }
+            restoreIfNeededLocked()
+        }
+        guard let deviceID = backend.defaultOutputDeviceID() else { return .unavailable(transport: "none") }
+        let transport = backend.transportLabel(for: deviceID)
+
+        if let savedControl = Self.applySilentControl(deviceID: deviceID, backend: backend) {
+            let record = RestoreRecord(
+                mutedDeviceID: deviceID, mutedDeviceUID: backend.deviceUID(for: deviceID),
+                savedControl: savedControl, redirectedFromOutputID: nil, redirectedFromOutputUID: nil,
+                redirectedSystemOutput: false
+            )
+            installRecord(record)
+            return .direct(transport: transport)
+        }
+
+        // Fixed-volume outputs (e.g. DisplayPort/HDMI monitors) expose no hardware mute/volume.
+        // Pre-mute a muteable fallback device (preferring built-in speaker), then redirect output there.
+        let excludedUIDs: Set<String> = [CoreAudioVirtualMicBackend.sinkDeviceUID, CoreAudioVirtualMicBackend.micDeviceUID]
+        let candidates = backend.outputDevices()
+            .filter { $0.id != deviceID && !$0.isHidden && $0.hasOutputChannels && !excludedUIDs.contains($0.uid) }
+            .sorted { $0.isBuiltIn && !$1.isBuiltIn }
+        let origUID = backend.deviceUID(for: deviceID)
+        let origSystemID = backend.defaultSystemOutputDeviceID()
+
+        for fallback in candidates {
+            guard let savedControl = Self.applySilentControl(deviceID: fallback.id, backend: backend) else { continue }
+            guard backend.setDefaultOutputDevice(id: fallback.id) else {
+                Self.restoreControl(deviceID: fallback.id, control: savedControl, backend: backend)
+                continue
+            }
+            let redirectedSys = (origSystemID == deviceID) && backend.setDefaultSystemOutputDevice(id: fallback.id)
+            let record = RestoreRecord(
+                mutedDeviceID: fallback.id, mutedDeviceUID: fallback.uid, savedControl: savedControl,
+                redirectedFromOutputID: deviceID, redirectedFromOutputUID: origUID,
+                redirectedSystemOutput: redirectedSys
+            )
+            installRecord(record)
+            return .redirected(fromTransport: transport, toTransport: fallback.transport)
+        }
+        return .unavailable(transport: transport)
+    }
+
+    private func restoreIfNeededLocked() {
+        let (saved, cancelObserver): (RestoreRecord?, (@Sendable () -> Void)?) = lock.withLock { s in
+            guard s.didMute else { return (nil, nil) }
+            let record = s.record
+            let cancel = s.cancelObserver
+            s.didMute = false; s.record = nil; s.cancelObserver = nil
+            return (record, cancel)
+        }
+        cancelObserver?()
+        guard !isDryRun, let record = saved else { return }
+        if registerFailSafe { Self.processMutedRecordsLock.withLock { _ = $0.removeValue(forKey: instanceID) } }
+        Self.restoreRecord(record, backend: backend)
+    }
+
+    private func handleExternalDefaultOutputChange() {
+        operationLock.lock()
+        var reportedOutcome: MuteOutcome?
+        defer {
+            operationLock.unlock()
+            if let reportedOutcome { lock.withLock({ $0.onOutcome })?(reportedOutcome) }
+        }
+        guard !isDryRun, let existing = lock.withLock({ $0.didMute ? $0.record : nil }),
+              let currentDefault = backend.defaultOutputDeviceID() else { return }
+        let expectedID = existing.mutedDeviceUID.flatMap { backend.deviceID(forUID: $0) } ?? existing.mutedDeviceID
+        guard currentDefault != expectedID else { return }
+
+        let newTransport = backend.transportLabel(for: currentDefault)
+        // Fast path 1: newly active device supports hardware mute/volume (e.g. AirPods plugged in)
+        if let newControl = Self.applySilentControl(deviceID: currentDefault, backend: backend) {
+            let newRecord = RestoreRecord(
+                mutedDeviceID: currentDefault, mutedDeviceUID: backend.deviceUID(for: currentDefault),
+                savedControl: newControl, redirectedFromOutputID: nil, redirectedFromOutputUID: nil,
+                redirectedSystemOutput: false
+            )
+            updateRecordKeepingObserver(newRecord)
+            if expectedID != kAudioObjectUnknown {
+                Self.restoreControl(deviceID: expectedID, control: existing.savedControl, backend: backend)
+            }
+            reportedOutcome = .direct(transport: newTransport)
+            return
+        }
+
+        // Fast path 2: newly active device is unmuteable (e.g. DisplayPort/HDMI monitor woken or clicked).
+        // Redirect immediately back to our already-muted fallback device without unmuting it.
+        if expectedID != kAudioObjectUnknown,
+           let fallbackDesc = backend.outputDevices().first(where: { $0.id == expectedID && $0.hasOutputChannels && !$0.isHidden }),
+           backend.setDefaultOutputDevice(id: expectedID) {
+            let origSysID = backend.defaultSystemOutputDeviceID()
+            let redirectedSys = (origSysID == currentDefault) && backend.setDefaultSystemOutputDevice(id: expectedID)
+            let updated = RestoreRecord(
+                mutedDeviceID: expectedID, mutedDeviceUID: fallbackDesc.uid, savedControl: existing.savedControl,
+                redirectedFromOutputID: currentDefault, redirectedFromOutputUID: backend.deviceUID(for: currentDefault),
+                redirectedSystemOutput: existing.redirectedSystemOutput || redirectedSys
+            )
+            updateRecordKeepingObserver(updated)
+            reportedOutcome = .redirected(fromTransport: newTransport, toTransport: fallbackDesc.transport)
+            return
+        }
+
+        // Fallback if previously muted device disappeared: restore and pick a fresh muteable fallback.
+        restoreIfNeededLocked()
+        reportedOutcome = muteIfNeededLocked()
+    }
+
+    private func installRecord(_ record: RestoreRecord) {
+        let needsObserver = lock.withLock { s -> Bool in
+            s.didMute = true; s.record = record
+            return s.cancelObserver == nil
+        }
+        if registerFailSafe { Self.processMutedRecordsLock.withLock { $0[instanceID] = (record, backend) } }
+        if needsObserver, let cancel = backend.startObservingDefaultOutputChanges({ [weak self] in
+            self?.handleExternalDefaultOutputChange()
+        }) {
+            let stillMuted = lock.withLock { s -> Bool in
+                guard s.didMute else { return false }
+                s.cancelObserver = cancel
+                return true
+            }
+            if !stillMuted { cancel() }
+        }
+    }
+
+    private func updateRecordKeepingObserver(_ record: RestoreRecord) {
+        lock.withLock { $0.didMute = true; $0.record = record }
+        if registerFailSafe { Self.processMutedRecordsLock.withLock { $0[instanceID] = (record, backend) } }
+    }
+
+    private static func applySilentControl(deviceID: AudioDeviceID, backend: any MacAudioOutputBackend) -> SavedControl? {
         let candidates: [[AudioObjectPropertyElement]] = [[kAudioObjectPropertyElementMain], [1, 2]]
         for elements in candidates {
-            let prev: [UInt32] = elements.compactMap {
-                CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $0)
-            }
-            if prev.count == elements.count,
-               elements.reduce(false, { $0 || CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: $1, value: UInt32(1), requireSettableCheck: true) }) {
-                return .mute(elements: elements, previous: prev)
-            }
+            guard elements.allSatisfy({ backend.isMuteSettable(deviceID: deviceID, element: $0) }) else { continue }
+            let prev = elements.compactMap { backend.getMute(deviceID: deviceID, element: $0) }
+            guard prev.count == elements.count else { continue }
+            var setCount = 0
+            for el in elements where backend.setMute(deviceID: deviceID, element: el, value: 1) { setCount += 1 }
+            if setCount == elements.count { return .mute(elements: elements, previous: prev) }
+            for (el, val) in zip(elements, prev) { backend.setMute(deviceID: deviceID, element: el, value: val) }
         }
         for elements in candidates {
-            let prev: [Float32] = elements.compactMap {
-                CoreAudioProperty.get(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: $0)
-            }
-            if prev.count == elements.count,
-               elements.reduce(false, { $0 || CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: $1, value: Float32(0.0), requireSettableCheck: true) }) {
-                return .volume(elements: elements, previous: prev)
-            }
+            guard elements.allSatisfy({ backend.isVolumeSettable(deviceID: deviceID, element: $0) }) else { continue }
+            let prev = elements.compactMap { backend.getVolume(deviceID: deviceID, element: $0) }
+            guard prev.count == elements.count else { continue }
+            var setCount = 0
+            for el in elements where backend.setVolume(deviceID: deviceID, element: el, value: 0.0) { setCount += 1 }
+            if setCount == elements.count { return .volume(elements: elements, previous: prev) }
+            for (el, val) in zip(elements, prev) { backend.setVolume(deviceID: deviceID, element: el, value: val) }
         }
         return nil
     }
 
-    private static func restoreControl(deviceID: AudioDeviceID, control: SavedControl) {
+    private static func restoreRecord(_ record: RestoreRecord, backend: any MacAudioOutputBackend) {
+        let mutedID = record.mutedDeviceUID.flatMap { backend.deviceID(forUID: $0) } ?? record.mutedDeviceID
+        if let origID = record.redirectedFromOutputID {
+            let restoreID = record.redirectedFromOutputUID.flatMap { backend.deviceID(forUID: $0) } ?? origID
+            if restoreID != kAudioObjectUnknown {
+                if backend.defaultOutputDeviceID() == mutedID { _ = backend.setDefaultOutputDevice(id: restoreID) }
+                if record.redirectedSystemOutput, backend.defaultSystemOutputDeviceID() == mutedID {
+                    _ = backend.setDefaultSystemOutputDevice(id: restoreID)
+                }
+            }
+        }
+        if mutedID != kAudioObjectUnknown {
+            restoreControl(deviceID: mutedID, control: record.savedControl, backend: backend)
+        }
+    }
+
+    private static func restoreControl(deviceID: AudioDeviceID, control: SavedControl, backend: any MacAudioOutputBackend) {
         switch control {
         case .mute(let elements, let previous):
-            for (el, val) in zip(elements, previous) {
-                CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput, element: el, value: val, requireSettableCheck: true)
-            }
+            for (el, val) in zip(elements, previous) { backend.setMute(deviceID: deviceID, element: el, value: val) }
         case .volume(let elements, let previous):
-            for (el, val) in zip(elements, previous) {
-                CoreAudioProperty.set(objectID: deviceID, selector: kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: el, value: val, requireSettableCheck: true)
-            }
+            for (el, val) in zip(elements, previous) { backend.setVolume(deviceID: deviceID, element: el, value: val) }
         }
     }
 }

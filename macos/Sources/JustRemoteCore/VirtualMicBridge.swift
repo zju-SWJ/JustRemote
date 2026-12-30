@@ -65,37 +65,16 @@ public final class CoreAudioVirtualMicBackend: VirtualMicHardwareBackend, @unche
     }
 
     public func fallbackInputDeviceUID(excludingUIDs: Set<String>) -> String? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var dataSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize) == noErr,
-              dataSize >= UInt32(MemoryLayout<AudioDeviceID>.size) else { return nil }
-        var devices = [AudioDeviceID](repeating: kAudioObjectUnknown, count: Int(dataSize) / MemoryLayout<AudioDeviceID>.size)
-        guard devices.withUnsafeMutableBufferPointer({
-            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &dataSize, $0.baseAddress!)
-        }) == noErr else { return nil }
-
         var firstCandidate: String?
-        for devID in devices where devID != kAudioObjectUnknown {
+        for devID in CoreAudioProperty.allDeviceIDs() {
             if let isHidden: UInt32 = CoreAudioProperty.get(objectID: devID, selector: kAudioDevicePropertyIsHidden), isHidden != 0 { continue }
-            guard Self.hasInputChannels(deviceID: devID), let uid = CoreAudioProperty.copyDeviceUID(for: devID), !excludingUIDs.contains(uid) else { continue }
+            guard CoreAudioProperty.hasChannels(deviceID: devID, scope: kAudioDevicePropertyScopeInput),
+                  let uid = CoreAudioProperty.copyDeviceUID(for: devID), !excludingUIDs.contains(uid) else { continue }
             if let transport: UInt32 = CoreAudioProperty.get(objectID: devID, selector: kAudioDevicePropertyTransportType),
                transport == kAudioDeviceTransportTypeBuiltIn { return uid }
             if firstCandidate == nil { firstCandidate = uid }
         }
         return firstCandidate
-    }
-
-    private static func hasInputChannels(deviceID: AudioDeviceID) -> Bool {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                                 mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &address, 0, nil, &size) == noErr,
-              size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return false }
-        return withUnsafeTemporaryAllocation(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment) { raw in
-            guard let ptr = raw.baseAddress, AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, ptr) == noErr else { return false }
-            return UnsafeMutableAudioBufferListPointer(ptr.assumingMemoryBound(to: AudioBufferList.self)).contains { $0.mNumberChannels > 0 }
-        }
     }
 
     public func startSinkOutput(renderCallback: @escaping @Sendable (UnsafeMutablePointer<Float>, Int) -> Void) throws {

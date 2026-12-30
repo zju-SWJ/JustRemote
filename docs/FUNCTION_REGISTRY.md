@@ -3,8 +3,8 @@
 Generated from Swift compiler AST (`swiftc -parse-as-library -dump-parse`) by `scripts/ast_audit.py`.
 Before adding a new helper or handler, check this registry and the duplicate-name watchlist to reuse existing code.
 
-- Total functions: **1426**
-- macOS: **706** | iOS: **720**
+- Total functions: **1467**
+- macOS: **747** | iOS: **720**
 
 ## Cross-File Reuse Watchlist
 
@@ -67,6 +67,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | macOS | `sendText` | `QUICServer.swift`, `WebSocketServer.swift` |
 | macOS | `targetExists` | `CaptureManager.swift`, `MockCaptureProvider.swift` |
 | macOS | `translateUIDToDeviceID` | `AudioEncoder.swift`, `VirtualMicBridge.swift` |
+| macOS | `transportLabel` | `L10n.swift`, `AudioEncoder.swift` |
 | macOS | `typePassword` | `InputInjector.swift`, `ProtocolModels.swift` |
 | macOS | `updateTargetBounds` | `InputInjector.swift`, `ProtocolModels.swift` |
 | macOS | `writeClipboard` | `InputInjector.swift`, `ProtocolModels.swift` |
@@ -998,7 +999,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `AppSwitcher (static)` | `displayName(forAppAt:)` | `private` | 7 |
 | `AppSwitcher (static)` | `png(_:)` | `private` | 11 |
 
-### `macos/Sources/JustRemoteCore/AudioEncoder.swift` (17)
+### `macos/Sources/JustRemoteCore/AudioEncoder.swift` (58)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
@@ -1010,15 +1011,56 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `AudioEncoder` | `setupConverterLocked()` | `private` | 20 |
 | `AudioEncoder` | `encodeSingleAACFrameLocked(_:)` | `private` | 26 |
 | `CoreAudioProperty (static)` | `get(objectID:selector:scope:element:)` | `internal` | 11 |
-| `CoreAudioProperty (static)` | `set(objectID:selector:scope:element:value:requireSettableCheck:)` | `internal` | 15 |
+| `CoreAudioProperty (static)` | `isSettable(objectID:selector:scope:element:)` | `internal` | 8 |
+| `CoreAudioProperty (static)` | `set(objectID:selector:scope:element:value:requireSettableCheck:)` | `internal` | 13 |
 | `CoreAudioProperty (static)` | `defaultDeviceID(selector:)` | `internal` | 5 |
+| `CoreAudioProperty (static)` | `allDeviceIDs()` | `internal` | 12 |
+| `CoreAudioProperty (static)` | `hasChannels(deviceID:scope:)` | `internal` | 11 |
+| `CoreAudioProperty (static)` | `transportLabel(for:)` | `internal` | 14 |
 | `CoreAudioProperty (static)` | `copyDeviceUID(for:)` | `internal` | 8 |
 | `CoreAudioProperty (static)` | `translateUIDToDeviceID(_:)` | `internal` | 12 |
+| `<top-level>` | `defaultOutputDeviceID()` | `internal` | 1 |
+| `<top-level>` | `defaultSystemOutputDeviceID()` | `internal` | 1 |
+| `<top-level>` | `setDefaultOutputDevice(id:)` | `internal` | 1 |
+| `<top-level>` | `setDefaultSystemOutputDevice(id:)` | `internal` | 1 |
+| `<top-level>` | `outputDevices()` | `internal` | 1 |
+| `<top-level>` | `deviceUID(for:)` | `internal` | 1 |
+| `<top-level>` | `deviceID(forUID:)` | `internal` | 1 |
+| `<top-level>` | `transportLabel(for:)` | `internal` | 1 |
+| `<top-level>` | `isMuteSettable(deviceID:element:)` | `internal` | 1 |
+| `<top-level>` | `getMute(deviceID:element:)` | `internal` | 1 |
+| `<top-level>` | `setMute(deviceID:element:value:)` | `internal` | 1 |
+| `<top-level>` | `isVolumeSettable(deviceID:element:)` | `internal` | 1 |
+| `<top-level>` | `getVolume(deviceID:element:)` | `internal` | 1 |
+| `<top-level>` | `setVolume(deviceID:element:value:)` | `internal` | 1 |
+| `<top-level>` | `startObservingDefaultOutputChanges(_:)` | `internal` | 1 |
+| `<top-level>` | `startObservingDefaultOutputChanges(_:)` | `internal` | 1 |
+| `CoreAudioOutputBackend` | `defaultOutputDeviceID()` | `public` | 3 |
+| `CoreAudioOutputBackend` | `defaultSystemOutputDeviceID()` | `public` | 3 |
+| `CoreAudioOutputBackend` | `setDefaultOutputDevice(id:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `setDefaultSystemOutputDevice(id:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `outputDevices()` | `public` | 12 |
+| `CoreAudioOutputBackend` | `deviceUID(for:)` | `public` | 1 |
+| `CoreAudioOutputBackend` | `deviceID(forUID:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `transportLabel(for:)` | `public` | 1 |
+| `CoreAudioOutputBackend` | `isMuteSettable(deviceID:element:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `getMute(deviceID:element:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `setMute(deviceID:element:value:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `isVolumeSettable(deviceID:element:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `getVolume(deviceID:element:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `setVolume(deviceID:element:value:)` | `public` | 4 |
+| `CoreAudioOutputBackend` | `startObservingDefaultOutputChanges(_:)` | `public` | 20 |
 | `MacAudioMuter (static)` | `emergencyRestoreAllMutedDevices()` | `public` | 6 |
-| `MacAudioMuter` | `muteIfNeeded()` | `public` | 8 |
-| `MacAudioMuter` | `restoreIfNeeded()` | `public` | 11 |
-| `MacAudioMuter (static)` | `applySilentControl(deviceID:)` | `private` | 22 |
-| `MacAudioMuter (static)` | `restoreControl(deviceID:control:)` | `private` | 12 |
+| `MacAudioMuter` | `muteIfNeeded()` | `public` | 5 |
+| `MacAudioMuter` | `restoreIfNeeded()` | `public` | 5 |
+| `MacAudioMuter` | `muteIfNeededLocked()` | `private` | 49 |
+| `MacAudioMuter` | `restoreIfNeededLocked()` | `private` | 13 |
+| `MacAudioMuter` | `handleExternalDefaultOutputChange()` | `private` | 49 |
+| `MacAudioMuter` | `installRecord(_:)` | `private` | 17 |
+| `MacAudioMuter` | `updateRecordKeepingObserver(_:)` | `private` | 4 |
+| `MacAudioMuter (static)` | `applySilentControl(deviceID:backend:)` | `private` | 22 |
+| `MacAudioMuter (static)` | `restoreRecord(_:backend:)` | `private` | 15 |
+| `MacAudioMuter (static)` | `restoreControl(deviceID:control:backend:)` | `private` | 8 |
 
 ### `macos/Sources/JustRemoteCore/AuthStore.swift` (13)
 
@@ -1442,7 +1484,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `QUICFraming (static)` | `constantTimeEqual(_:_:)` | `public` | 4 |
 | `QUICFraming (static)` | `fileChunkPacingNanoseconds(rttMs:queueSaturated:)` | `public` | 5 |
 
-### `macos/Sources/JustRemoteCore/RemoteEngine.swift` (183)
+### `macos/Sources/JustRemoteCore/RemoteEngine.swift` (184)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
@@ -1517,11 +1559,12 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `RemoteEngine` | `disconnectClient(id:)` | `public` | 1 |
 | `RemoteEngine` | `setAudioEnabled(_:muteMac:)` | `public` | 11 |
 | `RemoteEngine` | `setPrivacyModeEnabled(_:reason:)` | `public` | 21 |
-| `RemoteEngine` | `syncMacSpeakerMuteState()` | `private` | 4 |
+| `RemoteEngine` | `logAudioMuteOutcome(_:)` | `private` | 12 |
+| `RemoteEngine` | `syncMacSpeakerMuteState()` | `private` | 8 |
 | `RemoteEngine` | `triggerLocalPrivacyEmergencyUnlock()` | `public` | 1 |
 | `RemoteEngine` | `broadcastPrivacyState(enabled:reason:)` | `private` | 3 |
 | `RemoteEngine` | `disablePrivacyAndAudioSafely(expectedLifecycleGen:)` | `private` | 18 |
-| `RemoteEngine` | `wireCallbacks()` | `private` | 37 |
+| `RemoteEngine` | `wireCallbacks()` | `private` | 38 |
 | `RemoteEngine` | `handleStreamInterrupted(target:)` | `private` | 34 |
 | `RemoteEngine` | `startRepeatingTask(intervalNs:action:)` | `private` | 8 |
 | `RemoteEngine` | `startBackgroundLoops()` | `private` | 6 |
@@ -1653,7 +1696,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `VirtualDisplayManager` | `rank(_:)` | `internal` | 10 |
 | `VirtualDisplayManager (static)` | `unmirrorPhysicalDisplay(_:)` | `private` | 5 |
 
-### `macos/Sources/JustRemoteCore/VirtualMicBridge.swift` (34)
+### `macos/Sources/JustRemoteCore/VirtualMicBridge.swift` (33)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
@@ -1668,8 +1711,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `CoreAudioVirtualMicBackend` | `isDriverInstalled()` | `public` | 4 |
 | `CoreAudioVirtualMicBackend` | `currentDefaultInputDeviceUID()` | `public` | 4 |
 | `CoreAudioVirtualMicBackend` | `setDefaultInputDevice(uid:)` | `public` | 6 |
-| `CoreAudioVirtualMicBackend` | `fallbackInputDeviceUID(excludingUIDs:)` | `public` | 21 |
-| `CoreAudioVirtualMicBackend (static)` | `hasInputChannels(deviceID:)` | `private` | 11 |
+| `CoreAudioVirtualMicBackend` | `fallbackInputDeviceUID(excludingUIDs:)` | `public` | 12 |
 | `CoreAudioVirtualMicBackend` | `startSinkOutput(renderCallback:)` | `public` | 33 |
 | `CoreAudioVirtualMicBackend` | `check(_:)` | `internal` | 1 |
 | `CoreAudioVirtualMicBackend` | `stopSinkOutput()` | `public` | 3 |
