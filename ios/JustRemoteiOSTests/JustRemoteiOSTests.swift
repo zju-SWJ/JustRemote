@@ -1254,6 +1254,26 @@ final class JustRemoteiOSTests: XCTestCase {
         // 1500 kbps is healthy for 1440x1012 (1.03 bps/px) but starved for 1920x1350 (0.58 bps/px)
         XCTAssertFalse(UnifiedFloatingPill.isLowQualityLink(stats: midActiveStats, videoDimensions: CGSize(width: 1440, height: 1012), hasActiveCrispTile: false))
         XCTAssertTrue(UnifiedFloatingPill.isLowQualityLink(stats: midActiveStats, videoDimensions: CGSize(width: 1920, height: 1350), hasActiveCrispTile: false))
+        // Active lossless crisp tile (e.g. text/chat micro-dirty patches at 141 kbps) must NEVER false-alarm yellow even on legacy hosts
+        XCTAssertFalse(UnifiedFloatingPill.isLowQualityLink(stats: compactActiveStats, videoDimensions: CGSize(width: 2284, height: 1604), hasActiveCrispTile: true))
+        // Host-reported targetBitrateKbps distinguishes clean low-entropy LAN screens (141 kbps sent, 35.8 Mbps link capacity) from genuine congestion
+        let healthyCleanScreenLANStats = StatsMessage(
+            type: "stats", fps: 26.4, rttMs: 10, bitrateKbps: 141, targetBitrateKbps: 35_800,
+            lastFrameBytes: nil, lastCrispBytes: nil, droppedFrames: 0,
+            transport: "lan", wireProtocol: "quic", tailscaleRelay: "direct",
+            qualityMode: .auto, keepAwake: nil, codec: "videotoolbox-hevc-444",
+            encodeMs: nil, crispMs: nil
+        )
+        let congestedTargetStats = StatsMessage(
+            type: "stats", fps: 24.0, rttMs: 38, bitrateKbps: 1_200, targetBitrateKbps: 1_400,
+            lastFrameBytes: nil, lastCrispBytes: nil, droppedFrames: 2,
+            transport: "tailscale", wireProtocol: "quic", tailscaleRelay: "derp",
+            qualityMode: .auto, keepAwake: nil, codec: "videotoolbox-hevc-444",
+            encodeMs: nil, crispMs: nil
+        )
+        XCTAssertFalse(UnifiedFloatingPill.isLowQualityLink(stats: healthyCleanScreenLANStats, videoDimensions: CGSize(width: 2284, height: 1604), hasActiveCrispTile: false))
+        XCTAssertTrue(UnifiedFloatingPill.isLowQualityLink(stats: congestedTargetStats, videoDimensions: CGSize(width: 2284, height: 1604), hasActiveCrispTile: false))
+        XCTAssertFalse(UnifiedFloatingPill.isLowQualityLink(stats: congestedTargetStats, videoDimensions: CGSize(width: 2284, height: 1604), hasActiveCrispTile: true))
         // H.264 / JPEG fallback marks degraded only while no crisp tile is holding sharp text
         XCTAssertTrue(UnifiedFloatingPill.isLowQualityLink(stats: h264FallbackStats, videoDimensions: CGSize(width: 1440, height: 1012), hasActiveCrispTile: false))
         XCTAssertFalse(UnifiedFloatingPill.isLowQualityLink(stats: h264FallbackStats, videoDimensions: CGSize(width: 1440, height: 1012), hasActiveCrispTile: true))

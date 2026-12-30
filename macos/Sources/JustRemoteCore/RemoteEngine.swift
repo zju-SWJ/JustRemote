@@ -195,7 +195,7 @@ public struct AdaptiveLinkController: Sendable, Equatable {
 final class ClientStreamTracker: @unchecked Sendable {
     struct MetricsSnapshot: Sendable {
         let fps, encodeMs, crispMs: Double?
-        let rttMs, bitrateKbps, lastFrameBytes, lastCrispBytes: Int?
+        let rttMs, bitrateKbps, targetBitrateKbps, lastFrameBytes, lastCrispBytes: Int?
         let droppedFrames: UInt64
         let transport, codec: String
         let qualityMode: QualityMode
@@ -715,6 +715,7 @@ final class ClientStreamTracker: @unchecked Sendable {
             return MetricsSnapshot(
                 fps: s.lastMeasuredFPS, encodeMs: s.lastEncodeMs, crispMs: s.lastCrispMs,
                 rttMs: bestRTT.map { Int($0.rounded()) }, bitrateKbps: s.lastMeasuredBitrateKbps,
+                targetBitrateKbps: s.adaptiveLink.bitrateBps / 1_000,
                 lastFrameBytes: s.lastFrameBytes, lastCrispBytes: s.lastCrispBytes,
                 droppedFrames: s.genuineSendDrops, transport: session.wireTransport,
                 codec: s.activeCodec, qualityMode: s.qualityMode
@@ -1955,7 +1956,8 @@ public final class RemoteEngine: ObservableObject {
         let m = tracker.sampleStats()
         let peerRelay = resolvePeerTailscaleRelay(remoteIP: tracker.session.remoteIP)
         sendEncodable(StatsMessage(
-            fps: m.fps, rttMs: m.rttMs, bitrateKbps: m.bitrateKbps, lastFrameBytes: m.lastFrameBytes,
+            fps: m.fps, rttMs: m.rttMs, bitrateKbps: m.bitrateKbps, targetBitrateKbps: m.targetBitrateKbps,
+            lastFrameBytes: m.lastFrameBytes,
             lastCrispBytes: m.lastCrispBytes, droppedFrames: m.droppedFrames, transport: m.transport,
             tailscaleRelay: peerRelay.relay, qualityMode: m.qualityMode, keepAwake: isSleepPreventionActive,
             codec: m.codec, encodeMs: m.encodeMs, crispMs: m.crispMs, wireProtocol: tracker.session.wireProtocol

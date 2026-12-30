@@ -251,13 +251,16 @@ struct UnifiedFloatingPill: View {
     }
 
     static func isLowQualityLink(stats: StatsMessage?, videoDimensions: CGSize, hasActiveCrispTile: Bool = false) -> Bool {
-        guard let stats else { return false }
-        if let kbps = stats.bitrateKbps, let fps = stats.fps, fps >= 10,
-           videoDimensions.width > 0, videoDimensions.height > 0,
-           kbps * 1_000 < JustRemoteProtocol.minLegibleBitrateBps(width: Int(videoDimensions.width), height: Int(videoDimensions.height)) {
-            return true
+        guard let stats, !hasActiveCrispTile else { return false }
+        if videoDimensions.width > 0, videoDimensions.height > 0 {
+            let minBps = JustRemoteProtocol.minLegibleBitrateBps(width: Int(videoDimensions.width), height: Int(videoDimensions.height))
+            if let targetKbps = stats.targetBitrateKbps {
+                if targetKbps * 1_000 < minBps { return true }
+            } else if let kbps = stats.bitrateKbps, let fps = stats.fps, fps >= 10, kbps * 1_000 < minBps {
+                return true
+            }
         }
-        return !hasActiveCrispTile && stats.codec == "videotoolbox-h264"
+        return stats.codec == "videotoolbox-h264"
     }
 
     @ViewBuilder

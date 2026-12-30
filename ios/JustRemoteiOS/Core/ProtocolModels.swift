@@ -250,7 +250,7 @@ public struct TargetsUpdateMessage: Codable, Sendable, Equatable {
 public struct StatsMessage: Codable, Sendable, Equatable {
     public let type: String
     public let fps: Double?
-    public let rttMs, bitrateKbps, lastFrameBytes, lastCrispBytes: Int?
+    public let rttMs, bitrateKbps, targetBitrateKbps, lastFrameBytes, lastCrispBytes: Int?
     public let droppedFrames: UInt64
     public let transport: String
     public let wireProtocol: String?
@@ -259,6 +259,20 @@ public struct StatsMessage: Codable, Sendable, Equatable {
     public let keepAwake: Bool?
     public let codec: String?
     public let encodeMs, crispMs: Double?
+
+    public init(
+        type: String, fps: Double?, rttMs: Int?, bitrateKbps: Int?, targetBitrateKbps: Int? = nil,
+        lastFrameBytes: Int?, lastCrispBytes: Int?, droppedFrames: UInt64, transport: String,
+        wireProtocol: String?, tailscaleRelay: String, qualityMode: QualityMode, keepAwake: Bool?,
+        codec: String?, encodeMs: Double?, crispMs: Double?
+    ) {
+        self.type = type; self.fps = fps; self.rttMs = rttMs; self.bitrateKbps = bitrateKbps
+        self.targetBitrateKbps = targetBitrateKbps; self.lastFrameBytes = lastFrameBytes
+        self.lastCrispBytes = lastCrispBytes; self.droppedFrames = droppedFrames
+        self.transport = transport; self.wireProtocol = wireProtocol
+        self.tailscaleRelay = tailscaleRelay; self.qualityMode = qualityMode
+        self.keepAwake = keepAwake; self.codec = codec; self.encodeMs = encodeMs; self.crispMs = crispMs
+    }
 }
 
 public struct CursorMessage: Codable, Sendable, Equatable {

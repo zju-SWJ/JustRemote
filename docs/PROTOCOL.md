@@ -632,6 +632,7 @@ Sent immediately upon WebSocket connection:
   "fps": 58.6,
   "rttMs": 4,
   "bitrateKbps": 2450,
+  "targetBitrateKbps": 36000,
   "lastFrameBytes": 14200,
   "lastCrispBytes": 168400,
   "droppedFrames": 0,
@@ -646,7 +647,7 @@ Sent immediately upon WebSocket connection:
 ```
 - `codec` identifies the session codec (`"videotoolbox-hevc-444"`, `"videotoolbox-hevc-422"`, `"videotoolbox-hevc"`, `"videotoolbox-h264"`). Video frame flag `0x02` reports hardware encoding.
 - For video, `encodeMs` samples submission to the VideoToolbox callback, excluding the preceding pixel transfer and subsequent Annex-B conversion. Patch encoding also updates this smoothed metric. `crispMs` measures viewport packet preparation.
-- Host `fps` and `bitrateKbps` include video frames, viewport tiles and patches accepted for sending. They do not measure client display rate or total link traffic.
+- Host `fps` and `bitrateKbps` include video frames, viewport tiles and patches accepted for sending. They do not measure client display rate or total link traffic. Optional `targetBitrateKbps` reports the host adaptive link controller's current target bitrate budget so clients can distinguish clean low-entropy screens from genuinely congested links (older hosts omit it).
 - **Just Design data honesty rule**: Any metric not yet measured MUST be `null` (NEVER emit fake `0` for unknown RTT, FPS, or encode time). Client renders `—` until real values arrive.
 
 #### 3b. `cursor` — Decoupled Native Cursor Sync (`v1.1`)

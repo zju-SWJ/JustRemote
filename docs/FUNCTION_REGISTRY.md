@@ -604,7 +604,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `UnifiedFloatingPill` | `tuckedEdgeSliver(containerSize:)` | `private` | 33 |
 | `UnifiedFloatingPill` | `expandedPill(containerSize:)` | `private` | 21 |
 | `UnifiedFloatingPill (static)` | `connectionHealth(isConnected:rttMs:isLowQualityLink:)` | `internal` | 6 |
-| `UnifiedFloatingPill (static)` | `isLowQualityLink(stats:videoDimensions:hasActiveCrispTile:)` | `internal` | 9 |
+| `UnifiedFloatingPill (static)` | `isLowQualityLink(stats:videoDimensions:hasActiveCrispTile:)` | `internal` | 12 |
 | `UnifiedFloatingPill` | `capsuleActionButton(_:compact:isVertical:)` | `private` | 28 |
 | `UnifiedFloatingPill` | `actionIconContent(for:compact:active:)` | `private` | 15 |
 | `UnifiedFloatingPill` | `shortcutKeycapBadge(for:compact:isActive:)` | `private` | 13 |
@@ -1423,7 +1423,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `<top-level>` | `writeClipboard(_:paste:)` | `internal` | 1 |
 | `<top-level>` | `writeClipboardImage(_:paste:)` | `internal` | 1 |
 | `<top-level>` | `isInternalClipboardChangeCount(_:)` | `internal` | 1 |
-| `StatsMessage` | `encode(to:)` | `public` | 10 |
+| `StatsMessage` | `encode(to:)` | `public` | 11 |
 | `ClientControlMessage (static)` | `parse(jsonText:)` | `public` | 80 |
 
 ### `macos/Sources/JustRemoteCore/QUICServer.swift` (33)
@@ -1537,7 +1537,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `ClientStreamTracker` | `recordCrispSent(frameId:bytes:crispMs:token:queuedInPendingCrisp:overwrotePendingCrisp:)` | `internal` | 21 |
 | `ClientStreamTracker` | `handleAck(frameId:recvTimeUs:now:)` | `internal` | 85 |
 | `ClientStreamTracker` | `recordPingRTT(ms:)` | `internal` | 4 |
-| `ClientStreamTracker` | `sampleStats(now:)` | `internal` | 59 |
+| `ClientStreamTracker` | `sampleStats(now:)` | `internal` | 60 |
 | `RemoteEngine.ObserverBag` | `add(center:token:)` | `internal` | 1 |
 | `RemoteEngine.ObserverBag` | `removeAll()` | `internal` | 4 |
 | `RemoteEngine (static)` | `formatStatusSummary(isRunning:isPaused:clientCount:isChinese:)` | `public` | 5 |
@@ -1621,7 +1621,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `RemoteEngine (static)` | `resolvedCrispLimits(viewport:profile:)` | `public` | 4 |
 | `RemoteEngine` | `scheduleInputCrispSettle(for:noteCaptureInput:)` | `private` | 6 |
 | `RemoteEngine` | `scheduleCrispTile(for:delayMs:expectedToken:forced:)` | `private` | 41 |
-| `RemoteEngine` | `publishPeriodicStats()` | `private` | 13 |
+| `RemoteEngine` | `publishPeriodicStats()` | `private` | 14 |
 | `RemoteEngine` | `activeTracker(for:)` | `private` | 3 |
 | `RemoteEngine` | `handleIncomingBinary(session:data:)` | `private` | 6 |
 | `RemoteEngine` | `updateCursor(x:y:throttledSync:updateMock:pushMockCursorTo:)` | `private` | 12 |

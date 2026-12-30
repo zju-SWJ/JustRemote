@@ -331,6 +331,7 @@ public struct StatsMessage: Encodable, Sendable {
     public let fps: Double?
     public let rttMs: Int?
     public let bitrateKbps: Int?
+    public let targetBitrateKbps: Int?
     public let lastFrameBytes: Int?
     public let lastCrispBytes: Int?
     public let droppedFrames: UInt64
@@ -344,21 +345,23 @@ public struct StatsMessage: Encodable, Sendable {
     public let wireProtocol: String?
 
     enum CodingKeys: String, CodingKey {
-        case type, fps, rttMs, bitrateKbps, lastFrameBytes, lastCrispBytes, droppedFrames, transport, tailscaleRelay, qualityMode, keepAwake, codec, encodeMs, crispMs, wireProtocol
+        case type, fps, rttMs, bitrateKbps, targetBitrateKbps, lastFrameBytes, lastCrispBytes, droppedFrames, transport, tailscaleRelay, qualityMode, keepAwake, codec, encodeMs, crispMs, wireProtocol
     }
 
-    public init(fps: Double?, rttMs: Int?, bitrateKbps: Int?, lastFrameBytes: Int?, lastCrispBytes: Int?, droppedFrames: UInt64, transport: String, tailscaleRelay: String, qualityMode: QualityMode, keepAwake: Bool, codec: String, encodeMs: Double?, crispMs: Double?, wireProtocol: String? = nil) {
-        self.fps = fps; self.rttMs = rttMs; self.bitrateKbps = bitrateKbps; self.lastFrameBytes = lastFrameBytes
-        self.lastCrispBytes = lastCrispBytes; self.droppedFrames = droppedFrames; self.transport = transport
-        self.tailscaleRelay = tailscaleRelay; self.qualityMode = qualityMode; self.keepAwake = keepAwake
-        self.codec = codec; self.encodeMs = encodeMs; self.crispMs = crispMs; self.wireProtocol = wireProtocol
+    public init(fps: Double?, rttMs: Int?, bitrateKbps: Int?, targetBitrateKbps: Int? = nil, lastFrameBytes: Int?, lastCrispBytes: Int?, droppedFrames: UInt64, transport: String, tailscaleRelay: String, qualityMode: QualityMode, keepAwake: Bool, codec: String, encodeMs: Double?, crispMs: Double?, wireProtocol: String? = nil) {
+        self.fps = fps; self.rttMs = rttMs; self.bitrateKbps = bitrateKbps; self.targetBitrateKbps = targetBitrateKbps
+        self.lastFrameBytes = lastFrameBytes; self.lastCrispBytes = lastCrispBytes; self.droppedFrames = droppedFrames
+        self.transport = transport; self.tailscaleRelay = tailscaleRelay; self.qualityMode = qualityMode
+        self.keepAwake = keepAwake; self.codec = codec; self.encodeMs = encodeMs; self.crispMs = crispMs
+        self.wireProtocol = wireProtocol
     }
 
     // Explicitly encode nil as JSON `null` per PROTOCOL.md Section 4.2.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(type, forKey: .type); try c.encode(fps, forKey: .fps); try c.encode(rttMs, forKey: .rttMs)
-        try c.encode(bitrateKbps, forKey: .bitrateKbps); try c.encode(lastFrameBytes, forKey: .lastFrameBytes)
+        try c.encode(bitrateKbps, forKey: .bitrateKbps); try c.encodeIfPresent(targetBitrateKbps, forKey: .targetBitrateKbps)
+        try c.encode(lastFrameBytes, forKey: .lastFrameBytes)
         try c.encode(lastCrispBytes, forKey: .lastCrispBytes); try c.encode(droppedFrames, forKey: .droppedFrames)
         try c.encode(transport, forKey: .transport); try c.encode(tailscaleRelay, forKey: .tailscaleRelay)
         try c.encode(qualityMode, forKey: .qualityMode); try c.encode(keepAwake, forKey: .keepAwake)
