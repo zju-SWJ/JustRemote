@@ -6043,6 +6043,27 @@ final class JustRemoteCoreTests: XCTestCase {
         XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXLink")))
         XCTAssertFalse(InputFocusProbe.canClimbFromHitLeaf(AXFocusedElementSnapshot(role: "AXScrollArea")))
 
+        // Direct CFEqual hit on compact focused input tolerates >8pt modal/HiDPI frame offset, but oversized still rejects
+        XCTAssertEqual(
+            InputFocusProbe.evaluate(element: compactHitField, environment: .inactive, trigger: .click, clickPoint: CGPoint(x: 250, y: 560), elementAtClickPoint: compactHitField, hitMatchesFocused: true),
+            editableState,
+            "direct CFEqual hit on compact focused field tolerates frame offset"
+        )
+        XCTAssertEqual(
+            InputFocusProbe.evaluate(element: compactHitField, environment: .inactive, trigger: .click, clickPoint: CGPoint(x: 250, y: 560), elementAtClickPoint: compactHitField, hitMatchesFocused: false),
+            .none,
+            "non-matching hit with offset frame must still reject"
+        )
+        XCTAssertEqual(
+            InputFocusProbe.evaluate(element: largeEditor, environment: .inactive, trigger: .click, clickPoint: CGPoint(x: 400, y: 950), elementAtClickPoint: largeEditor, hitMatchesFocused: true),
+            .none,
+            "oversized container outside frame must still reject even on CFEqual hit"
+        )
+        XCTAssertTrue(InputFocusProbe.shouldCacheManualAXStatus(.success))
+        XCTAssertTrue(InputFocusProbe.shouldCacheManualAXStatus(.attributeUnsupported))
+        XCTAssertFalse(InputFocusProbe.shouldCacheManualAXStatus(.cannotComplete))
+        XCTAssertFalse(InputFocusProbe.shouldCacheManualAXStatus(.apiDisabled))
+
         // 3) Deduplicator: poll emits strictly on changes; click re-emits when editable == true
         var dedupe = InputFocusDeduplicator()
         XCTAssertFalse(dedupe.shouldEmit(.none, trigger: .poll))

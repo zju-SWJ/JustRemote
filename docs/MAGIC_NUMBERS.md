@@ -342,6 +342,7 @@ unregistered, unverified, missing a basis, or stale.
 | `ios/JustRemoteiOS/Core/RemoteClient.swift` | `RemoteClient.socketCloseFailure` | `4029` | `verified` | JustRemote private close code 4029 (RFC 6455 4000-4999) for auth rate limit |
 | `ios/JustRemoteiOS/Core/RemoteClient.swift` | `RemoteClient.startConnectionAttempt` | `2.5` | `verified` | 2.5 s wake delay after sending Wake-on-LAN packet before re-probing Mac |
 | `ios/JustRemoteiOS/Core/RemoteClient.swift` | `RemoteClient.startPingLoop` | `2.5` | `verified` | 2.5 s periodic keepalive ping interval driving RTT stats and QUIC liveness |
+| `ios/JustRemoteiOS/Core/RemoteClient.swift` | `RemoteClient.transientFailureDismissSeconds` | `8` | `verified` | 8 s auto-dismiss duration for transient home-screen connection failure banners |
 | `ios/JustRemoteiOS/Core/VoiceDictationEngine.swift` | `AudioTapBridge.handle` | `0.004` | `verified` | 0.004 RMS (~-48 dBFS) noise floor subtracted before voice level normalization |
 | `ios/JustRemoteiOS/Core/VoiceDictationEngine.swift` | `AudioTapBridge.handle` | `0.14` | `verified` | 0.14 RMS (~-17 dBFS) speech span normalizing audio level meter into [0, 1] |
 | `ios/JustRemoteiOS/Core/VoiceDictationEngine.swift` | `AudioTapBridge.handle.shouldEmit` | `0.065` | `verified` | 65 ms (~15 Hz) audio meter UI throttle avoiding excessive main-actor updates |
@@ -605,6 +606,7 @@ unregistered, unverified, missing a basis, or stale.
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.axTimeoutSeconds` | `0.08` | `verified` | 80 ms AXIPC messaging timeout preventing hung apps from stalling probes |
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.clickFrameTolerance` | `8` | `verified` | 8 pt bounding-box expansion tolerance for click-to-field hit validation |
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.maxHitClimbDepth` | `8` | `verified` | Max 8 ancestor hops climbing AX tree from leaf hit to editable container |
+| `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.maxTrackedManualAXPIDs` | `64` | `verified` | Cap on per-PID cache tracking one-shot AXManualAccessibility wake attempts |
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.oversizedContainerHeight` | `400` | `verified` | 400 pt height threshold flagging oversized containers for strict hit check |
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.readTopmostVisibleWindowBundleID` | `0.01` | `verified` | Skips effectively invisible overlay windows (alpha <= 0.01) in CGWindowList |
 | `macos/Sources/JustRemoteCore/InputFocusProbe.swift` | `InputFocusProbe.readTopmostVisibleWindowBundleID` | `10` | `verified` | Skips tiny helper/sentinel windows (<10x10 pt) when finding topmost window |

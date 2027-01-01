@@ -4208,4 +4208,125 @@ final class JustRemoteiOSTests: XCTestCase {
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return data as Data
     }
+
+    @MainActor
+    func testTransientFailureAutoDismissesAndPersistentFailureRequiresExplicitDismiss() async throws {
+        let suiteName = "com.sunwujie.justremote.tests.failure.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let keychain = KeychainStore(service: "\(suiteName).kc")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "failure")
+        let client = RemoteClient(hostStore: store, diagnosticStore: nil)
+
+        // 1) Transient failure (e.g. "Mac ended connection") auto-dismisses cleanly
+        XCTAssertFalse(RemoteClient.quicCloseFailure(code: 1008, reason: "Disconnected by host").persistent)
+        XCTAssertTrue(RemoteClient.quicCloseFailure(code: 4001, reason: "Invalid token").persistent)
+        client.enterFailedState("Mac 已断开连接", persistent: false, autoDismissSeconds: 0.05)
+        XCTAssertEqual(client.connectionState, .failed("Mac 已断开连接"))
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(client.connectionState, .disconnected)
+
+        // 2) Returning to foreground clears stale transient failures immediately
+        client.enterFailedState("连接超时", persistent: false, autoDismissSeconds: 60)
+        client.handleScenePhase(isActive: false)
+        client.handleScenePhase(isActive: true)
+        XCTAssertEqual(client.connectionState, .disconnected)
+
+        // 3) Persistent auth failure survives timer and non-forced dismiss until explicitly dismissed
+        client.enterFailedState("配对令牌无效", persistent: true, autoDismissSeconds: 0.03)
+        try await Task.sleep(for: .milliseconds(100))
+        client.dismissFailure(force: false)
+        XCTAssertEqual(client.connectionState, .failed("配对令牌无效"))
+        client.dismissFailure(force: true)
+        XCTAssertEqual(client.connectionState, .disconnected)
+    }
+
+    @MainActor
+    func testCustomizeCapsuleNewlyAddedItemShowsDeleteAndReorderAccessoriesImmediately() async throws {
+        func assertTarget(
+            _ target: CustomizeCapsuleView.Target,
+            includedSectionIndex: Int,
+            prepare: (HostStore) -> Void,
+            addFromAvailable: (HostStore) -> Void
+        ) async throws {
+            let suiteName = "com.sunwujie.justremote.tests.capsule.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            let keychain = KeychainStore(service: "\(suiteName).kc")
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let store = HostStore(userDefaults: defaults, keychain: keychain, storageKeyPrefix: "capsule")
+            store.resetCapsuleLayout()
+            store.resetTouchBarLayout()
+            prepare(store)
+
+            let vc = UIHostingController(rootView: NavigationStack { CustomizeCapsuleView(hostStore: store, target: target) })
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+            window.rootViewController = vc
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true; window.rootViewController = nil }
+
+            func pump(_ ms: Int = 250) async {
+                vc.view.setNeedsLayout(); vc.view.layoutIfNeeded()
+                try? await Task.sleep(for: .milliseconds(ms))
+                vc.view.layoutIfNeeded()
+            }
+            func findCollectionView(_ v: UIView) -> UICollectionView? {
+                if let cv = v as? UICollectionView { return cv }
+                for sub in v.subviews { if let found = findCollectionView(sub) { return found } }
+                return nil
+            }
+            func hasReorderControl(in view: UIView) -> Bool {
+                if String(describing: type(of: view)).contains("Reorder") { return true }
+                return view.subviews.contains { hasReorderControl(in: $0) }
+            }
+
+            await pump(350)
+            let cv = try XCTUnwrap(findCollectionView(vc.view), "Expected List UICollectionView")
+            addFromAvailable(store)
+            await pump(350)
+
+            let count = cv.numberOfItems(inSection: includedSectionIndex)
+            XCTAssertGreaterThan(count, 0)
+            let lastCell = try XCTUnwrap(
+                cv.cellForItem(at: IndexPath(item: count - 1, section: includedSectionIndex)) as? UICollectionViewListCell,
+                "Expected newly added UICollectionViewListCell for \(target)"
+            )
+            XCTAssertTrue(lastCell.configurationState.isEditing, "Newly added cell for \(target) must be in editing state")
+            XCTAssertGreaterThanOrEqual(lastCell.accessories.count, 2, "Newly added cell for \(target) must have delete and reorder accessories")
+            XCTAssertTrue(hasReorderControl(in: lastCell), "Newly added cell for \(target) must show reorder drag handle immediately")
+        }
+
+        // 1) Edge Capsule (non-empty -> add from Available)
+        try await assertTarget(.edgeCapsule, includedSectionIndex: 1, prepare: { store in
+            store.updateCapsuleLayout { cfg in
+                for item in Array(cfg.collapsedItems.dropFirst(1)) where item.isHideable { _ = cfg.hide(item) }
+            }
+        }, addFromAvailable: { store in
+            if let addable = store.preferences.capsuleLayout.hiddenItems(allShortcuts: store.preferences.allCapsuleShortcuts).first {
+                store.updateCapsuleLayout { cfg in _ = cfg.moveToCollapsed(addable) }
+            }
+        })
+
+        // 2) Edge Capsule (empty -> add first item from Available)
+        try await assertTarget(.edgeCapsule, includedSectionIndex: 1, prepare: { store in
+            store.updateCapsuleLayout { cfg in
+                for item in cfg.collapsedItems where item.isHideable { _ = cfg.hide(item) }
+                cfg.moveToExpanded(.settings)
+            }
+        }, addFromAvailable: { store in
+            if let addable = store.preferences.capsuleLayout.hiddenItems(allShortcuts: store.preferences.allCapsuleShortcuts).first {
+                store.updateCapsuleLayout { cfg in _ = cfg.moveToCollapsed(addable) }
+            }
+        })
+
+        // 3) Touch Bar (add from Available)
+        try await assertTarget(.touchBar, includedSectionIndex: 0, prepare: { store in
+            store.updateTouchBarLayout { cfg in
+                for item in Array(cfg.items.dropFirst(1)) { cfg.remove(item) }
+            }
+        }, addFromAvailable: { store in
+            if let addable = store.preferences.touchBarLayout.hiddenItems(allShortcuts: store.preferences.allCapsuleShortcuts).first {
+                store.updateTouchBarLayout { $0.add(addable) }
+            }
+        })
+    }
 }

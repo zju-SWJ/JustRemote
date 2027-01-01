@@ -55,29 +55,24 @@ struct DiscoveryView: View {
                 } else {
                     List {
                         if let failureMessage = unexpectedFailureMessage {
-                            Section {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "wifi.exclamationmark").foregroundStyle(.orange)
-                                    Text(failureMessage).font(.subheadline).foregroundStyle(.primary).lineLimit(2)
-                                    Spacer(minLength: 8)
-                                    if let host = client.activeHost {
-                                        Button { client.connect(to: host) } label: {
-                                            Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold))
-                                        }
-                                        .buttonStyle(.bordered).buttonBorderShape(.circle).controlSize(.small)
-                                        .accessibilityLabel(L10n.tr("重连", "Reconnect", language: lang))
-                                    }
-                                }
-                            }
+                            statusNoticeSection(
+                                systemImage: "wifi.exclamationmark",
+                                text: failureMessage,
+                                textColor: .primary,
+                                retryLabel: client.activeHost != nil ? L10n.tr("重连", "Reconnect", language: lang) : nil,
+                                onRetry: client.activeHost.map { host in { client.connect(to: host) } },
+                                onDismiss: { HapticFeedback.light(); client.dismissFailure(force: true) }
+                            )
                         }
 
                         if let browserError = browser.lastError, !browserError.isEmpty {
-                            Section {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "network.slash").foregroundStyle(.orange)
-                                    Text(browserError).font(.subheadline).foregroundStyle(.secondary)
-                                }
-                            }
+                            statusNoticeSection(
+                                systemImage: "network.slash",
+                                text: browserError,
+                                textColor: .secondary,
+                                retryLabel: L10n.tr("重试", "Retry", language: lang),
+                                onRetry: { HapticFeedback.light(); browser.refresh() }
+                            )
                         }
 
                         if !hostStore.savedHosts.isEmpty {
@@ -103,7 +98,12 @@ struct DiscoveryView: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .refreshable { browser.refresh() }
+                    .animation(.easeOut, value: unexpectedFailureMessage)
+                    .animation(.easeOut, value: browser.lastError)
+                    .refreshable {
+                        client.dismissFailure(force: false)
+                        browser.refresh()
+                    }
                 }
             }
             .navigationTitle(L10n.tr("轻远控", "JustRemote", language: lang))
@@ -160,6 +160,29 @@ struct DiscoveryView: View {
     }
 
     private func openManualSheet() { manualPrefillURL = ""; manualPrefillName = ""; showingManualSheet = true }
+
+    private func statusNoticeSection(
+        systemImage: String,
+        text: String,
+        textColor: Color,
+        retryLabel: String? = nil,
+        onRetry: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) -> some View {
+        Section {
+            HStack(spacing: JustUI.edgeMargin) {
+                Image(systemName: systemImage).foregroundStyle(.orange)
+                Text(text).font(.subheadline).foregroundStyle(textColor).lineLimit(2)
+                Spacer(minLength: JustUI.compactGap)
+                if let retryLabel, let onRetry {
+                    FloatingCircleIconButton.secondary(systemImage: "arrow.clockwise", accessibilityLabel: retryLabel, action: onRetry)
+                }
+                if let onDismiss {
+                    FloatingCircleIconButton.dismiss(accessibilityLabel: L10n.tr("关闭", "Dismiss", language: lang), action: onDismiss)
+                }
+            }
+        }
+    }
 
     private func matches(saved: SavedMacHost, nearby: DiscoveredMac) -> Bool {
         if let base = nearby.baseURL, saved.lanURL == base || saved.bonjourURL == base { return true }

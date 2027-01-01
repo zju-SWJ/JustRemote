@@ -3,8 +3,8 @@
 Generated from Swift compiler AST (`swiftc -parse-as-library -dump-parse`) by `scripts/ast_audit.py`.
 Before adding a new helper or handler, check this registry and the duplicate-name watchlist to reuse existing code.
 
-- Total functions: **1467**
-- macOS: **747** | iOS: **720**
+- Total functions: **1472**
+- macOS: **749** | iOS: **723**
 
 ## Cross-File Reuse Watchlist
 
@@ -83,8 +83,8 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `JustRemoteAppDelegate` | `application(_:configurationForConnecting:options:)` | `internal` | 9 |
 | `JustRemoteSceneDelegate` | `scene(_:willConnectTo:options:)` | `internal` | 26 |
 | `JustRemoteSceneDelegate` | `scene(_:openURLContexts:)` | `internal` | 6 |
-| `JustRemoteSceneDelegate` | `sceneDidBecomeActive(_:)` | `internal` | 5 |
-| `JustRemoteSceneDelegate` | `sceneDidEnterBackground(_:)` | `internal` | 3 |
+| `JustRemoteSceneDelegate` | `sceneDidBecomeActive(_:)` | `internal` | 8 |
+| `JustRemoteSceneDelegate` | `sceneDidEnterBackground(_:)` | `internal` | 5 |
 
 ### `ios/JustRemoteiOS/Core/AudioPlayer.swift` (18)
 
@@ -125,9 +125,9 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
-| `BonjourBrowser` | `start()` | `public` | 41 |
-| `BonjourBrowser` | `stop()` | `public` | 9 |
-| `BonjourBrowser` | `refresh()` | `public` | 5 |
+| `BonjourBrowser` | `start()` | `public` | 45 |
+| `BonjourBrowser` | `stop()` | `public` | 11 |
+| `BonjourBrowser` | `refresh()` | `public` | 4 |
 | `BonjourBrowser (static)` | `extractSnapshot(from:)` | `private` | 21 |
 | `BonjourBrowser` | `reconcile(snapshots:)` | `private` | 36 |
 | `BonjourBrowser` | `resolveAndVerify(snapshot:)` | `private` | 35 |
@@ -361,7 +361,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `QUICTransportClient` | `dispatchFrame(kind:payload:role:recvTimeUs:)` | `private` | 17 |
 | `QUICTransportClient` | `handlePreAuthControlJSON(_:)` | `private` | 51 |
 
-### `ios/JustRemoteiOS/Core/RemoteClient.swift` (136)
+### `ios/JustRemoteiOS/Core/RemoteClient.swift` (138)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
@@ -388,7 +388,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `RemoteClient` | `restoreAudioAfterDictation()` | `public` | 5 |
 | `RemoteClient` | `logDiagnostic(_:_:)` | `public` | 4 |
 | `RemoteClient` | `disconnect()` | `public` | 8 |
-| `RemoteClient` | `handleScenePhase(isActive:)` | `public` | 24 |
+| `RemoteClient` | `handleScenePhase(isActive:)` | `public` | 25 |
 | `RemoteClient (static)` | `recoveryKeyframeCooldownSeconds(rttMs:)` | `public` | 3 |
 | `RemoteClient` | `shouldRequestRecoveryKeyframe(nonce:)` | `private` | 7 |
 | `RemoteClient` | `reportVideoRendererFailure(encoding:)` | `public` | 11 |
@@ -452,7 +452,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `RemoteClient` | `dispatchTransportText(_:nonce:)` | `private` | 6 |
 | `RemoteClient` | `dispatchTransportBinary(_:role:recvTimeUs:nonce:)` | `private` | 8 |
 | `RemoteClient` | `handleTransportAuthenticated(_:nonce:)` | `private` | 12 |
-| `RemoteClient` | `handleTransportDisconnected(_:cause:fallbackToWS:nonce:)` | `private` | 31 |
+| `RemoteClient` | `handleTransportDisconnected(_:cause:fallbackToWS:nonce:)` | `private` | 32 |
 | `RemoteClient` | `installAuthenticatedTransportEarly(_:nonce:)` | `private` | 5 |
 | `RemoteClient` | `openQUICWithWebSocketFallback(candidate:hostAddress:quicPort:certSHA256:token:nonce:)` | `private` | 29 |
 | `RemoteClient` | `openWebSocket(candidate:token:nonce:)` | `private` | 21 |
@@ -461,18 +461,20 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `RemoteClient` | `startPingLoop(nonce:)` | `private` | 8 |
 | `RemoteClient` | `sendClientHelloAndViewport()` | `private` | 6 |
 | `RemoteClient` | `resetHotPathTransport(nonce:)` | `private` | 6 |
-| `RemoteClient` | `handleTextMessage(_:nonce:)` | `internal` | 98 |
+| `RemoteClient` | `handleTextMessage(_:nonce:)` | `internal` | 100 |
 | `RemoteClient` | `sendControlDirect(_:nonce:)` | `private` | 5 |
 | `RemoteClient` | `sendControlAwaitingProcessed(_:nonce:)` | `private` | 8 |
 | `RemoteClient` | `sendAck(_:nowMs:decodeMs:recvTimeUs:nonce:)` | `private` | 4 |
 | `RemoteClient` | `handleBinaryFrameOffMain(_:nonce:recvTimeUs:)` | `private` | 118 |
-| `RemoteClient` | `handleConnectionFailure(reason:nonce:)` | `private` | 15 |
+| `RemoteClient` | `handleConnectionFailure(reason:nonce:persistent:)` | `private` | 15 |
 | `RemoteClient` | `armLivenessWatchdog(reason:)` | `private` | 14 |
 | `RemoteClient` | `startNetworkPathMonitor()` | `private` | 8 |
 | `RemoteClient` | `handleNetworkPath(satisfied:interfaces:)` | `internal` | 7 |
 | `RemoteClient` | `scheduleOneShotQUICUpgrade(candidate:token:nonce:)` | `private` | 14 |
 | `RemoteClient` | `sendControl(_:)` | `private` | 4 |
 | `RemoteClient` | `tearDownSocket(clearState:)` | `private` | 28 |
+| `RemoteClient` | `enterFailedState(_:persistent:autoDismissSeconds:)` | `internal` | 13 |
+| `RemoteClient` | `dismissFailure(force:)` | `public` | 7 |
 | `RemoteClient` | `showToast(_:_:)` | `internal` | 4 |
 | `RemoteClient` | `showGestureBadge(_:)` | `public` | 4 |
 | `RemoteClient (static)` | `parseArgument(_:from:)` | `private` | 3 |
@@ -580,11 +582,12 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `TouchAndGesturesSettingsView` | `rows(_:)` | `private` | 3 |
 | `TouchAndGesturesSettingsView` | `section(_:items:)` | `private` | 12 |
 
-### `ios/JustRemoteiOS/UI/DiscoveryView.swift` (5)
+### `ios/JustRemoteiOS/UI/DiscoveryView.swift` (6)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
 | `DiscoveryView` | `openManualSheet()` | `private` | 1 |
+| `DiscoveryView` | `statusNoticeSection(systemImage:text:textColor:retryLabel:onRetry:onDismiss:)` | `private` | 22 |
 | `DiscoveryView` | `matches(saved:nearby:)` | `private` | 6 |
 | `DiscoveryView` | `handleTapSavedHost(_:nearby:)` | `private` | 10 |
 | `<top-level>` | `macIconName(for:)` | `private` | 8 |
@@ -1225,7 +1228,7 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `HostNotice (static)` | `localized(_:isChinese:)` | `public` | 15 |
 | `HostNotice (static)` | `displayName(_:isChinese:)` | `public` | 15 |
 
-### `macos/Sources/JustRemoteCore/InputFocusProbe.swift` (18)
+### `macos/Sources/JustRemoteCore/InputFocusProbe.swift` (20)
 
 | Scope | Signature | Access | Lines |
 | :--- | :--- | :--- | ---: |
@@ -1234,15 +1237,17 @@ Before adding a new helper or handler, check this registry and the duplicate-nam
 | `InputFocusProbe (static)` | `classifyAXElement(_:)` | `private` | 15 |
 | `InputFocusProbe (static)` | `frameContainsClick(_:_:)` | `private` | 3 |
 | `InputFocusProbe (static)` | `canClimbFromHitLeaf(_:)` | `public` | 3 |
-| `InputFocusProbe (static)` | `evaluate(element:environment:trigger:clickPoint:elementAtClickPoint:)` | `public` | 46 |
-| `InputFocusProbe (static)` | `validateClickContainment(focused:clickPoint:hit:)` | `private` | 20 |
+| `InputFocusProbe (static)` | `shouldCacheManualAXStatus(_:)` | `public` | 3 |
+| `InputFocusProbe (static)` | `evaluate(element:environment:trigger:clickPoint:elementAtClickPoint:hitMatchesFocused:)` | `public` | 47 |
+| `InputFocusProbe (static)` | `validateClickContainment(focused:clickPoint:hit:hitMatchesFocused:)` | `private` | 23 |
 | `InputFocusProbe` | `reset()` | `public` | 3 |
 | `InputFocusProbe` | `scheduleClickProbe(delayMs:retryDelayMs:clickPoint:shouldContinue:onEmit:)` | `public` | 10 |
 | `InputFocusProbe` | `runClickAttempt(gen:delayMs:isRetry:retryDelayMs:clickPoint:shouldContinue:onEmit:)` | `private` | 18 |
 | `InputFocusProbe` | `runPollProbe(shouldContinue:onEmit:)` | `public` | 10 |
-| `InputFocusProbe` | `probeSync(trigger:clickPoint:)` | `private` | 20 |
+| `InputFocusProbe` | `probeSync(trigger:clickPoint:)` | `private` | 28 |
+| `InputFocusProbe` | `enableManualAccessibilityIfNeeded()` | `private` | 16 |
 | `InputFocusProbe` | `readFocusedAXElement()` | `private` | 9 |
-| `InputFocusProbe` | `readEditableElementAtPosition(_:focused:)` | `private` | 23 |
+| `InputFocusProbe` | `readEditableElementAtPosition(_:focused:)` | `private` | 26 |
 | `InputFocusProbe` | `readAXElementSnapshot(_:)` | `private` | 26 |
 | `InputFocusProbe` | `readSecureInputEnvironment()` | `private` | 11 |
 | `InputFocusProbe` | `readTopmostVisibleWindowBundleID()` | `private` | 14 |

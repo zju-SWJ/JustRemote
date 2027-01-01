@@ -79,15 +79,18 @@ public final class BonjourBrowser: ObservableObject {
 
         nwBrowser.stateUpdateHandler = { [weak self] state in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.browser === nwBrowser else { return }
                 switch state {
                 case .ready:
                     self.isScanning = true
                     self.lastError = nil
                 case .failed(let error):
+                    self.browser?.cancel()
+                    self.browser = nil
                     self.isScanning = false
                     self.lastError = error.localizedDescription
                 case .cancelled:
+                    self.browser = nil
                     self.isScanning = false
                 default:
                     break
@@ -98,7 +101,8 @@ public final class BonjourBrowser: ObservableObject {
         nwBrowser.browseResultsChangedHandler = { [weak self] results, _ in
             let snapshots = results.compactMap { Self.extractSnapshot(from: $0) }
             Task { @MainActor [weak self] in
-                self?.reconcile(snapshots: snapshots)
+                guard let self, self.browser === nwBrowser else { return }
+                self.reconcile(snapshots: snapshots)
             }
         }
 
@@ -110,6 +114,8 @@ public final class BonjourBrowser: ObservableObject {
         browser?.cancel()
         browser = nil
         isScanning = false
+        lastError = nil
+        discoveredMacs.removeAll()
         for task in resolutionTasks.values {
             task.cancel()
         }
@@ -118,7 +124,6 @@ public final class BonjourBrowser: ObservableObject {
 
     public func refresh() {
         stop()
-        discoveredMacs.removeAll()
         start()
     }
 

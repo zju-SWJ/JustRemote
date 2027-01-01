@@ -563,31 +563,30 @@ struct CustomizeCapsuleView: View {
                      ? L10n.tr("仅保留展开按钮", "Expand button only", language: lang)
                      : L10n.tr("暂无按钮", "No buttons", language: lang))
                     .foregroundStyle(.secondary)
-            } else {
-                ForEach(activeItems) { action in
-                    HStack(spacing: 12) {
-                        rowIcon(for: action)
-                        Text(verbatim: displayTitle(for: action)).foregroundStyle(action.isDestructive ? Color.red : Color.primary)
-                    }
-                    .deleteDisabled(!action.isHideable)
+            }
+            ForEach(activeItems) { action in
+                HStack(spacing: 12) {
+                    rowIcon(for: action)
+                    Text(verbatim: displayTitle(for: action)).foregroundStyle(action.isDestructive ? Color.red : Color.primary)
                 }
-                .onMove { source, destination in
-                    if isEdge {
-                        hostStore.updateCapsuleLayout { cfg in
-                            if selectedTab == .collapsed { cfg.reorderCollapsed(fromOffsets: source, toOffset: destination) }
-                            else { cfg.reorderExpanded(fromOffsets: source, toOffset: destination) }
-                        }
-                    } else {
-                        hostStore.updateTouchBarLayout { $0.reorder(fromOffsets: source, toOffset: destination) }
+                .deleteDisabled(!action.isHideable)
+            }
+            .onMove { source, destination in
+                if isEdge {
+                    hostStore.updateCapsuleLayout { cfg in
+                        if selectedTab == .collapsed { cfg.reorderCollapsed(fromOffsets: source, toOffset: destination) }
+                        else { cfg.reorderExpanded(fromOffsets: source, toOffset: destination) }
                     }
+                } else {
+                    hostStore.updateTouchBarLayout { $0.reorder(fromOffsets: source, toOffset: destination) }
                 }
-                .onDelete { offsets in
-                    let items = offsets.map { activeItems[$0] }
-                    if isEdge {
-                        hostStore.updateCapsuleLayout { cfg in for item in items { _ = cfg.hide(item) } }
-                    } else {
-                        hostStore.updateTouchBarLayout { cfg in for item in items { _ = cfg.remove(item) } }
-                    }
+            }
+            .onDelete { offsets in
+                let items = offsets.map { activeItems[$0] }
+                if isEdge {
+                    hostStore.updateCapsuleLayout { cfg in for item in items { _ = cfg.hide(item) } }
+                } else {
+                    hostStore.updateTouchBarLayout { cfg in for item in items { _ = cfg.remove(item) } }
                 }
             }
         } header: {
@@ -605,7 +604,7 @@ struct CustomizeCapsuleView: View {
 
     private var availableSection: some View {
         Section(L10n.tr("可添加", "Available", language: lang)) {
-            ForEach(addableItems) { action in
+            ForEach(addableItems, id: \.availableRowID) { action in
                 let customID: String? = if case .shortcut(let id) = action,
                                            hostStore.preferences.customQuickItems.contains(where: { $0.id == id }) { id } else { nil }
                 HStack(spacing: 8) {
@@ -659,6 +658,10 @@ struct CustomizeCapsuleView: View {
     private func displayTitle(for action: CapsuleActionID) -> String {
         action.localizedTitle(in: lang) { hostStore.preferences.resolveCapsuleShortcut(id: $0) }
     }
+}
+
+private extension CapsuleActionID {
+    var availableRowID: String { "available:\(id)" }
 }
 
 struct HoldableCapsuleShortcutButton<Label: View>: View {

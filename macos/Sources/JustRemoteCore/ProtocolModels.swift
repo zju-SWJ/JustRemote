@@ -9,7 +9,7 @@ import os
 
 public enum JustRemoteProtocol {
     public static let version: Int = 1
-    public static let appVersion: String = "1.0.0"
+    public static let appVersion: String = "1.0.1"
     public static let defaultPort: UInt16 = 9876
     public static let binaryHeaderSize: Int = 32
     public static let magicBytes: (UInt8, UInt8) = (0x4A, 0x52) // "JR"

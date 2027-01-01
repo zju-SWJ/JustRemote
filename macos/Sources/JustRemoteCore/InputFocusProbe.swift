@@ -92,6 +92,7 @@ public final class InputFocusProbe: @unchecked Sendable {
     private static let nonVetoingCompactInputHitRoles: Set<String> = ["AXWindow", "AXApplication", "AXWebArea", "AXStaticText", "AXGroup"]
     private static let axTimeoutSeconds: Float = 0.08
     private static let maxHitClimbDepth: Int = 8
+    private static let maxTrackedManualAXPIDs: Int = 64
     private static let oversizedContainerHeight: CGFloat = 400
     public static let clickFrameTolerance: CGFloat = 8
 
@@ -119,12 +120,17 @@ public final class InputFocusProbe: @unchecked Sendable {
         leaf.isEditable != false && (leaf.role == "AXStaticText" || leaf.role == "AXGroup")
     }
 
+    public static func shouldCacheManualAXStatus(_ status: AXError) -> Bool {
+        status == .success || status == .attributeUnsupported || status == .actionUnsupported
+    }
+
     public static func evaluate(
         element: AXFocusedElementSnapshot?,
         environment: SecureInputEnvironmentSnapshot,
         trigger: InputFocusTrigger,
         clickPoint: CGPoint? = nil,
-        elementAtClickPoint: AXFocusedElementSnapshot? = nil
+        elementAtClickPoint: AXFocusedElementSnapshot? = nil,
+        hitMatchesFocused: Bool = false
     ) -> InputFocusState {
         let matchesSecurityBundle = environment.isSecureEventInputEnabled && (
             environment.frontmostAppBundleID.map(securityPromptBundleIDs.contains) == true
@@ -138,7 +144,7 @@ public final class InputFocusProbe: @unchecked Sendable {
             let classified = classifyAXElement(el)
             if classified.editable {
                 if trigger == .click, let clickPoint {
-                    guard validateClickContainment(focused: el, clickPoint: clickPoint, hit: elementAtClickPoint) else {
+                    guard validateClickContainment(focused: el, clickPoint: clickPoint, hit: elementAtClickPoint, hitMatchesFocused: hitMatchesFocused) else {
                         return .none
                     }
                 }
@@ -169,12 +175,15 @@ public final class InputFocusProbe: @unchecked Sendable {
     private static func validateClickContainment(
         focused: AXFocusedElementSnapshot,
         clickPoint: CGPoint,
-        hit: AXFocusedElementSnapshot?
+        hit: AXFocusedElementSnapshot?,
+        hitMatchesFocused: Bool
     ) -> Bool {
         let hasValidFrame = focused.frame.map { $0.width > 0 && $0.height > 0 } ?? false
         if hasValidFrame, let frame = focused.frame {
-            guard frameContainsClick(frame, clickPoint) else { return false }
             let oversized = frame.height > oversizedContainerHeight
+            if !frameContainsClick(frame, clickPoint) {
+                return hitMatchesFocused && !oversized
+            }
             guard let hit else { return !oversized }
             if classifyAXElement(hit).editable {
                 return hit.frame.map { $0.width <= 0 || $0.height <= 0 || frameContainsClick($0, clickPoint) } ?? true
@@ -190,6 +199,7 @@ public final class InputFocusProbe: @unchecked Sendable {
     private struct ControlState: Sendable {
         var clickGeneration: UInt64 = 0
         var deduplicator = InputFocusDeduplicator()
+        var manualAXAttemptedPIDs: Set<pid_t> = []
     }
 
     private let isMock: Bool
@@ -258,11 +268,19 @@ public final class InputFocusProbe: @unchecked Sendable {
         if let probeOverride { return probeOverride(trigger, clickPoint) }
         if isMock { return .none }
         let axTrusted = AXIsProcessTrusted()
-        let focused = axTrusted ? readFocusedAXElement() : nil
+        var focused = axTrusted ? readFocusedAXElement() : nil
+        if axTrusted && trigger == .click && (focused == nil || !Self.classifyAXElement(focused!.snapshot).editable) {
+            if enableManualAccessibilityIfNeeded() { focused = readFocusedAXElement() }
+        }
         let axElement = focused?.snapshot
         let needsHit = axTrusted && trigger == .click && clickPoint != nil && (axElement == nil || Self.classifyAXElement(axElement!).editable)
-        let hit = needsHit ? clickPoint.flatMap { readEditableElementAtPosition($0, focused: focused) } : nil
-        let result = Self.evaluate(element: axElement, environment: readSecureInputEnvironment(), trigger: trigger, clickPoint: clickPoint, elementAtClickPoint: hit)
+        let hitResult = needsHit ? clickPoint.flatMap { readEditableElementAtPosition($0, focused: focused) } : nil
+        let hit = hitResult?.snapshot
+        let hitMatchesFocused = hitResult?.matchesFocused ?? false
+        let result = Self.evaluate(
+            element: axElement, environment: readSecureInputEnvironment(), trigger: trigger,
+            clickPoint: clickPoint, elementAtClickPoint: hit, hitMatchesFocused: hitMatchesFocused
+        )
         if trigger == .click && (result.editable || axElement.map { Self.classifyAXElement($0).editable } == true), let onDiagnostic {
             let desc: (AXFocusedElementSnapshot?) -> String = { el in
                 let r = el?.role ?? "nil"
@@ -270,9 +288,26 @@ public final class InputFocusProbe: @unchecked Sendable {
                 let sz = el?.frame.map { "\(Int($0.width.rounded()))x\(Int($0.height.rounded()))" } ?? "-"
                 return "\(r)(e:\(e),\(sz))"
             }
-            onDiagnostic("click editable=\(result.editable ? 1 : 0) secure=\(result.secure ? 1 : 0) f=\(desc(axElement)) h=\(desc(hit))")
+            onDiagnostic("click editable=\(result.editable ? 1 : 0) secure=\(result.secure ? 1 : 0) m=\(hitMatchesFocused ? 1 : 0) f=\(desc(axElement)) h=\(desc(hit))")
         }
         return result
+    }
+
+    private func enableManualAccessibilityIfNeeded() -> Bool {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid > 0, pid != ownPID else { return false }
+        if stateLock.withLock({ $0.manualAXAttemptedPIDs.contains(pid) }) { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, Self.axTimeoutSeconds)
+        let status = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if Self.shouldCacheManualAXStatus(status) {
+            stateLock.withLock {
+                if $0.manualAXAttemptedPIDs.count >= Self.maxTrackedManualAXPIDs { $0.manualAXAttemptedPIDs.removeAll() }
+                $0.manualAXAttemptedPIDs.insert(pid)
+            }
+            onDiagnostic?("manualAX pid=\(pid) status=\(status.rawValue)")
+        }
+        return status == .success
     }
 
     private func readFocusedAXElement() -> (element: AXUIElement, snapshot: AXFocusedElementSnapshot)? {
@@ -285,14 +320,17 @@ public final class InputFocusProbe: @unchecked Sendable {
         return (el, readAXElementSnapshot(el))
     }
 
-    private func readEditableElementAtPosition(_ point: CGPoint, focused: (element: AXUIElement, snapshot: AXFocusedElementSnapshot)? = nil) -> AXFocusedElementSnapshot? {
+    private func readEditableElementAtPosition(
+        _ point: CGPoint,
+        focused: (element: AXUIElement, snapshot: AXFocusedElementSnapshot)? = nil
+    ) -> (snapshot: AXFocusedElementSnapshot, matchesFocused: Bool)? {
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, Self.axTimeoutSeconds)
         var hitEl: AXUIElement?
         guard AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &hitEl) == .success, let leaf = hitEl else { return nil }
-        if let focused, CFEqual(leaf, focused.element) { return focused.snapshot }
+        if let focused, CFEqual(leaf, focused.element) { return (focused.snapshot, true) }
         let first = readAXElementSnapshot(leaf)
-        if Self.classifyAXElement(first).editable || !Self.canClimbFromHitLeaf(first) { return first }
+        if Self.classifyAXElement(first).editable || !Self.canClimbFromHitLeaf(first) { return (first, false) }
 
         var current = leaf
         for _ in 0..<Self.maxHitClimbDepth {
@@ -300,13 +338,13 @@ public final class InputFocusProbe: @unchecked Sendable {
             guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
                   let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID() else { break }
             let parent = unsafeDowncast(parentRef, to: AXUIElement.self)
-            if let focused, CFEqual(parent, focused.element) { return focused.snapshot }
+            if let focused, CFEqual(parent, focused.element) { return (focused.snapshot, true) }
             let snap = readAXElementSnapshot(parent)
-            if Self.classifyAXElement(snap).editable { return snap }
+            if Self.classifyAXElement(snap).editable { return (snap, false) }
             guard Self.canClimbFromHitLeaf(snap) else { break }
             current = parent
         }
-        return first
+        return (first, false)
     }
 
     private func readAXElementSnapshot(_ element: AXUIElement) -> AXFocusedElementSnapshot {

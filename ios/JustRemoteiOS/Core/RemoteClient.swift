@@ -197,7 +197,7 @@ public final class RemoteClient: ObservableObject {
     private enum TaskKey: Hashable {
         case connect, wsConnectTimeout, quicConnectTimeout, quicUpgrade, ping, reconnect
         case livenessWatchdog, displayAdaptationTimeout, displayAdaptationSettle
-        case toastClear, badgeClear, fileOfferDismiss, incomingFileTimeout, outgoingFileResultTimeout
+        case toastClear, badgeClear, failureAutoDismiss, fileOfferDismiss, incomingFileTimeout, outgoingFileResultTimeout
         case diagnosticsTimeout, autoUnlock
     }
 
@@ -226,6 +226,8 @@ public final class RemoteClient: ObservableObject {
     private let probeSession: URLSession
     private var activeTransportClient: (any RemoteTransportClient)?
     private var tasks = TaskBag<TaskKey>()
+    private static let transientFailureDismissSeconds: Double = 8
+    private var isFailurePersistent = false
     private var attemptedQUICForCurrentConnect = false
     private var activeCandidate: SavedMacHost.ProbeCandidate?
     private var activePairingToken = ""
@@ -401,6 +403,7 @@ public final class RemoteClient: ObservableObject {
         let wasBg = !isAppInForeground
         isAppInForeground = isActive
         if isActive && wasBg {
+            dismissFailure(force: false)
             guard shouldMaintainConnection, let host = activeHost else { return }
             if connectionState.isConnected {
                 if !isPiPActive {
@@ -830,7 +833,7 @@ public final class RemoteClient: ObservableObject {
             && !lastInterfaceTypes.contains(.wifi) && !lastInterfaceTypes.contains(.wiredEthernet)
         let candidates = Self.filteredProbeCandidates(host.probeCandidates, isPureCellular: isPureCellular)
         guard !candidates.isEmpty else {
-            connectionState = .failed(L10n.tr("未配置可用的 Mac 地址", "No reachable Mac address configured")); return
+            enterFailedState(L10n.tr("未配置可用的 Mac 地址", "No reachable Mac address configured"), persistent: false); return
         }
         let session = probeSession, attemptIndex = reconnectAttempt
         let pingCache = OSAllocatedUnfairLock<[String: PingAPIResponse]>(initialState: [:])
@@ -1005,12 +1008,13 @@ public final class RemoteClient: ObservableObject {
             let f = Self.quicCloseFailure(code: code, reason: reason)
             diagnosticLog.recordMilestone(cat, "serverClosed code=\(code) retry=\(f.retry)")
             if !f.retry { shouldMaintainConnection = false; if active.wireProtocol == "quic" { showToast(.warning, f.message) } }
-            handleConnectionFailure(reason: f.message, nonce: nonce)
+            handleConnectionFailure(reason: f.message, nonce: nonce, persistent: f.persistent)
         case .authRejected(let code, let raw) where code == "unauthorized" || code == "rate_limited":
             let msg = L10n.serverError(ServerErrorMessage(type: "error", code: code, message: raw))
             diagnosticLog.recordMilestone(cat, "authRejected code=\(code)")
-            shouldMaintainConnection = false; showToast(.error, msg); connectionState = .failed(msg)
+            shouldMaintainConnection = false; showToast(.error, msg)
             persistCurrentDiagnostics(); hasFinalizedCurrentDiagnosticSession = true; tearDownSocket(clearState: false)
+            enterFailedState(msg, persistent: code == "unauthorized")
         case .fatalHandshake(let msg):
             shouldMaintainConnection = false; handleConnectionFailure(reason: msg, nonce: nonce)
         case .networkError(let msg):
@@ -1207,7 +1211,9 @@ public final class RemoteClient: ObservableObject {
         case .fileFetchResult(let r): handleIncomingFileResult(r)
         case .error(let err):
             let msg = L10n.serverError(err); showToast(.error, msg)
-            if err.code == "unauthorized" { shouldMaintainConnection = false; connectionState = .failed(msg); tearDownSocket(clearState: false) }
+            if err.code == "unauthorized" {
+                shouldMaintainConnection = false; tearDownSocket(clearState: false); enterFailedState(msg, persistent: true)
+            }
         }
     }
 
@@ -1352,11 +1358,11 @@ public final class RemoteClient: ObservableObject {
 
     // MARK: - Reconnection & Network Path Monitoring
 
-    private func handleConnectionFailure(reason: String, nonce: UInt64) {
+    private func handleConnectionFailure(reason: String, nonce: UInt64, persistent: Bool = false) {
         guard sessionNonce == nonce, !isManualDisconnect else { return }
         tearDownSocket(clearState: !shouldMaintainConnection)
         guard shouldMaintainConnection, let host = activeHost else {
-            connectionState = .failed(reason); diagnosticLog.recordMilestone("session", "failed")
+            enterFailedState(reason, persistent: persistent); diagnosticLog.recordMilestone("session", "failed")
             persistCurrentDiagnostics(); hasFinalizedCurrentDiagnosticSession = true; return
         }
         reconnectAttempt += 1
@@ -1424,7 +1430,7 @@ public final class RemoteClient: ObservableObject {
 
     private func tearDownSocket(clearState: Bool) {
         cancelAllTouchInput(); resolvePendingDiagnostics(nil)
-        sessionNonce &+= 1
+        sessionNonce &+= 1; isFailurePersistent = false
         tasks.cancelAll(excluding: [.toastClear, .badgeClear])
         fileTransferProgress = nil; activeIncomingFile?.cleanupFiles(); activeIncomingFile = nil
         incomingFileProgress = nil; pendingMacFileOffer = nil
@@ -1451,6 +1457,28 @@ public final class RemoteClient: ObservableObject {
         onRequiresDisplayLayerFlush?()
     }
 
+    func enterFailedState(_ message: String, persistent: Bool, autoDismissSeconds: Double = transientFailureDismissSeconds) {
+        isFailurePersistent = persistent
+        connectionState = .failed(message)
+        if persistent {
+            tasks.cancel(.failureAutoDismiss)
+        } else {
+            tasks.replace(.failureAutoDismiss) { [weak self] in
+                try? await Task.sleep(for: .seconds(autoDismissSeconds))
+                guard !Task.isCancelled, let self, !self.isFailurePersistent, case .failed = self.connectionState else { return }
+                self.connectionState = .disconnected
+            }
+        }
+    }
+
+    public func dismissFailure(force: Bool = true) {
+        guard case .failed = connectionState else { return }
+        if !force && isFailurePersistent { return }
+        tasks.cancel(.failureAutoDismiss)
+        isFailurePersistent = false
+        connectionState = .disconnected
+    }
+
     func showToast(_ kind: ClientToast.Kind, _ message: String) {
         lastToast = ClientToast(kind: kind, message: message)
         tasks.replace(.toastClear) { [weak self] in try? await Task.sleep(for: .seconds(2.6)); if !Task.isCancelled { self?.lastToast = nil } }
@@ -1465,19 +1493,19 @@ public final class RemoteClient: ObservableObject {
         guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i + 1]
     }
 
-    nonisolated static func quicCloseFailure(code: UInt16, reason: String?) -> (retry: Bool, message: String) {
+    nonisolated static func quicCloseFailure(code: UInt16, reason: String?) -> (retry: Bool, persistent: Bool, message: String) {
         socketCloseFailure(code == 1008 ? .protocolCode(.policyViolation) : .privateCode(code), reason: reason)
     }
 
-    nonisolated static func socketCloseFailure(_ code: NWProtocolWebSocket.CloseCode?, reason: String?) -> (retry: Bool, message: String) {
+    nonisolated static func socketCloseFailure(_ code: NWProtocolWebSocket.CloseCode?, reason: String?) -> (retry: Bool, persistent: Bool, message: String) {
         switch code {
-        case .privateCode(4008): return (true, L10n.tr("连接超时", "Connection timed out"))
-        case .privateCode(4001): return (false, L10n.tr("配对令牌无效", "Invalid pairing token"))
-        case .privateCode(4029): return (false, L10n.tr("验证失败过多，请稍后重试", "Too many failed attempts"))
-        case .protocolCode(.policyViolation) where reason == "Disconnected by host": return (false, L10n.tr("Mac 已断开连接", "The Mac ended the connection."))
-        case .protocolCode(.policyViolation) where reason == "Replaced by another device": return (false, L10n.tr("另一台设备已连接此 Mac", "Another device connected to this Mac."))
-        case .protocolCode(.policyViolation): return (false, L10n.tr("Mac 拒绝了连接", "The Mac declined the connection."))
-        default: return (true, L10n.tr("连接已中断", "Connection interrupted"))
+        case .privateCode(4008): return (true, false, L10n.tr("连接超时", "Connection timed out"))
+        case .privateCode(4001): return (false, true, L10n.tr("配对令牌无效", "Invalid pairing token"))
+        case .privateCode(4029): return (false, false, L10n.tr("验证失败过多，请稍后重试", "Too many failed attempts"))
+        case .protocolCode(.policyViolation) where reason == "Disconnected by host": return (false, false, L10n.tr("Mac 已断开连接", "The Mac ended the connection."))
+        case .protocolCode(.policyViolation) where reason == "Replaced by another device": return (false, false, L10n.tr("另一台设备已连接此 Mac", "Another device connected to this Mac."))
+        case .protocolCode(.policyViolation): return (false, false, L10n.tr("Mac 拒绝了连接", "The Mac declined the connection."))
+        default: return (true, false, L10n.tr("连接已中断", "Connection interrupted"))
         }
     }
 

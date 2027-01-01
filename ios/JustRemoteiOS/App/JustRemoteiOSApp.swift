@@ -109,13 +109,18 @@ final class JustRemoteSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
-        let client = JustRemoteAppDelegate.sharedContainer.client
-        client.handleScenePhase(isActive: true)
-        client.handleAutoLaunchIfNeeded()
+        let container = JustRemoteAppDelegate.sharedContainer
+        container.client.handleScenePhase(isActive: true)
+        container.client.handleAutoLaunchIfNeeded()
+        if !container.client.connectionState.isActiveOrConnecting {
+            container.bonjourBrowser.start()
+        }
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
-        JustRemoteAppDelegate.sharedContainer.client.handleScenePhase(isActive: false)
+        let container = JustRemoteAppDelegate.sharedContainer
+        container.client.handleScenePhase(isActive: false)
+        container.bonjourBrowser.stop()
     }
 }
 

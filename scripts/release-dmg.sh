@@ -32,8 +32,8 @@ with an /Applications drag-install symlink, signs the .dmg with Developer ID,
 and optionally submits to Apple notarytool + staples + validates.
 
 Environment variables:
-  APP_VERSION             Override CFBundleShortVersionString (default: 1.0.0; --version also sets this)
-  APP_BUILD               Override CFBundleVersion (default: 16)
+  APP_VERSION             Override CFBundleShortVersionString (default: 1.0.1; --version also sets this)
+  APP_BUILD               Override CFBundleVersion (default: 17)
   APP_BUNDLE_ID           Override CFBundleIdentifier (default: com.sunwujie.JustRemote)
   CODESIGN_IDENTITY       Override signing identity (auto-detects Developer ID Application)
   NOTARY_PROFILE          Keychain profile name for `xcrun notarytool submit`
@@ -68,7 +68,7 @@ fi
 
 VERSION="$VERSION_OVERRIDE"
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo "1.0.0")"
+  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Contents/Info.plist" 2>/dev/null || echo "1.0.1")"
 fi
 
 DMG_NAME="JustRemote-v${VERSION}-${ARCH}.dmg"
